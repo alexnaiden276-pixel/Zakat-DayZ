@@ -6,7 +6,7 @@ import logging
 import os
 from typing import Any
 
-from aiogram import Bot, Dispatcher, F
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats, MenuButtonCommands
@@ -136,20 +136,40 @@ async def main() -> None:
             ftp_pass=getattr(settings, "nitrado_ftp_pass", None)
             or os.getenv("NITRADO_FTP_PASS"),
         )
-
         hotzone_service = HotzoneService(db)
         terrain_map = TerrainHeightMap()
         await asyncio.to_thread(terrain_map.load)
 
-        dp.workflow_data.update({
-            "db": db,
-            "settings": settings,
-            "nitrado_api": nitrado_api,
-            "hotzone_service": hotzone_service,
-            "terrain_map": terrain_map,
-        })
+        dp.workflow_data.update(
+            {
+                "db": db,
+                "settings": settings,
+                "nitrado_api": nitrado_api,
+                "hotzone_service": hotzone_service,
+                "terrain_map": terrain_map,
+            }
+        )
 
-        # Игнорируем все команды и нажатия кнопок из групп (кроме ответов админов в support)
+        # Корневой роутер отсекает посторонние группы ДО срабатывания RegistrationMiddleware
+        root_router = Router(name="root_router")
+        allowed_chat_filter = (F.chat.type == "private") | (
+            F.chat.id == settings.admin_chat_id
+        )
+        root_router.message.filter(allowed_chat_filter)
+        root_router.callback_query.filter(
+            F.message
+            & (
+                (F.message.chat.type == "private")
+                | (F.message.chat.id == settings.admin_chat_id)
+            )
+        )
+
+        # Middleware сработает только для разрешённых чатов (личка + admin_chat_id)
+        reg_middleware = RegistrationMiddleware(db)
+        root_router.message.middleware(reg_middleware)
+        root_router.callback_query.middleware(reg_middleware)
+
+        # Внутренние роутеры: ограничиваем админ-чат только веткой support
         private_routers = (
             start.router,
             raid_admin.router,
@@ -166,32 +186,27 @@ async def main() -> None:
             r.message.filter(F.chat.type == "private")
             r.callback_query.filter(F.message & (F.message.chat.type == "private"))
 
-        support.router.message.filter(
-            (F.chat.type == "private") | (F.chat.id == settings.admin_chat_id)
-        )
-        support.router.callback_query.filter(
-            F.message
-            & ((F.message.chat.type == "private") | (F.message.chat.id == settings.admin_chat_id))
-        )
+        root_router.include_router(start.router)
+        root_router.include_router(raid_admin.router)
+        root_router.include_router(ban_admin.router)
+        root_router.include_router(wipe_admin.router)
+        root_router.include_router(hotzone_admin.router)
+        root_router.include_router(economy_admin.router)
+        root_router.include_router(economy.router)
+        root_router.include_router(groups.router)
+        root_router.include_router(support.router)
+        root_router.include_router(summary.router)
+        root_router.include_router(common.router)
 
-        # Обычный middleware сработает только после прохождения фильтров роутера
-        dp.message.middleware(RegistrationMiddleware(db))
-        dp.callback_query.middleware(RegistrationMiddleware(db))
+        dp.include_router(root_router)
 
-        dp.include_router(start.router)
-        dp.include_router(raid_admin.router)
-        dp.include_router(ban_admin.router)
-        dp.include_router(wipe_admin.router)
-        dp.include_router(hotzone_admin.router)
-        dp.include_router(economy_admin.router)
-        dp.include_router(economy.router)
-        dp.include_router(groups.router)
-        dp.include_router(support.router)
-        dp.include_router(summary.router)
-        dp.include_router(common.router)
         logger.info("Шаг 4: Проверяем соединение с Telegram, меню и незавершённые бэкапы...")
-        await nitrado_api.restore_pending_events_backup()
-
+        try:
+            await nitrado_api.restore_pending_events_backup()
+        except Exception:
+            logger.exception(
+                "Не удалось восстановить бэкап событий Nitrado при старте, продолжаем запуск..."
+            )
         for attempt in range(1, 4):
             try:
                 await bot.delete_webhook(drop_pending_updates=False)
@@ -211,6 +226,11 @@ async def main() -> None:
                     await asyncio.sleep(3)
 
         logger.info("Шаг 5: Запускаем фоновые задачи и поллинг...")
+        # Подсказки типов для статических анализаторов (mypy/pyright)
+        assert bot is not None
+        assert db is not None
+        assert nitrado_api is not None
+
         services: list[tuple[str, Callable[[], Coroutine[Any, Any, Any]]]] = [
             (
                 "kill_logging",
@@ -314,10 +334,23 @@ async def main() -> None:
             task.cancel()
 
         if background_tasks:
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(
+            try:
+                results = await asyncio.wait_for(
                     asyncio.gather(*background_tasks, return_exceptions=True),
                     timeout=10.0,
+                )
+                for task, res in zip(background_tasks, results):
+                    if isinstance(res, Exception) and not isinstance(
+                        res, asyncio.CancelledError
+                    ):
+                        logger.error(
+                            "Ошибка при остановке фоновой задачи '%s':",
+                            task.get_name(),
+                            exc_info=res,
+                        )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "Не все фоновые задачи успели завершиться за 10 секунд."
                 )
 
         await _safe_close(nitrado_api, "nitrado_api")
