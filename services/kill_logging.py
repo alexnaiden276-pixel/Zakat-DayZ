@@ -53,8 +53,6 @@ def _convert_kill_dt_to_msk(time_str: str, file_name: str | None) -> tuple[str, 
         return msk_dt.strftime("%H:%M:%S"), msk_dt.strftime("%Y-%m-%d")
     except Exception:
         return time_str, now_msk.strftime("%Y-%m-%d")
-
-
 async def _send_telegram_safe(
     bot: Bot,
     chat_id: int,
@@ -62,11 +60,15 @@ async def _send_telegram_safe(
     text: str,
 ) -> bool:
     """Безопасная отправка сообщения с обработкой флуд-контроля."""
+    if not chat_id:
+        logger.warning("[KILL_LOG] KILL_CHAT_ID не задан (0/None), сообщение не отправлено.")
+        return False
+
     for _ in range(2):
         try:
             await bot.send_message(
                 chat_id=chat_id,
-                message_thread_id=thread_id,
+                message_thread_id=thread_id or None,
                 text=text,
                 parse_mode="HTML",
             )
@@ -75,7 +77,12 @@ async def _send_telegram_safe(
             logger.warning("[KILL_LOG] Флуд-контроль ТГ, ждём %s сек...", retry_err.retry_after)
             await asyncio.sleep(retry_err.retry_after + 0.5)
         except TelegramAPIError as tg_err:
-            logger.error("[KILL_LOG] Ошибка Telegram API при отправке килл-лога: %s", tg_err)
+            logger.error(
+                "[KILL_LOG] Ошибка Telegram API при отправке в chat_id=%s (thread_id=%s): %s",
+                chat_id,
+                thread_id,
+                tg_err,
+            )
             return False
         except Exception as err:
             logger.error("[KILL_LOG] Непредвиденная ошибка при отправке килл-лога: %s", err)
@@ -88,9 +95,7 @@ def _calculate_kill_reward(
     victim_streak: int,
     eco: dict[str, int],
 ) -> tuple[int, str, bool]:
-    """
-    Возвращает (награда, титул_жертвы, это_топ_цель) на основе актуального конфига экономики.
-    """
+    """Возвращает (награда, титул_жертвы, это_топ_цель) на основе актуального конфига экономики."""
     is_top3 = victim_rank is not None and 1 <= victim_rank <= 3
     if is_top3 or victim_streak >= 10:
         return eco["eco_kill_tier4"], "Цель №1", True
@@ -110,7 +115,13 @@ def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -
         return 1
 
     hz_mult = 1
-    for key_x, key_z in (("killer_x", "killer_z"), ("victim_x", "victim_z")):
+    coord_pairs = (
+        ("kx", "kz"),
+        ("vx", "vz"),
+        ("killer_x", "killer_z"),
+        ("victim_x", "victim_z"),
+    )
+    for key_x, key_z in coord_pairs:
         raw_x, raw_z = kill.get(key_x), kill.get(key_z)
         if raw_x is None or raw_z is None:
             continue
@@ -121,8 +132,6 @@ def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -
         except (TypeError, ValueError):
             continue
     return hz_mult
-
-
 async def _record_battle_stats(
     db: Database,
     killer_raw: str,
@@ -172,6 +181,8 @@ async def _record_battle_stats(
         except Exception:
             await conn.rollback()
             raise
+
+
 async def start_kill_logging(
     bot: Bot,
     db: Database,
@@ -182,7 +193,11 @@ async def start_kill_logging(
     hotzone_service: HotzoneService | None = None,
 ) -> None:
     """Фовое отслеживание убийств и смертей по логам DayZ с расчётом экономики и Опасных зон."""
-    logger.info("[KILL_LOG] Задача логирования убийств запущена.")
+    logger.info(
+        "[KILL_LOG] Задача логирования убийств запущена (chat_id=%s, thread_id=%s).",
+        chat_id,
+        thread_id,
+    )
 
     last_file_name = (await db.get_setting("last_kill_log_file")) or None
     last_line_hash = (await db.get_setting("last_kill_log_hash")) or None
@@ -201,7 +216,8 @@ async def start_kill_logging(
             pm_notifications: list[tuple[int, int, str, int]] = []
 
             if new_kills:
-                # Обновляем название сервера не чаще раза в 30 минут
+                logger.info("[KILL_LOG] Обнаружено новых событий в логах: %d", len(new_kills))
+
                 now_mono = time.monotonic()
                 if now_mono - last_name_fetch > SERVER_NAME_CACHE_TTL:
                     server_status = await nitrado.get_server_status()
@@ -213,21 +229,22 @@ async def start_kill_logging(
                         cached_server_name = html.escape(str(raw_name))
                         last_name_fetch = now_mono
 
-                # Загружаем актуальные настройки экономики из БД
                 eco = await db.get_economy_config()
 
                 for kill in new_kills:
-                    event_type = kill.get("event_type", "pvp_kill")
-                    killer_raw = str(kill["killer"]).strip()
-                    victim_raw = str(kill["victim"]).strip()
-                    weapon_raw = str(kill.get("weapon") or "").strip()
-                    killer_safe = html.escape(killer_raw)
-                    victim_safe = html.escape(victim_raw)
-                    weapon_safe = html.escape(weapon_raw) if weapon_raw else "неизвестного оружия"
-                    is_headshot = bool(kill.get("is_headshot", False))
+                    event_type = kill.get("type") or kill.get("event_type") or "pvp_kill"
+                    victim_raw = str(kill.get("victim") or "").strip()
+                    killer_raw = str(kill.get("killer") or "").strip()
 
-                    # 1. Если это PvE-смерть или суицид (без убийцы-игрока) — только штраф и сброс серии
-                    if event_type == "pve_death" or killer_raw.lower() == victim_raw.lower():
+                    if not victim_raw:
+                        continue
+
+                    # 1. PvE-смерть или суицид (без убийцы-игрока)
+                    if (
+                        event_type == "pve_death"
+                        or not killer_raw
+                        or killer_raw.lower() == victim_raw.lower()
+                    ):
                         try:
                             victim_before = await db.get_user_by_nick(victim_raw)
                             bal_before = int(victim_before["balance"] or 0) if victim_before else 0
@@ -257,6 +274,12 @@ async def start_kill_logging(
                             logger.error("[KILL_LOG] Ошибка обработки PvE-смерти в БД: %s", pve_err)
                         continue
                     # 2. Обработка PvP-убийства
+                    weapon_raw = str(kill.get("weapon") or "").strip()
+                    killer_safe = html.escape(killer_raw)
+                    victim_safe = html.escape(victim_raw)
+                    weapon_safe = html.escape(weapon_raw) if weapon_raw else "неизвестного оружия"
+                    is_headshot = bool(kill.get("is_headshot", False))
+
                     try:
                         dist = float(kill.get("distance") or 0.0)
                     except (TypeError, ValueError):
@@ -269,17 +292,14 @@ async def start_kill_logging(
                         victim_before = await db.get_user_by_nick(victim_raw)
                         victim_bal_before = int(victim_before["balance"] or 0) if victim_before else 0
 
-                        # Получаем ранг и серию киллов жертвы ДО обнуления
                         victim_rank, victim_streak = await db.get_player_rank_and_streak(victim_raw)
 
-                        # Списываем штраф с жертвы (не ниже eco_debt_floor) и сбрасываем её серию
                         await db.apply_death_penalty(
                             victim_raw,
                             penalty=eco["eco_death_penalty"],
                             floor=eco["eco_debt_floor"],
                         )
 
-                        # Уведомление погибшему в ЛС
                         if victim_before and victim_before["telegram_id"]:
                             victim_after = await db.get_user_by_nick(victim_raw)
                             victim_bal_after = int(victim_after["balance"] or 0) if victim_after else victim_bal_before
@@ -292,7 +312,6 @@ async def start_kill_logging(
                                     victim_bal_after,
                                 ))
 
-                        # Проверяем кулдаун на повторное убийство одного и того же игрока
                         is_farm_abuse = await db.has_recent_kill_pair(
                             killer_raw,
                             victim_raw,
@@ -314,10 +333,8 @@ async def start_kill_logging(
                                 reward_amount *= hz_mult
                                 tier_title = f"{tier_title} • ☢️ Опасная зона x{hz_mult}"
 
-                        # Начисляем награду убийце и увеличиваем серию киллов
                         new_streak = await db.reward_pvp_kill(killer_raw, reward_amount)
 
-                        # Уведомление убийце в ЛС (если награда > 0)
                         killer_after = await db.get_user_by_nick(killer_raw)
                         if killer_after and killer_after["telegram_id"] and reward_amount > 0:
                             killer_bal_after = int(killer_after["balance"] or 0)
@@ -342,7 +359,6 @@ async def start_kill_logging(
                                 f"<code>{victim_safe}</code> ({rank_info}){zone_badge} и сорвал куш <b>{reward_amount} монет</b>! 💰"
                             )
 
-                        # Атомарно обновляем статистику и записываем PvP-убийство в историю
                         await _record_battle_stats(
                             db=db,
                             killer_raw=killer_raw,
@@ -351,49 +367,48 @@ async def start_kill_logging(
                             dist=dist,
                             is_headshot=is_headshot,
                         )
-                    except Exception as db_err:
-                        logger.error("[KILL_LOG] Ошибка обновления статистики и экономики убийства: %s", db_err)
-
-                    # 3. Переводим время в МСК и форматируем дистанцию
-                    kill_file = kill.get("file_name") or last_file_name
-                    kill_time_msk, kill_date_msk = _convert_kill_dt_to_msk(
-                        str(kill["time"]),
-                        kill_file,
+                    except Exception as eco_err:
+                        logger.error("[KILL_LOG] Ошибка расчёта экономики/статистики PvP: %s", eco_err, exc_info=True)
+                    log_file = kill.get("file") or kill.get("file_name") or updated_file
+                    msk_time, msk_date = _convert_kill_dt_to_msk(
+                        str(kill.get("time") or ""),
+                        log_file,
                     )
-                    dist_int = int(round(dist))
-                    dist_str = f" с <code>{dist_int} м</code>" if dist_int > 0 else " (в упор)"
+                    hs_badge = " 🎯 <b>В ГОЛОВУ</b>" if is_headshot else ""
+                    dist_text = f" с дистанции <b>{dist:.1f} м</b>" if dist > 0 else ""
 
-                    # 4. Формируем сообщения для отправки в Telegram
-                    headshot_badge = "\n🎯 <b>(В ГОЛОВУ!)</b>" if is_headshot else ""
-                    message_text = (
-                        f"🎮 <b>{cached_server_name}</b>\n"
-                        f"Произошло убийство 💀{headshot_badge}\n"
-                        f"<code>{kill_time_msk} {kill_date_msk} МСК</code>\n"
-                        f"👤 <b>Игрок:</b> <code>{killer_safe}</code>\n"
-                        f"⚰️ <b>Убил игрока:</b> <code>{victim_safe}</code>\n"
-                        f"🔫 из <b>{weapon_safe}</b>{dist_str}{reward_line}"
+                    kill_msg = (
+                        f"💀 <b>Килл-лог | {cached_server_name}</b>\n"
+                        f"🕒 {msk_date} {msk_time} (МСК)\n\n"
+                        f"🔫 <b>Убийца:</b> <code>{killer_safe}</code>\n"
+                        f"⚰️ <b>Жертва:</b> <code>{victim_safe}</code>\n"
+                        f"🛠 <b>Оружие:</b> {weapon_safe}{dist_text}{hs_badge}"
+                        f"{reward_line}"
                     )
-                    messages_to_send.append(message_text)
+                    messages_to_send.append(kill_msg)
 
                     if bounty_announcement:
                         messages_to_send.append(bounty_announcement)
 
-            # Фиксируем курсор файла и хэша в БД ДО отправки в ТГ, чтобы исключить повторное начисление монет
-            if updated_file and (updated_file != last_file_name or updated_hash != last_line_hash):
-                last_file_name = updated_file
-                await db.set_setting("last_kill_log_file", last_file_name)
-
-                last_line_hash = updated_hash
-                await db.set_setting("last_kill_log_hash", last_line_hash or "")
-
-            # Отправляем накопленные сообщения в публичный канал
+            # Отправляем карточки убийств в группу киллфида
             for msg_text in messages_to_send:
-                await _send_telegram_safe(
+                sent = await _send_telegram_safe(
                     bot=bot,
                     chat_id=chat_id,
                     thread_id=thread_id,
                     text=msg_text,
                 )
+                if sent:
+                    await asyncio.sleep(0.35)
+
+            # Сохраняем позицию прочитанного лога в БД
+            if updated_file and updated_file != last_file_name:
+                last_file_name = updated_file
+                await db.set_setting("last_kill_log_file", last_file_name)
+
+            if updated_hash and updated_hash != last_line_hash:
+                last_line_hash = updated_hash
+                await db.set_setting("last_kill_log_hash", last_line_hash)
 
             # Отправляем персональные уведомления игрокам в ЛС
             for target_tg_id, delta, reason, new_bal in pm_notifications:
