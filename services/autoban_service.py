@@ -1,4 +1,4 @@
-import asyncio
+autoban_service.pyimport asyncio
 import html
 import logging
 import math
@@ -66,8 +66,6 @@ async def _notify_admins_safe(
         except Exception as err:
             logger.error("[AUTOBAN] Непредвиденная ошибка при отправке уведомления: %s", err)
             return
-
-
 async def start_autoban_service(
     bot: Bot,
     db: Database,
@@ -84,8 +82,14 @@ async def start_autoban_service(
     while True:
         try:
             zones = await db.get_autoban_zones()
-            build_zones = [z for z in zones if z["kind"] == "build"]
-            kill_zones = [z for z in zones if z["kind"] == "kill"]
+            build_zones = [
+                z for z in zones
+                if str(z["kind"]).lower() in ("build", "all", "both")
+            ]
+            kill_zones = [
+                z for z in zones
+                if str(z["kind"]).lower() in ("kill", "pvp", "all", "both")
+            ]
 
             events, updated_file, updated_hash = await nitrado.get_new_autoban_events(
                 last_file_name=last_file,
@@ -97,6 +101,8 @@ async def start_autoban_service(
             for ev in events:
                 if ev["type"] == "build" and build_zones:
                     nick = str(ev["nick"]).strip()
+                    if ev.get("x") is None or ev.get("z") is None:
+                        continue
                     px, pz = float(ev["x"]), float(ev["z"])
                     matched = next((z for z in build_zones if _in_zone(px, pz, z)), None)
                     if matched:
@@ -119,32 +125,51 @@ async def start_autoban_service(
                             )
                             if settings.admin_chat_id:
                                 markup = _build_unban_markup(nick)
-                                status_str = "⛔ Забанен в Nitrado" if ok else "⚠️ Ошибка выдачи бана через API"
-                                hint = "" if markup else "\nℹ️ <i>Ник слишком длинный для кнопки — разбаньте через меню банов.</i>"
+                                status_str = (
+                                    "⛔ Забанен в Nitrado"
+                                    if ok
+                                    else "⚠️ Ошибка выдачи бана через API"
+                                )
+                                hint = (
+                                    ""
+                                    if markup
+                                    else "\nℹ️ <i>Ник слишком длинный для кнопки — разбаньте через меню банов.</i>"
+                                )
                                 await _notify_admins_safe(
                                     bot=bot,
                                     chat_id=settings.admin_chat_id,
                                     text=(
                                         f"🚨 <b>АВТОБАН: Запрещённая стройка</b>\n\n"
                                         f"👤 <b>Игрок:</b> <code>{html.escape(nick)}</code>\n"
-                                        f"🏗 <b>Объект:</b> <code>{html.escape(str(ev['item']))}</code>\n"
+                                        f"🏗 <b>Объект:</b> <code>{html.escape(str(ev.get('item', 'Неизвестно')))}</code>\n"
                                         f"📍 <b>Зона:</b> {html.escape(matched['name'])} "
                                         f"(<code>X: {px:.1f} | Z: {pz:.1f}</code>)\n"
                                         f"📊 <b>Статус:</b> {status_str}{hint}"
                                     ),
                                     markup=markup,
                                 )
-
                 elif ev["type"] == "kill" and kill_zones:
                     killer = str(ev["killer"]).strip()
                     victim = str(ev["victim"]).strip()
                     if killer.lower() == victim.lower():
                         continue
 
-                    kx, kz = float(ev["kx"]), float(ev["kz"])
-                    vx, vz = float(ev["vx"]), float(ev["vz"])
+                    has_killer_pos = ev.get("kx") is not None and ev.get("kz") is not None
+                    has_victim_pos = ev.get("vx") is not None and ev.get("vz") is not None
+                    if not has_killer_pos and not has_victim_pos:
+                        continue
+
+                    kx = float(ev["kx"]) if has_killer_pos else None
+                    kz = float(ev["kz"]) if has_killer_pos else None
+                    vx = float(ev["vx"]) if has_victim_pos else None
+                    vz = float(ev["vz"]) if has_victim_pos else None
+
                     matched = next(
-                        (z for z in kill_zones if _in_zone(kx, kz, z) or _in_zone(vx, vz, z)),
+                        (
+                            z for z in kill_zones
+                            if (kx is not None and kz is not None and _in_zone(kx, kz, z))
+                            or (vx is not None and vz is not None and _in_zone(vx, vz, z))
+                        ),
                         None,
                     )
                     if matched:
@@ -157,6 +182,8 @@ async def start_autoban_service(
                         elif killer.lower() not in banned_in_batch:
                             banned_in_batch.add(killer.lower())
                             ok = await nitrado.ban_player(killer)
+                            disp_x = vx if vx is not None else kx
+                            disp_z = vz if vz is not None else kz
                             logger.warning(
                                 "[AUTOBAN] Автобан за убийство: убийца=%s, жертва=%s, зона=%s, успех=%s",
                                 killer,
@@ -166,8 +193,16 @@ async def start_autoban_service(
                             )
                             if settings.admin_chat_id:
                                 markup = _build_unban_markup(killer)
-                                status_str = "⛔ Забанен в Nitrado" if ok else "⚠️ Ошибка выдачи бана через API"
-                                hint = "" if markup else "\nℹ️ <i>Ник слишком длинный для кнопки — разбаньте через меню банов.</i>"
+                                status_str = (
+                                    "⛔ Забанен в Nitrado"
+                                    if ok
+                                    else "⚠️ Ошибка выдачи бана через API"
+                                )
+                                hint = (
+                                    ""
+                                    if markup
+                                    else "\nℹ️ <i>Ник слишком длинный для кнопки — разбаньте через меню банов.</i>"
+                                )
                                 await _notify_admins_safe(
                                     bot=bot,
                                     chat_id=settings.admin_chat_id,
@@ -176,29 +211,22 @@ async def start_autoban_service(
                                         f"👤 <b>Убийца:</b> <code>{html.escape(killer)}</code>\n"
                                         f"⚰️ <b>Жертва:</b> <code>{html.escape(victim)}</code>\n"
                                         f"📍 <b>Зона:</b> {html.escape(matched['name'])} "
-                                        f"(<code>X: {vx:.1f} | Z: {vz:.1f}</code>)\n"
+                                        f"(<code>X: {disp_x:.1f} | Z: {disp_z:.1f}</code>)\n"
                                         f"📊 <b>Статус:</b> {status_str}{hint}"
                                     ),
                                     markup=markup,
                                 )
 
-                if ev.get("file_name"):
-                    last_file = ev["file_name"]
-                    await db.set_setting("autoban_last_adm_file", last_file)
-                if ev.get("hash"):
-                    last_hash = ev["hash"]
-                    await db.set_setting("autoban_last_adm_hash", last_hash)
-
-            if updated_file and (updated_file != last_file or updated_hash != last_hash):
+            if updated_file and updated_file != last_file:
                 last_file = updated_file
                 await db.set_setting("autoban_last_adm_file", last_file)
+            if updated_hash and updated_hash != last_hash:
                 last_hash = updated_hash
-                await db.set_setting("autoban_last_adm_hash", last_hash or "")
+                await db.set_setting("autoban_last_adm_hash", last_hash)
 
         except asyncio.CancelledError:
-            logger.info("[AUTOBAN] Служба гео-автобанов остановлена.")
             raise
-        except Exception as e:
-            logger.error("[AUTOBAN] Ошибка в цикле гео-автобанов: %s", e, exc_info=True)
+        except Exception:
+            logger.exception("[AUTOBAN] Ошибка в цикле мониторинга автобанов:")
 
         await asyncio.sleep(poll_interval)
