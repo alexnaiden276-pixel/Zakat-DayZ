@@ -53,6 +53,8 @@ def _convert_kill_dt_to_msk(time_str: str, file_name: str | None) -> tuple[str, 
         return msk_dt.strftime("%H:%M:%S"), msk_dt.strftime("%Y-%m-%d")
     except Exception:
         return time_str, now_msk.strftime("%Y-%m-%d")
+
+
 async def _send_telegram_safe(
     bot: Bot,
     chat_id: int,
@@ -107,8 +109,6 @@ def _calculate_kill_reward(
         return eco["eco_kill_tier2"], "Опытный боец", False
 
     return eco["eco_kill_tier1"], "Обычный выживший", False
-
-
 def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -> int:
     """Безопасно вычисляет максимальный множитель Опасной зоны по координатам убийцы и жертвы."""
     if hotzone_service is None:
@@ -132,6 +132,8 @@ def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -
         except (TypeError, ValueError):
             continue
     return hz_mult
+
+
 async def _record_battle_stats(
     db: Database,
     killer_raw: str,
@@ -230,7 +232,6 @@ async def start_kill_logging(
                         last_name_fetch = now_mono
 
                 eco = await db.get_economy_config()
-
                 for kill in new_kills:
                     event_type = kill.get("type") or kill.get("event_type") or "pvp_kill"
                     victim_raw = str(kill.get("victim") or "").strip()
@@ -273,6 +274,7 @@ async def start_kill_logging(
                         except Exception as pve_err:
                             logger.error("[KILL_LOG] Ошибка обработки PvE-смерти в БД: %s", pve_err)
                         continue
+
                     # 2. Обработка PvP-убийства
                     weapon_raw = str(kill.get("weapon") or "").strip()
                     killer_safe = html.escape(killer_raw)
