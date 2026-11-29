@@ -61,11 +61,11 @@ HIT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Паттерн постройки/установки объектов игроком (для гео-автобана)
+# Паттерн постройки/установки объектов игроком (для гео-автобана, с поддержкой двоеточия)
 BUILD_ACTION_PATTERN = re.compile(
     r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<nick>[^"]+)"'
     r'\s*\(id=(?P<id>[A-Za-z0-9_=-]+)\s*,?\s*pos=<(?P<x>-?\d+(?:\.\d+)?)\s*,\s*(?P<z>-?\d+(?:\.\d+)?)\s*,\s*(?P<y>-?\d+(?:\.\d+)?)>\)'
-    r'\s*(?:placed|built)\s+(?P<item>.+?)\s*$',
+    r'\s*:?\s*(?:placed|built)\s+(?P<item>.+?)\s*$',
     re.IGNORECASE,
 )
 def _line_hash(line: str) -> str:
@@ -213,8 +213,6 @@ def _parse_adm_file(
             })
 
     return events, newest_hash
-
-
 def _parse_adm_autoban_events(
     file_name: str,
     content: str,
@@ -249,7 +247,9 @@ def _parse_adm_autoban_events(
         kill_m = KILL_PATTERN.match(line)
         if kill_m:
             d = kill_m.groupdict()
-            if None not in (d.get("kx"), d.get("kz"), d.get("vx"), d.get("vz")):
+            has_killer = d.get("kx") is not None and d.get("kz") is not None
+            has_victim = d.get("vx") is not None and d.get("vz") is not None
+            if has_killer or has_victim:
                 events.append({
                     "type": "kill",
                     "file": file_name,
@@ -257,17 +257,17 @@ def _parse_adm_autoban_events(
                     "killer": d["killer"],
                     "killer_id": d.get("killer_id"),
                     "victim": d["victim"],
-                    "kx": float(d["kx"]),
-                    "ky": float(d["ky"]),
-                    "kz": float(d["kz"]),
-                    "vx": float(d["vx"]),
-                    "vy": float(d["vy"]),
-                    "vz": float(d["vz"]),
+                    "kx": float(d["kx"]) if d.get("kx") is not None else None,
+                    "ky": float(d["ky"]) if d.get("ky") is not None else None,
+                    "kz": float(d["kz"]) if d.get("kz") is not None else None,
+                    "vx": float(d["vx"]) if d.get("vx") is not None else None,
+                    "vy": float(d["vy"]) if d.get("vy") is not None else None,
+                    "vz": float(d["vz"]) if d.get("vz") is not None else None,
                 })
 
     return events, newest_hash
 class NitradoAPI:
-    BASE_URL = "https://api.nitrado.net"
+    BASE_URL = "https://nitrado.net"
     SHOP_JSON_FILENAME = "custom/shop_spawns.json"
 
     def __init__(
@@ -313,7 +313,6 @@ class NitradoAPI:
         if self._session and not self._session.closed:
             await self._session.close()
             self._session = None
-
     async def get_server_status(self) -> dict[str, Any] | None:
         url = f"{self.BASE_URL}/services/{self.service_id}/gameservers"
         session = await self._get_session()
@@ -377,6 +376,7 @@ class NitradoAPI:
         if gs and str(gs.get("status", "")).lower() == "stopped":
             return await self.restart_server()
         return True
+
     async def get_settings(self) -> dict[str, Any] | None:
         """Возвращает словарь настроек Nitrado (category -> key -> value)."""
         gs = await self.get_server_status()
@@ -399,9 +399,8 @@ class NitradoAPI:
             logger.error("Таймаут при обновлении настройки Nitrado %s.%s", category, key)
             return False
         except Exception as e:
-            logger.error("Исключение при обновлении настройки %s.%s: %r", category, key, e)
+            logger.error("Исключение при обновлении настройки Nitrado %s.%s: %r", category, key, e)
             return False
-
     async def get_ban_list(self) -> list[str]:
         """Возвращает актуальный список забаненных игроков из настроек Nitrado (general.bans)."""
         settings_dict = await self.get_settings()
@@ -411,12 +410,20 @@ class NitradoAPI:
         return [line.strip() for line in str(raw_bans).splitlines() if line.strip()]
 
     async def ban_player(self, identifier: str) -> bool:
-        """Добавляет ник/ID игрока в бан-лист Nitrado (general.bans)."""
+        """Добавляет ник/ID игрока в бан-лист Nitrado (general.bans) с защитой от затирания при сбое сети."""
         clean_id = identifier.strip()
         if not clean_id:
             return False
         async with self._bans_lock:
-            current = await self.get_ban_list()
+            settings_dict = await self.get_settings()
+            if settings_dict is None:
+                logger.error(
+                    "Не удалось загрузить текущие настройки Nitrado перед баном %s — отмена во избежание затирания бан-листа",
+                    clean_id,
+                )
+                return False
+            raw_bans = (settings_dict.get("general") or {}).get("bans", "") or ""
+            current = [line.strip() for line in str(raw_bans).splitlines() if line.strip()]
             if any(item.lower() == clean_id.lower() for item in current):
                 return True
             current.append(clean_id)
@@ -431,7 +438,12 @@ class NitradoAPI:
         if not clean_id:
             return False
         async with self._bans_lock:
-            current = await self.get_ban_list()
+            settings_dict = await self.get_settings()
+            if settings_dict is None:
+                logger.error("Не удалось загрузить текущие настройки Nitrado перед разбаном %s", clean_id)
+                return False
+            raw_bans = (settings_dict.get("general") or {}).get("bans", "") or ""
+            current = [line.strip() for line in str(raw_bans).splitlines() if line.strip()]
             updated = [item for item in current if item.lower() != clean_id.lower()]
             if len(updated) == len(current):
                 return True
@@ -757,7 +769,7 @@ class NitradoAPI:
                     x_str, z_str = pos_m.group("x"), pos_m.group("z")
                     coords = (float(x_str), float(z_str)) if (x_str is not None and z_str is not None) else None
                     prev = online_pos.get(nick.lower())
-                    prev_coords = prev[1] if prev else None
+                    prev_coords = prev if prev else None
                     online_pos[nick.lower()] = (nick, coords if coords is not None else prev_coords)
                     continue
 
@@ -766,7 +778,7 @@ class NitradoAPI:
                     if m:
                         nick = m.group("nick").strip()
                         prev = online_pos.get(nick.lower())
-                        prev_coords = prev[1] if prev else None
+                        prev_coords = prev if prev else None
                         online_pos[nick.lower()] = (nick, prev_coords)
                         break
 
@@ -945,6 +957,7 @@ class NitradoAPI:
             }
         finally:
             NitradoAPI._close_ftp(ftp)
+
     async def get_player_live_position(
         self,
         game_nick: str,
@@ -972,7 +985,6 @@ class NitradoAPI:
         except Exception as e:
             logger.error("Ошибка проверки позиции игрока %s: %s", game_nick, e)
             return {"is_fresh": False, "reason": "Ошибка чтения логов сервера. Попробуйте через минуту."}
-
     @staticmethod
     def _fetch_adm_events_sync(
         host: str,
@@ -986,20 +998,28 @@ class NitradoAPI:
         """Универсальный инкрементальный парсер новых событий из последних .ADM файлов."""
         ftp = NitradoAPI._open_ftp(host, port, username, password)
         try:
-            target_dir, recent_files = NitradoAPI._find_adm_files_on_ftp(ftp, limit=5)
-            newest_file = next(iter(recent_files), None)
-            if not newest_file:
-                return [], last_file, last_hash, True
+            target_dir, recent_files = NitradoAPI._find_adm_files_on_ftp(ftp, limit=3)
+            if not recent_files:
+                return [], last_file, last_hash, False
 
             ftp.cwd("/")
             ftp.cwd(target_dir)
 
-            files_to_read: list[str] = []
-            for fname in recent_files:
-                files_to_read.append(fname)
-                if fname == last_file:
-                    break
-            files_to_read.reverse()
+            if not last_file:
+                latest_name = recent_files
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {latest_name}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                newest_hash = _line_hash(lines[-1]) if lines else None
+                return [], latest_name, newest_hash, True
+
+            chronological_files = list(reversed(recent_files))
+            if last_file in chronological_files:
+                start_idx = chronological_files.index(last_file)
+                files_to_read = chronological_files[start_idx:]
+            else:
+                files_to_read = [chronological_files[-1]]
 
             all_events: list[dict[str, Any]] = []
             final_file = last_file
@@ -1141,6 +1161,7 @@ class NitradoAPI:
                 continue
         logger.error("Не найдена папка custom на FTP Nitrado")
         return None
+
     # ==================== УПРАВЛЕНИЕ JSON-СПАВНАМИ МАГАЗИНА ====================
 
     @staticmethod
@@ -1341,6 +1362,7 @@ class NitradoAPI:
         except Exception as e:
             logger.error("Ошибка при обновлении cfggameplay.json: %s", e)
             return False
+
     # ==================== УПРАВЛЕНИЕ ВАЙПАМИ (ПОЛНЫЙ И АВТО) ====================
 
     def _get_events_backup_path(self) -> Path:
@@ -1437,6 +1459,7 @@ class NitradoAPI:
             return True, f"Очищено файлов сохранения: {removed_files}."
         finally:
             NitradoAPI._close_ftp(ftp)
+
     @staticmethod
     def _set_vehicles_nominal_sync(
         host: str,
@@ -1487,7 +1510,6 @@ class NitradoAPI:
             return True, original_xml
         finally:
             NitradoAPI._close_ftp(ftp)
-
     async def restore_pending_events_backup(self) -> bool:
         """
         Проверяет при старте бота, не остался ли незавершённый бэкап events.xml после вайпа авто.
@@ -1515,6 +1537,7 @@ class NitradoAPI:
         except Exception as e:
             logger.error("Ошибка при восстановлении бэкапа events.xml при старте: %s", e)
         return False
+
     async def _wipe_cars_via_events_xml(self) -> tuple[bool, str]:
         """Выполняет вайп автомобилей: обнуляет Vehicle-эвенты, перезапускает сервер и возвращает штатный events.xml."""
         creds = await self._get_ftp_credentials()
@@ -1593,11 +1616,12 @@ class NitradoAPI:
             async with self._xml_lock, self._ftp_semaphore:
                 ok_clean, msg = await asyncio.to_thread(self._wipe_storage_via_ftp_sync, *creds)
         except Exception as e:
-            logger.error("Ошибка очистки storage_1 при полном вайпе: %s", e, exc_info=True)
-            ok_clean, msg = False, f"Ошибка FTP при очистке хранилища: {e}"
+            logger.error("Ошибка очистки хранилища при полном вайпе: %s", e, exc_info=True)
+            await self.start_server()
+            return False, f"Ошибка при очистке файлов сохранения: {e}"
 
-        started = await self.start_server()
-        if not started:
-            msg += " Внимание: не удалось автоматически запустить сервер после вайпа!"
+        await self.start_server()
+        if not ok_clean:
+            return False, msg
+        return True, f"Полный вайп завершён. {msg} Сервер запускается."
 
-        return ok_clean, msg
