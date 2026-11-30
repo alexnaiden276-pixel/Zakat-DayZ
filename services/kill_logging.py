@@ -109,8 +109,6 @@ def _calculate_kill_reward(
         return int(eco.get("eco_kill_tier2", 0)), "Опытный боец", False
 
     return int(eco.get("eco_kill_tier1", 0)), "Обычный выживший", False
-
-
 def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -> int:
     """Безопасно вычисляет максимальный множитель Опасной зоны по координатам убийцы и жертвы."""
     if hotzone_service is None:
@@ -134,6 +132,8 @@ def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -
         except (TypeError, ValueError):
             continue
     return hz_mult
+
+
 async def _record_battle_stats(
     db: Database,
     killer_raw: str,
@@ -239,7 +239,6 @@ async def start_kill_logging(
 
                     if not victim_raw:
                         continue
-
                     # 1. PvE-смерть или суицид (без убийцы-игрока)
                     if (
                         event_type == "pve_death"
@@ -274,6 +273,7 @@ async def start_kill_logging(
                         except Exception as pve_err:
                             logger.error("[KILL_LOG] Ошибка обработки PvE-смерти в БД: %s", pve_err)
                         continue
+
                     # 2. Обработка PvP-убийства
                     weapon_raw = str(kill.get("weapon") or "").strip()
                     killer_safe = html.escape(killer_raw)
@@ -356,7 +356,6 @@ async def start_kill_logging(
                                 f"Убийство игрока {victim_raw} ({tier_title} | Серия: {new_streak})",
                                 killer_bal_after,
                             ))
-
                         if reward_amount > 0:
                             reward_line = f"\n💰 <b>Награда:</b> +{reward_amount} 🪙 ({tier_title} | Серия: {new_streak})"
                         else:
@@ -380,14 +379,15 @@ async def start_kill_logging(
                         updated_file or last_file_name,
                     )
 
-                    hs_badge = " 🎯 <b>HEADSHOT</b>" if is_headshot else ""
+                    hs_line = "\n🎯 <b>Попадание:</b> В голову (Headshot)" if is_headshot else ""
                     dist_part = f" ({dist:.1f} м)" if dist > 0 else ""
 
                     card_text = (
                         f"💀 <b>KILLFEED • {cached_server_name}</b>\n"
                         f"🔪 <b>Убийца:</b> <code>{killer_safe}</code>\n"
                         f"☠️ <b>Жертва:</b> <code>{victim_safe}</code>\n"
-                        f"🔫 <b>Оружие:</b> {weapon_safe}{dist_part}{hs_badge}"
+                        f"🔫 <b>Оружие:</b> {weapon_safe}{dist_part}"
+                        f"{hs_line}"
                         f"{reward_line}\n"
                         f"🕒 <i>{msk_date} {msk_time} МСК</i>"
                     )
