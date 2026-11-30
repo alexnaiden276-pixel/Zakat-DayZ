@@ -21,6 +21,7 @@ class BanAdminStates(StatesGroup):
     wait_zone_name = State()
     wait_zone_coords = State()
     wait_zone_radius = State()
+    wait_zone_reason = State()
 
 
 def _is_admin(user_id: int, settings) -> bool:
@@ -42,6 +43,44 @@ def _main_ban_markup() -> InlineKeyboardMarkup:
     ])
 
 
+async def _notify_ban_everywhere(
+    bot,
+    db,
+    settings,
+    nick: str,
+    reason_text: str,
+) -> None:
+    """Публикует пост о бане в отдельную тему группы и отправляет ЛС игроку (если он зарегистрирован в боте)."""
+    ban_chat_id = getattr(settings, "ban_chat_id", None)
+    ban_thread_id = getattr(settings, "ban_thread_id", None)
+    if ban_chat_id:
+        public_text = (
+            f"⛔ <b>БЛОКИРОВКА ИГРОКА</b>\n\n"
+            f"👤 <b>Игрок:</b> <code>{html.escape(nick)}</code>\n"
+            f"📋 <b>Причина:</b> {html.escape(reason_text)}"
+        )
+        with contextlib.suppress(Exception):
+            await bot.send_message(
+                chat_id=ban_chat_id,
+                message_thread_id=ban_thread_id or None,
+                text=public_text,
+                parse_mode="HTML",
+            )
+
+    user = await db.get_user_by_nick(nick)
+    if user and user["telegram_id"]:
+        pm_text = (
+            f"⛔ <b>Вы были заблокированы на сервере!</b>\n\n"
+            f"👤 <b>Игровой ник:</b> <code>{html.escape(nick)}</code>\n"
+            f"📋 <b>Причина:</b> {html.escape(reason_text)}\n\n"
+            f"<i>Если вы считаете бан ошибочным — обратитесь в поддержку через меню бота.</i>"
+        )
+        with contextlib.suppress(Exception):
+            await bot.send_message(
+                chat_id=int(user["telegram_id"]),
+                text=pm_text,
+                parse_mode="HTML",
+            )
 @router.message(F.text == MenuBtn.ADMIN_BANS)
 @router.callback_query(F.data == "ban:menu")
 async def ban_admin_menu(event: Message | CallbackQuery, settings, state: FSMContext):
@@ -126,6 +165,13 @@ async def ban_add_process(message: Message, db, settings, state: FSMContext, nit
     ok = await nitrado_api.ban_player(canonical_nick)
 
     if ok:
+        await _notify_ban_everywhere(
+            message.bot,
+            db,
+            settings,
+            canonical_nick,
+            "Блокировка администратором",
+        )
         await wait_msg.edit_text(
             f"⛔ Игрок <code>{html.escape(canonical_nick)}</code> успешно добавлен в бан-лист Nitrado!",
             reply_markup=_main_ban_markup(),
@@ -136,10 +182,8 @@ async def ban_add_process(message: Message, db, settings, state: FSMContext, nit
             "❌ Не удалось добавить игрока в бан-лист Nitrado. Проверьте токен или статус сервера.",
             reply_markup=_main_ban_markup(),
         )
-
-
 @router.callback_query(F.data.startswith("ban:force:"))
-async def ban_force_process(callback: CallbackQuery, settings, nitrado_api):
+async def ban_force_process(callback: CallbackQuery, db, settings, nitrado_api):
     if not _is_admin(callback.from_user.id, settings):
         return
 
@@ -148,6 +192,13 @@ async def ban_force_process(callback: CallbackQuery, settings, nitrado_api):
     ok = await nitrado_api.ban_player(nick)
 
     if ok:
+        await _notify_ban_everywhere(
+            callback.bot,
+            db,
+            settings,
+            nick,
+            "Блокировка администратором",
+        )
         await callback.message.edit_text(
             f"⛔ Игрок <code>{html.escape(nick)}</code> принудительно добавлен в бан-лист Nitrado!",
             reply_markup=_main_ban_markup(),
@@ -210,6 +261,8 @@ async def ban_unban_by_index(callback: CallbackQuery, settings, nitrado_api):
         await callback.answer("❌ Ошибка при снятии бана в Nitrado.", show_alert=True)
 
     await ban_list_view(callback, settings, nitrado_api)
+
+
 @router.callback_query(F.data.startswith("ban:unban_direct:"))
 async def ban_unban_direct(callback: CallbackQuery, settings, nitrado_api):
     if not _is_admin(callback.from_user.id, settings):
@@ -226,8 +279,6 @@ async def ban_unban_direct(callback: CallbackQuery, settings, nitrado_api):
             )
     else:
         await callback.answer("❌ Ошибка при снятии бана в Nitrado.", show_alert=True)
-
-
 # ==================== ГЕО-АВТОБАНЫ (СТРОЙКА И УБИЙСТВА) ====================
 
 def _kind_title(kind: str) -> str:
@@ -299,7 +350,7 @@ async def aban_add_start(callback: CallbackQuery, settings, state: FSMContext):
 
     await callback.message.edit_text(
         f"➕ <b>Новая зона автобана ({_kind_title(kind)})</b>\n\n"
-        "Шаг 1/3: Введите <b>название зоны</b> (например: <code>Зелёная гора</code> или <code>Трейд СЗ</code>).\n"
+        "Шаг 1/4: Введите <b>название зоны</b> (например: <code>Зелёная гора</code> или <code>Трейд СЗ</code>).\n"
         "Для отмены введите <code>/cancel</code>:",
         parse_mode="HTML",
     )
@@ -325,13 +376,11 @@ async def aban_process_name(message: Message, settings, state: FSMContext):
     await state.update_data(zone_name=name)
     await state.set_state(BanAdminStates.wait_zone_coords)
     await message.answer(
-        "Шаг 2/3: Введите <b>координаты центра зоны (X и Z)</b> через пробел или запятую.\n"
+        "Шаг 2/4: Введите <b>координаты центра зоны (X и Z)</b> через пробел или запятую.\n"
         "Пример: <code>3715.5 5980.2</code> или <code>3715, 5980</code>\n"
         "<i>(Высота Y не нужна, только X и Z с iZurvive)</i>:",
         parse_mode="HTML",
     )
-
-
 @router.message(BanAdminStates.wait_zone_coords)
 async def aban_process_coords(message: Message, settings, state: FSMContext):
     if not _is_admin(message.from_user.id, settings):
@@ -366,13 +415,13 @@ async def aban_process_coords(message: Message, settings, state: FSMContext):
     await state.set_state(BanAdminStates.wait_zone_radius)
     await message.answer(
         f"✅ Координаты приняты: <code>X: {x_val} | Z: {z_val}</code>\n\n"
-        "Шаг 3/3: Введите <b>радиус зоны в метрах</b> (число, например: <code>150</code>):",
+        "Шаг 3/4: Введите <b>радиус зоны в метрах</b> (число, например: <code>150</code>):",
         parse_mode="HTML",
     )
 
 
 @router.message(BanAdminStates.wait_zone_radius)
-async def aban_process_radius(message: Message, db, settings, state: FSMContext):
+async def aban_process_radius(message: Message, settings, state: FSMContext):
     if not _is_admin(message.from_user.id, settings):
         await state.set_state(None)
         return
@@ -393,9 +442,50 @@ async def aban_process_radius(message: Message, db, settings, state: FSMContext)
 
     data = await state.get_data()
     kind = data["zone_kind"]
+
+    await state.update_data(zone_radius=radius)
+    await state.set_state(BanAdminStates.wait_zone_reason)
+
+    default_reason = (
+        "Запрещённая постройка в недопустимой зоне"
+        if kind == "build"
+        else "PvP-убийство в запретной зоне"
+    )
+    await message.answer(
+        f"✅ Радиус принят: <code>{radius:.0f} м</code>\n\n"
+        f"Шаг 4/4: Введите <b>причину бана</b>, которая будет опубликована в группе и отправлена игроку\n"
+        f"(или отправьте <code>-</code>, чтобы использовать стандартную: <i>«{default_reason}»</i>):",
+        parse_mode="HTML",
+    )
+
+
+@router.message(BanAdminStates.wait_zone_reason)
+async def aban_process_reason(message: Message, db, settings, state: FSMContext):
+    if not _is_admin(message.from_user.id, settings):
+        await state.set_state(None)
+        return
+
+    raw_reason = (message.text or "").strip()
+    if raw_reason.lower() == "/cancel":
+        await state.set_state(None)
+        await message.answer("Добавление зоны отменено.", reply_markup=_main_ban_markup())
+        return
+
+    data = await state.get_data()
+    kind = data["zone_kind"]
     name = data["zone_name"]
     x_val = data["zone_x"]
     z_val = data["zone_z"]
+    radius = data["zone_radius"]
+
+    if raw_reason in ("-", ""):
+        reason = (
+            "Запрещённая постройка в недопустимой зоне"
+            if kind == "build"
+            else "PvP-убийство в запретной зоне"
+        )
+    else:
+        reason = raw_reason[:200]
 
     await db.add_autoban_zone(
         kind=kind,
@@ -403,6 +493,7 @@ async def aban_process_radius(message: Message, db, settings, state: FSMContext)
         x=x_val,
         z=z_val,
         radius=radius,
+        reason=reason,
     )
     await state.set_state(None)
 
@@ -415,7 +506,8 @@ async def aban_process_radius(message: Message, db, settings, state: FSMContext)
         f"• <b>Тип:</b> {_kind_title(kind)}\n"
         f"• <b>Название:</b> {html.escape(name)}\n"
         f"• <b>Центр:</b> <code>X: {x_val} | Z: {z_val}</code>\n"
-        f"• <b>Радиус:</b> <code>{radius:.0f} м</code>",
+        f"• <b>Радиус:</b> <code>{radius:.0f} м</code>\n"
+        f"• <b>Причина бана:</b> {html.escape(reason)}",
         reply_markup=markup,
         parse_mode="HTML",
     )
