@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import html
 import logging
 import re
@@ -9,7 +10,9 @@ from zoneinfo import ZoneInfo
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 
+from config.settings import load_settings
 from database.db import Database
+from keyboards.menus import main_menu
 from services.hotzone_service import HotzoneService
 from services.nitrado_api import NitradoAPI
 from utils.ui import notify_balance_change
@@ -90,8 +93,6 @@ async def _send_telegram_safe(
             logger.error("[KILL_LOG] Непредвиденная ошибка при отправке килл-лога: %s", err)
             return False
     return False
-
-
 def _calculate_kill_reward(
     victim_rank: int | None,
     victim_streak: int,
@@ -109,6 +110,8 @@ def _calculate_kill_reward(
         return int(eco.get("eco_kill_tier2", 0)), "Опытный боец", False
 
     return int(eco.get("eco_kill_tier1", 0)), "Обычный выживший", False
+
+
 def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -> int:
     """Безопасно вычисляет максимальный множитель Опасной зоны по координатам убийцы и жертвы."""
     if hotzone_service is None:
@@ -185,6 +188,75 @@ async def _record_battle_stats(
             raise
 
 
+async def _process_pending_registrations(
+    bot: Bot,
+    db: Database,
+    nitrado: NitradoAPI,
+    admin_ids: set[int],
+) -> None:
+    """Проверяет очередь ожидания регистрации и завершает её при появлении игрока в логах."""
+    await db.cleanup_expired_pending_registrations(hours=24)
+    pending_rows = await db.get_all_pending_registrations()
+    if not pending_rows:
+        return  # Очередь пуста — лишних FTP-запросов не делаем
+
+    recent_players = await nitrado.collect_recent_players_from_adm(limit=2)
+    if not recent_players:
+        return
+
+    await db.cache_known_players_batch(recent_players)
+
+    by_short_id = {
+        full_id[-8:].lower(): (full_id, nick)
+        for full_id, nick in recent_players
+        if len(full_id) >= 8
+    }
+
+    for row in pending_rows:
+        tg_id = int(row["telegram_id"])
+        short_id = str(row["short_id"]).strip().lower()
+
+        found = by_short_id.get(short_id)
+        if not found:
+            continue
+
+        _, nick = found
+
+        if await db.get_user(tg_id):
+            await db.remove_pending_registration(tg_id)
+            continue
+
+        if await db.get_user_by_nick(nick):
+            await db.remove_pending_registration(tg_id)
+            with contextlib.suppress(TelegramAPIError):
+                await bot.send_message(
+                    chat_id=tg_id,
+                    text=(
+                        f"❌ Логи обновились, но игровой аккаунт <b>{html.escape(nick)}</b> "
+                        "уже привязан к другому профилю Telegram."
+                    ),
+                    parse_mode="HTML",
+                )
+            continue
+
+        role = "admin" if tg_id in admin_ids else "player"
+        try:
+            await db.create_user(tg_id, nick, role)
+            await db.remove_pending_registration(tg_id)
+        except Exception as reg_err:
+            logger.error("[KILL_LOG] Не удалось авто-зарегистрировать tg_id=%s (%s): %s", tg_id, nick, reg_err)
+            continue
+
+        with contextlib.suppress(TelegramAPIError):
+            await bot.send_message(
+                chat_id=tg_id,
+                text=(
+                    f"🎉 <b>Логи сервера Nitrado обновились!</b>\n"
+                    f"Ваш аккаунт <b>{html.escape(nick)}</b> успешно верифицирован и зарегистрирован!"
+                ),
+                reply_markup=main_menu(role == "admin"),
+                parse_mode="HTML",
+            )
 async def start_kill_logging(
     bot: Bot,
     db: Database,
@@ -194,12 +266,15 @@ async def start_kill_logging(
     poll_interval: int = 60,
     hotzone_service: HotzoneService | None = None,
 ) -> None:
-    """Фовое отслеживание убийств и смертей по логам DayZ с расчётом экономики и Опасных зон."""
+    """Фовое отслеживание убийств, смертей и отложенных регистраций по логам DayZ."""
     logger.info(
         "[KILL_LOG] Задача логирования убийств запущена (chat_id=%s, thread_id=%s).",
         chat_id,
         thread_id,
     )
+
+    settings = load_settings()
+    admin_ids = set(settings.admin_ids)
 
     last_file_name = (await db.get_setting("last_kill_log_file")) or None
     last_line_hash = (await db.get_setting("last_kill_log_hash")) or None
@@ -239,6 +314,7 @@ async def start_kill_logging(
 
                     if not victim_raw:
                         continue
+
                     # 1. PvE-смерть или суицид (без убийцы-игрока)
                     if (
                         event_type == "pve_death"
@@ -273,7 +349,6 @@ async def start_kill_logging(
                         except Exception as pve_err:
                             logger.error("[KILL_LOG] Ошибка обработки PvE-смерти в БД: %s", pve_err)
                         continue
-
                     # 2. Обработка PvP-убийства
                     weapon_raw = str(kill.get("weapon") or "").strip()
                     killer_safe = html.escape(killer_raw)
@@ -323,7 +398,6 @@ async def start_kill_logging(
                             reward_amount = 0
                             tier_title = f"Кулдаун {cooldown_hrs}ч"
                             is_top_target = False
-                            hz_mult = 1
                         else:
                             reward_amount, tier_title, is_top_target = _calculate_kill_reward(
                                 victim_rank,
@@ -335,7 +409,6 @@ async def start_kill_logging(
                                 reward_amount *= hz_mult
                                 tier_title = f"{tier_title} • ☢️ Опасная зона x{hz_mult}"
 
-                        # Записываем статистику боя (убийства, смерти, хедшоты, дистанция, история pvp_kills)
                         await _record_battle_stats(
                             db=db,
                             killer_raw=killer_raw,
@@ -356,46 +429,35 @@ async def start_kill_logging(
                                 f"Убийство игрока {victim_raw} ({tier_title} | Серия: {new_streak})",
                                 killer_bal_after,
                             ))
+
                         if reward_amount > 0:
                             reward_line = f"\n💰 <b>Награда:</b> +{reward_amount} 🪙 ({tier_title} | Серия: {new_streak})"
                         else:
                             reward_line = f"\n⚠️ <b>Награда:</b> 0 🪙 ({tier_title})"
 
                         if is_top_target and reward_amount > 0:
-                            rank_info = f"Топ-{victim_rank}" if victim_rank else f"{victim_streak} киллов подряд"
-                            zone_badge = " в <b>Опасной зоне</b> ☢️" if hz_mult > 1 else ""
-                            bounty_announcement = (
-                                f"🎯 <b>ОХОТА ЗАВЕРШЕНА!</b>\n"
-                                f"Игрок <code>{killer_safe}</code> устранил лидера топа "
-                                f"<code>{victim_safe}</code> ({rank_info}){zone_badge} и сорвал куш <b>{reward_amount} монет</b>! 💰"
-                            )
-                    except Exception as eco_err:
-                        logger.error("[KILL_LOG] Ошибка расчёта экономики/статистики PvP: %s", eco_err, exc_info=True)
+                            bounty_announcement = f"\n🏆 <b>ОХОТА ЗА ГОЛОВАМИ:</b> повержена {tier_title}!"
+                    except Exception as pvp_err:
+                        logger.error("[KILL_LOG] Ошибка обработки PvP-экономики: %s", pvp_err)
 
-                    # Формируем карточку убийства для киллфида
-                    raw_time = str(kill.get("time") or kill.get("timestamp") or "").strip()
-                    msk_time, msk_date = _convert_kill_dt_to_msk(
-                        raw_time,
-                        updated_file or last_file_name,
+                    raw_time = str(kill.get("time") or "")
+                    source_file = str(kill.get("file") or updated_file or last_file_name or "")
+                    msk_time, msk_date = _convert_kill_dt_to_msk(raw_time, source_file)
+
+                    hs_badge = " 🎯 <b>HEADSHOT!</b>" if is_headshot else ""
+                    dist_line = f"\n📏 <b>Дистанция:</b> {dist:.1f} м" if dist > 0 else ""
+
+                    card = (
+                        f"💀 <b>УБИЙСТВО НА СЕРВЕРЕ {cached_server_name}</b>\n\n"
+                        f"🔫 <b>Убийца:</b> {killer_safe}\n"
+                        f"⚰️ <b>Жертва:</b> {victim_safe}\n"
+                        f"🛠 <b>Оружие:</b> {weapon_safe}{hs_badge}"
+                        f"{dist_line}"
+                        f"{reward_line}"
+                        f"{bounty_announcement or ''}\n\n"
+                        f"🕒 <i>{msk_date} {msk_time} (МСК)</i>"
                     )
-
-                    hs_line = "\n🎯 <b>Попадание:</b> В голову (Headshot)" if is_headshot else ""
-                    dist_part = f" ({dist:.1f} м)" if dist > 0 else ""
-
-                    card_text = (
-                        f"💀 <b>KILLFEED • {cached_server_name}</b>\n"
-                        f"🔪 <b>Убийца:</b> <code>{killer_safe}</code>\n"
-                        f"☠️ <b>Жертва:</b> <code>{victim_safe}</code>\n"
-                        f"🔫 <b>Оружие:</b> {weapon_safe}{dist_part}"
-                        f"{hs_line}"
-                        f"{reward_line}\n"
-                        f"🕒 <i>{msk_date} {msk_time} МСК</i>"
-                    )
-                    messages_to_send.append(card_text)
-
-                    if bounty_announcement:
-                        messages_to_send.append(bounty_announcement)
-
+                    messages_to_send.append(card)
             # Отправляем карточки убийств в группу киллфида
             for msg_text in messages_to_send:
                 sent = await _send_telegram_safe(
@@ -426,6 +488,14 @@ async def start_kill_logging(
                     new_balance=new_bal,
                 )
                 await asyncio.sleep(0.05)
+
+            # Проверяем очередь ожидающих регистраций (если кто-то ждёт обновления логов)
+            await _process_pending_registrations(
+                bot=bot,
+                db=db,
+                nitrado=nitrado,
+                admin_ids=admin_ids,
+            )
 
         except asyncio.CancelledError:
             logger.info("[KILL_LOG] Задача логирования убийств остановлена.")
