@@ -86,6 +86,9 @@ class Settings:
     # Поля для публикации кнопки личного кабинета в отдельную тему
     cabinet_chat_id: int
     cabinet_thread_id: int | None
+    # Поля для публикации уведомлений о банах в отдельную тему группы
+    ban_chat_id: int
+    ban_thread_id: int | None
     server_display_name: str
 
 
@@ -127,6 +130,9 @@ def load_settings() -> Settings:
     cabinet_chat_id, cabinet_thread_id = _parse_chat_target(
         "CABINET_CHAT_ID", "CABINET_THREAD_ID", target_chat_id
     )
+    ban_chat_id, ban_thread_id = _parse_chat_target(
+        "BAN_CHAT_ID", "BAN_THREAD_ID", target_chat_id
+    )
 
     server_display_name = os.getenv(
         "SERVER_DISPLAY_NAME",
@@ -159,5 +165,7 @@ def load_settings() -> Settings:
         hotzone_thread_id=hotzone_thread_id,
         cabinet_chat_id=cabinet_chat_id,
         cabinet_thread_id=cabinet_thread_id,
+        ban_chat_id=ban_chat_id,
+        ban_thread_id=ban_thread_id,
         server_display_name=server_display_name,
     )
