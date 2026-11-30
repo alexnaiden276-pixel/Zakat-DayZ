@@ -193,10 +193,24 @@ CREATE TABLE IF NOT EXISTS hotzone_events (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS known_players (
+    short_id TEXT PRIMARY KEY COLLATE NOCASE,
+    full_id TEXT,
+    game_nick TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS pending_registrations (
+    telegram_id INTEGER PRIMARY KEY,
+    short_id TEXT NOT NULL COLLATE NOCASE,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE INDEX IF NOT EXISTS idx_pvp_kills_created_at ON pvp_kills(created_at);
 CREATE INDEX IF NOT EXISTS idx_pvp_kills_pair ON pvp_kills(killer_nick, victim_nick, created_at);
 CREATE INDEX IF NOT EXISTS idx_shop_orders_status ON shop_orders(status);
 CREATE INDEX IF NOT EXISTS idx_hotzone_events_status ON hotzone_events(status);
+CREATE INDEX IF NOT EXISTS idx_pending_reg_short_id ON pending_registrations(short_id);
 """
 class Database:
     def __init__(self, path: str):
@@ -357,8 +371,7 @@ class Database:
         if not clean:
             clean = [19]
         await self.set_setting("hotzone_prime_hours", ",".join(str(h) for h in clean))
-
-    # ==================== ПОЛЬЗОВАТЕЛИ ====================
+    # ==================== ПОЛЬЗОВАТЕЛИ И КЭШ РЕГИСТРАЦИИ ====================
 
     async def get_user(self, telegram_id: int) -> aiosqlite.Row | None:
         return await self.fetchone("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,))
@@ -378,8 +391,90 @@ class Database:
             (telegram_id, game_nick.strip(), role, start_bonus),
         )
 
+    async def cache_known_player(self, full_id: str, game_nick: str) -> None:
+        """Сохраняет или обновляет игрока из логов в локальный кэш."""
+        if not full_id or len(full_id) < 8:
+            return
+        short_id = full_id[-8:].lower()
+        await self.execute(
+            """
+            INSERT INTO known_players (short_id, full_id, game_nick, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(short_id) DO UPDATE SET
+                full_id = excluded.full_id,
+                game_nick = excluded.game_nick,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (short_id, full_id.strip(), game_nick.strip()),
+        )
+
+    async def cache_known_players_batch(self, players: list[tuple[str, str]]) -> None:
+        """Пакетно сохраняет/обновляет игроков из логов в локальный кэш."""
+        rows_to_insert = []
+        for full_id, game_nick in players:
+            if not full_id or len(full_id) < 8 or not game_nick:
+                continue
+            short_id = full_id.strip()[-8:].lower()
+            rows_to_insert.append((short_id, full_id.strip(), game_nick.strip()))
+
+        if not rows_to_insert:
+            return
+
+        async with self.connect() as db:
+            await db.executemany(
+                """
+                INSERT INTO known_players (short_id, full_id, game_nick, updated_at)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(short_id) DO UPDATE SET
+                    full_id = excluded.full_id,
+                    game_nick = excluded.game_nick,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                rows_to_insert,
+            )
+            await db.commit()
+
+    async def get_cached_player_by_short_id(self, short_id: str) -> tuple[str, str] | None:
+        """Возвращает (game_nick, full_id) из локального кэша БД."""
+        row = await self.fetchone(
+            "SELECT game_nick, full_id FROM known_players WHERE short_id = ?",
+            (short_id.strip().lower(),),
+        )
+        return (str(row["game_nick"]), str(row["full_id"])) if row else None
+
+    async def add_pending_registration(self, telegram_id: int, short_id: str) -> None:
+        """Ставит заявку игрока в очередь ожидания обновления логов."""
+        await self.execute(
+            """
+            INSERT INTO pending_registrations (telegram_id, short_id, created_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(telegram_id) DO UPDATE SET
+                short_id = excluded.short_id,
+                created_at = CURRENT_TIMESTAMP
+            """,
+            (telegram_id, short_id.strip().lower()),
+        )
+
+    async def get_all_pending_registrations(self) -> list[aiosqlite.Row]:
+        """Возвращает все активные заявки в очереди ожидания."""
+        return await self.fetchall("SELECT telegram_id, short_id FROM pending_registrations")
+
+    async def remove_pending_registration(self, telegram_id: int) -> None:
+        """Удаляет заявку из очереди после завершения или отмены."""
+        await self.execute(
+            "DELETE FROM pending_registrations WHERE telegram_id = ?",
+            (telegram_id,),
+        )
+
+    async def cleanup_expired_pending_registrations(self, hours: int = 24) -> None:
+        """Удаляет просроченные заявки на регистрацию старше N часов."""
+        await self.execute(
+            "DELETE FROM pending_registrations WHERE created_at <= datetime('now', ?)",
+            (f"-{int(hours)} hours",),
+        )
+
     async def wipe_all_players_data(self) -> tuple[int, int]:
-        """Обнуляет статистику, серию киллов, историю убийств и сбрасывает баланс игроков до стартового бонуса."""
+        """Обнуляет статистику, серию киллов, историю убийств и сбрасывает баланс игроков до стартового."""
         eco = await self.get_economy_config()
         start_bonus = int(eco.get("eco_start_bonus", DEFAULT_ECONOMY_CONFIG["eco_start_bonus"]))
 
@@ -393,8 +488,8 @@ class Database:
                            deaths = 0,
                            headshots = 0,
                            max_kill_distance = 0,
-                           killstreak = 0"""
-                    ,
+                           killstreak = 0,
+                           last_daily_bonus = NULL""",
                     (start_bonus,),
                 )
                 affected = cur.rowcount or 0
@@ -594,7 +689,7 @@ class Database:
                 raise
 
     async def has_recent_kill_pair(self, killer_nick: str, victim_nick: str, hours: int) -> bool:
-        """Проверяет, убивал ли killer_nick игрока victim_nick за последние hours часов."""
+        """Проверяет, убивал ли killer_nick игрока victim_nick за последние N часов."""
         if hours <= 0:
             return False
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=int(hours))).strftime("%Y-%m-%d %H:%M:%S")
@@ -640,7 +735,6 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
-
     # ==================== МАГАЗИН, КАТЕГОРИИ, ПОДКАТЕГОРИИ И ЗАКАЗЫ ====================
 
     async def get_shop_categories(self) -> list[aiosqlite.Row]:
@@ -727,6 +821,7 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
     async def get_subcategories(self, category: str) -> list[aiosqlite.Row]:
         return await self.fetchall(
             "SELECT * FROM shop_subcategories WHERE category = ? COLLATE NOCASE ORDER BY name ASC",
@@ -758,7 +853,6 @@ class Database:
     async def delete_subcategory(self, sub_id: int) -> None:
         """Удаляет подкатегорию; товары из неё остаются в корне категории (subcategory_id = NULL)."""
         await self.execute("DELETE FROM shop_subcategories WHERE id = ?", (sub_id,))
-
     async def get_shop_items(self, category: str, subcategory_id: int | None = None) -> list[aiosqlite.Row]:
         if subcategory_id is None:
             return await self.fetchall(
@@ -798,7 +892,7 @@ class Database:
         return await self.execute(
             """INSERT INTO shop_items (category, subcategory_id, display_name, game_classname, price, photo_file_id)
                VALUES (?, ?, ?, ?, ?, ?)""",
-            (category, subcategory_id, display_name.strip(), game_classname.strip(), price, photo_file_id),
+            (category.strip(), subcategory_id, display_name.strip(), game_classname.strip(), int(price), photo_file_id),
         )
 
     async def duplicate_shop_item(self, item_id: int) -> int | None:
