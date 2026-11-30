@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS groups (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     telegram_id INTEGER NOT NULL UNIQUE,
@@ -91,7 +92,6 @@ CREATE TABLE IF NOT EXISTS users (
     last_daily_bonus TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
-
 CREATE TABLE IF NOT EXISTS shop_categories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     slug TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS autoban_zones (
     x REAL NOT NULL,
     z REAL NOT NULL,
     radius REAL NOT NULL CHECK(radius > 0),
+    reason TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -206,7 +207,7 @@ class Database:
 
     @contextlib.asynccontextmanager
     async def connect(self):
-        conn = await aiosqlite.connect(self.path)
+        conn = await aiosqlite.connect(self.path, timeout=30.0)
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA foreign_keys = ON;")
         await conn.execute("PRAGMA busy_timeout = 5000;")
@@ -220,14 +221,12 @@ class Database:
             await db.executescript(SCHEMA)
             await self._migrate_legacy_tables(db)
 
-            # Наполняем базовые настройки экономики, если их ещё нет
             for key, default_val in DEFAULT_ECONOMY_CONFIG.items():
                 await db.execute(
                     "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
                     (key, str(default_val)),
                 )
 
-            # Наполняем базовые категории магазина при первом запуске
             cur_c = await db.execute("SELECT COUNT(*) AS cnt FROM shop_categories")
             row_c = await cur_c.fetchone()
             if row_c and int(row_c["cnt"]) == 0:
@@ -236,7 +235,6 @@ class Database:
                     DEFAULT_SHOP_CATEGORIES,
                 )
 
-            # Наполняем базовые локации Опасных зон при первом запуске
             cur = await db.execute("SELECT COUNT(*) AS cnt FROM hotzone_presets")
             row = await cur.fetchone()
             if row and int(row["cnt"]) == 0:
@@ -245,7 +243,6 @@ class Database:
                     DEFAULT_HOTZONE_PRESETS,
                 )
 
-            # Базовый набор флагов при первом запуске
             cur_f = await db.execute("SELECT COUNT(*) AS cnt FROM group_flags")
             row_f = await cur_f.fetchone()
             if row_f and int(row_f["cnt"]) == 0:
@@ -292,6 +289,10 @@ class Database:
             )
         if "photo_file_id" not in item_cols:
             await db.execute("ALTER TABLE shop_items ADD COLUMN photo_file_id TEXT")
+
+        zone_cols = await _get_columns("autoban_zones")
+        if "reason" not in zone_cols:
+            await db.execute("ALTER TABLE autoban_zones ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
     async def execute(self, query: str, params: tuple = ()) -> int:
         async with self.connect() as db:
             cursor = await db.execute(query, params)
@@ -378,10 +379,7 @@ class Database:
         )
 
     async def wipe_all_players_data(self) -> tuple[int, int]:
-        """
-        Обнуляет статистику, лидерборд (pvp_kills) и балансы всех игроков
-        при полном вайпе сервера, начисляя стартовый бонус.
-        """
+        """Обнуляет статистику, серию киллов, историю убийств и сбрасывает баланс игроков до стартового бонуса."""
         eco = await self.get_economy_config()
         start_bonus = int(eco.get("eco_start_bonus", DEFAULT_ECONOMY_CONFIG["eco_start_bonus"]))
 
@@ -389,15 +387,14 @@ class Database:
             await db.execute("BEGIN IMMEDIATE")
             try:
                 cur = await db.execute(
-                    """
-                    UPDATE users
-                    SET balance = ?,
-                        kills = 0,
-                        deaths = 0,
-                        headshots = 0,
-                        max_kill_distance = 0,
-                        killstreak = 0
-                    """,
+                    """UPDATE users
+                       SET balance = ?,
+                           kills = 0,
+                           deaths = 0,
+                           headshots = 0,
+                           max_kill_distance = 0,
+                           killstreak = 0"""
+                    ,
                     (start_bonus,),
                 )
                 affected = cur.rowcount or 0
@@ -643,6 +640,7 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
     # ==================== МАГАЗИН, КАТЕГОРИИ, ПОДКАТЕГОРИИ И ЗАКАЗЫ ====================
 
     async def get_shop_categories(self) -> list[aiosqlite.Row]:
@@ -859,6 +857,7 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
     # ==================== ГРУППИРОВКИ И ФЛАГИ ====================
 
     async def get_group_members(self, group_id: int) -> list[aiosqlite.Row]:
@@ -953,10 +952,18 @@ class Database:
             )
         return await self.fetchall("SELECT * FROM autoban_zones ORDER BY kind ASC, id ASC")
 
-    async def add_autoban_zone(self, kind: str, name: str, x: float, z: float, radius: float) -> int:
+    async def add_autoban_zone(
+        self,
+        kind: str,
+        name: str,
+        x: float,
+        z: float,
+        radius: float,
+        reason: str = "",
+    ) -> int:
         return await self.execute(
-            "INSERT INTO autoban_zones (kind, name, x, z, radius) VALUES (?, ?, ?, ?, ?)",
-            (kind, name.strip(), float(x), float(z), float(radius)),
+            "INSERT INTO autoban_zones (kind, name, x, z, radius, reason) VALUES (?, ?, ?, ?, ?, ?)",
+            (kind, name.strip(), float(x), float(z), float(radius), reason.strip()),
         )
 
     async def delete_autoban_zone(self, zone_id: int) -> None:
