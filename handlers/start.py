@@ -1,13 +1,14 @@
 import contextlib
 import html
 import logging
+import time
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart, StateFilter, or_f
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from handlers.common import profile, rules
 from handlers.economy import terminal, wallet
@@ -19,6 +20,8 @@ from keyboards.menus import MenuBtn, admin_menu, main_menu
 
 router = Router()
 log = logging.getLogger(__name__)
+
+CHECK_COOLDOWN = 30  # секунд между ручными проверками логов по кнопке
 
 
 class Registration(StatesGroup):
@@ -32,6 +35,25 @@ def get_fake_callback(message: Message, callback_data: str) -> CallbackQuery:
         chat_instance="0",
         message=message,
         data=callback_data,
+    )
+
+
+def _pending_reg_keyboard(short_id: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🔄 Проверить логи сейчас",
+                    callback_data=f"reg_recheck:{short_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="✏️ Ввести другой ID",
+                    callback_data="reg_reset",
+                )
+            ],
+        ]
     )
 
 
@@ -56,8 +78,10 @@ async def start(message: Message, state: FSMContext, db, settings):
     await message.answer(
         "👋 <b>Добро пожаловать!</b>\n\n"
         "Для привязки аккаунта выполните следующие шаги:\n"
-        "1. Зайдите на наш сервер DayZ (вы должны появиться в свежих логах).\n"
-        "2. Отправьте сюда <b>последние 8 символов вашего ID</b> из игры (ваш игровой ник определится автоматически).\n\n"
+        "1. Зайдите на наш сервер DayZ и <b>сделайте любую эмоцию персонажем</b> "
+        "(чтобы сервер сразу записал вас в лог).\n"
+        "2. Отправьте сюда <b>последние 8 символов вашего ID</b> из игры "
+        "(ваш игровой ник определится автоматически).\n\n"
         "Пример отправки:\n<code>e5f6g7h8</code>",
         parse_mode="HTML",
     )
@@ -158,11 +182,59 @@ async def process_admin_flags(message: Message, db, settings, state: FSMContext)
         await message.answer("⚠️ Ошибка при открытии меню флагов. Подробности записаны в консоль бота.")
 
 
-# --- РЕГИСТРАЦИЯ И ВОЗВРАТ В МЕНЮ ---
+# --- ЛОГИКА ВЕРИФИКАЦИИ И РЕГИСТРАЦИИ ---
 
+async def _process_verification(
+    tg_id: int,
+    user_short_id: str,
+    db,
+    nitrado_api,
+    settings,
+) -> tuple[str, str | None]:
+    """
+    Проверяет игрока в локальном кэше БД и через Nitrado API.
+    Возвращает кортеж (status, nick):
+      - ("ok", nick) — успешно зарегистрирован
+      - ("not_found", None) — пока нет в выгруженных логах
+      - ("taken", nick) — игровой ник уже занят другим TG
+      - ("api_error", None) — временный сбой связи с Nitrado
+      - ("db_error", None) — ошибка записи в БД
+    """
+    # 1. Ищем в локальном кэше БД (если фоновый парсер уже видел игрока)
+    result = await db.get_cached_player_by_short_id(user_short_id)
+
+    # 2. Если в кэше нет — запрашиваем свежие логи через Nitrado API
+    if not result:
+        try:
+            result = await nitrado_api.find_player_by_short_id(user_short_id)
+        except Exception:
+            log.exception("Ошибка при запросе к API Nitrado")
+            return "api_error", None
+
+        if result:
+            nick, full_id = result
+            await db.cache_known_player(full_id, nick)
+
+    if not result:
+        return "not_found", None
+
+    nick, _ = result
+
+    if await db.get_user_by_nick(nick):
+        return "taken", str(nick)
+
+    role = "admin" if tg_id in settings.admin_ids else "player"
+    try:
+        await db.create_user(tg_id, nick, role)
+        await db.remove_pending_registration(tg_id)
+    except Exception:
+        log.exception("Не удалось зарегистрировать Telegram ID %s", tg_id)
+        return "db_error", None
+
+    return "ok", str(nick)
 @router.message(Registration.waiting_for_data)
 async def register_player(message: Message, state: FSMContext, db, nitrado_api, settings):
-    user_short_id = (message.text or "").strip()
+    user_short_id = (message.text or "").strip().lower()
 
     if " " in user_short_id or len(user_short_id) != 8:
         await message.answer(
@@ -173,49 +245,140 @@ async def register_player(message: Message, state: FSMContext, db, nitrado_api, 
         return
 
     safe_short_id = html.escape(user_short_id)
-    status_msg = await message.answer("⏳ Скачиваем свежие логи сервера Nitrado и ищем ваш ID...")
+    status_msg = await message.answer("⏳ Проверяем свежие логи сервера Nitrado...")
 
-    try:
-        result = await nitrado_api.find_player_by_short_id(user_short_id)
-    except Exception:
-        log.exception("Ошибка при запросе к API Nitrado")
-        await status_msg.edit_text("❌ Не удалось связаться с сервером логов Nitrado. Попробуйте позже.")
-        return
+    status, nick = await _process_verification(
+        tg_id=message.from_user.id,
+        user_short_id=user_short_id,
+        db=db,
+        nitrado_api=nitrado_api,
+        settings=settings,
+    )
 
-    if not result:
-        await status_msg.edit_text(
-            f"❌ Игрок с ID, оканчивающимся на <code>{safe_short_id}</code>, не найден в последних логах подключений.",
+    if status == "ok" and nick:
+        await state.clear()
+        with contextlib.suppress(TelegramBadRequest):
+            await status_msg.delete()
+
+        is_admin = message.from_user.id in settings.admin_ids
+        await message.answer(
+            f"🎉 Аккаунт <b>{html.escape(nick)}</b> успешно верифицирован и зарегистрирован!",
+            reply_markup=main_menu(is_admin),
             parse_mode="HTML",
         )
         return
 
-    nick, _ = result
-    safe_nick = html.escape(str(nick))
-
-    if await db.get_user_by_nick(nick):
+    if status == "taken" and nick:
         await status_msg.edit_text(
-            f"❌ Игровой аккаунт <b>{safe_nick}</b> уже привязан к другому профилю Telegram.",
+            f"❌ Игровой аккаунт <b>{html.escape(nick)}</b> уже привязан к другому профилю Telegram.",
             parse_mode="HTML",
         )
         return
 
-    role = "admin" if message.from_user.id in settings.admin_ids else "player"
-    try:
-        await db.create_user(message.from_user.id, nick, role)
-    except Exception:
-        log.exception("Не удалось зарегистрировать Telegram ID %s", message.from_user.id)
+    if status == "db_error":
         await status_msg.edit_text("❌ Не удалось сохранить данные в базу данных.")
         return
 
-    await state.clear()
-    with contextlib.suppress(TelegramBadRequest):
-        await status_msg.delete()
+    # Если игрок пока не появился в логах (или временный сбой Nitrado) — ставим в очередь
+    await db.add_pending_registration(message.from_user.id, user_short_id)
+    await state.update_data(last_check_ts=time.monotonic())
 
-    await message.answer(
-        f"🎉 Аккаунт <b>{safe_nick}</b> успешно верифицирован и зарегистрирован!",
-        reply_markup=main_menu(role == "admin"),
+    reason_line = (
+        "⚠️ Сервер логов Nitrado временно не ответил, но "
+        if status == "api_error"
+        else f"⏳ Игрок с ID <code>{safe_short_id}</code> пока не появился в выгруженных логах.\n\n"
+             "💡 <b>Совет:</b> если вы уже на сервере — <b>сделайте любую эмоцию персонажем</b>, "
+             "это заставит сервер DayZ сбросить свежие данные в лог через 15–20 секунд.\n\n"
+    )
+
+    await status_msg.edit_text(
+        f"{reason_line}"
+        "Ваша заявка <b>поставлена в очередь</b>: вводить код заново не нужно — бот "
+        "<b>автоматически</b> завершит регистрацию и пришлёт меню, как только лог обновится.",
+        reply_markup=_pending_reg_keyboard(user_short_id),
         parse_mode="HTML",
     )
+
+
+@router.callback_query(F.data.startswith("reg_recheck:"))
+async def recheck_registration(callback: CallbackQuery, state: FSMContext, db, nitrado_api, settings):
+    # 1. Проверяем, не успел ли фоновый парсер уже завершить регистрацию
+    existing_user = await db.get_user(callback.from_user.id)
+    if existing_user:
+        await state.clear()
+        is_admin = callback.from_user.id in settings.admin_ids
+        safe_nick = html.escape(str(existing_user["game_nick"]))
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.delete()
+        await callback.message.answer(
+            f"🎉 Аккаунт <b>{safe_nick}</b> уже верифицирован!",
+            reply_markup=main_menu(is_admin),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    # 2. Кулдаун на ручной запрос к Nitrado API
+    data = await state.get_data()
+    now = time.monotonic()
+    last_ts = data.get("last_check_ts", 0.0)
+    if now - last_ts < CHECK_COOLDOWN:
+        left = int(CHECK_COOLDOWN - (now - last_ts))
+        await callback.answer(
+            f"⏳ Подождите еще {left} сек. перед следующей проверкой.",
+            show_alert=True,
+        )
+        return
+
+    await state.update_data(last_check_ts=now)
+    short_id = callback.data.split(":", 1)
+
+    status, nick = await _process_verification(
+        tg_id=callback.from_user.id,
+        user_short_id=short_id,
+        db=db,
+        nitrado_api=nitrado_api,
+        settings=settings,
+    )
+
+    if status == "ok" and nick:
+        await state.clear()
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.delete()
+        is_admin = callback.from_user.id in settings.admin_ids
+        await callback.message.answer(
+            f"🎉 Логи обновились! Аккаунт <b>{html.escape(nick)}</b> успешно зарегистрирован!",
+            reply_markup=main_menu(is_admin),
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    if status == "taken" and nick:
+        await db.remove_pending_registration(callback.from_user.id)
+        await callback.message.edit_text(
+            f"❌ Игровой аккаунт <b>{html.escape(nick)}</b> уже привязан к другому профилю Telegram.",
+            parse_mode="HTML",
+        )
+        await callback.answer()
+        return
+
+    await callback.answer(
+        "Пока пусто — Nitrado еще не обновил лог. Сделайте эмоцию в игре, бот уведомит вас сам!",
+        show_alert=True,
+    )
+
+
+@router.callback_query(F.data == "reg_reset")
+async def reset_registration(callback: CallbackQuery, state: FSMContext, db):
+    await db.remove_pending_registration(callback.from_user.id)
+    await state.set_state(Registration.waiting_for_data)
+    with contextlib.suppress(TelegramBadRequest):
+        await callback.message.edit_text(
+            "✏️ Отправьте <b>последние 8 символов вашего ID</b> заново:",
+            parse_mode="HTML",
+        )
+    await callback.answer()
 
 
 @router.callback_query(F.data == "menu")
