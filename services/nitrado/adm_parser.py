@@ -41,11 +41,12 @@ ANY_DEATH_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Паттерны попаданий для определения хедшотов
+# Паттерн попаданий для определения хедшотов (с поддержкой [HP: ...] перед hit by)
 HIT_PATTERN = re.compile(
-    r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<victim>[^"]+)"\s*\(id=[^)]+\)\s*'
-    r'hit\s+by\s+Player\s+"(?P<attacker>[^"]+)"\s*\(id=[^)]+\)\s*'
-    r'into\s+(?P<zone>[^(]+)\(',
+    r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<victim>[^"]+)"\s*\(id=[^)]+\)'
+    r'(?:\s*\[[^\]]*\])?\s*'
+    r'hit\s+by\s+Player\s+"(?P<attacker>[^"]+)"\s*\(id=[^)]+\)'
+    r'.*?\binto\s+(?P<zone>[^(]+)\(',
     re.IGNORECASE,
 )
 
@@ -56,8 +57,6 @@ BUILD_ACTION_PATTERN = re.compile(
     r'\s*:?\s*(?:placed|built|deployed)\s+(?P<item>.+?)\s*$',
     re.IGNORECASE,
 )
-
-
 def line_hash(line: str) -> str:
     return hashlib.sha1(line.strip().encode("utf-8", errors="ignore")).hexdigest()
 
@@ -108,6 +107,8 @@ def calc_distance_2d(
         return round(math.hypot(dx, dz), 1)
     except (TypeError, ValueError):
         return 0.0
+
+
 def extract_new_lines(lines: list[str], stop_at_hash: str | None) -> list[str]:
     """Возвращает только новые строки лога после строки с хэшем stop_at_hash."""
     if not stop_at_hash:
@@ -116,8 +117,6 @@ def extract_new_lines(lines: list[str], stop_at_hash: str | None) -> list[str]:
         if line_hash(lines[idx]) == stop_at_hash:
             return lines[idx + 1:]
     return lines
-
-
 def parse_adm_kills_and_deaths(
     file_name: str,
     content: str,
@@ -203,8 +202,6 @@ def parse_adm_kills_and_deaths(
             })
 
     return events, newest_hash
-
-
 def parse_adm_autoban_events(
     file_name: str,
     content: str,
@@ -258,4 +255,3 @@ def parse_adm_autoban_events(
                 })
 
     return events, newest_hash
-
