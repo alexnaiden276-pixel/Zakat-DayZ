@@ -41,17 +41,21 @@ def _build_unban_markup(nick: str) -> InlineKeyboardMarkup | None:
     ]])
 
 
-async def _notify_admins_safe(
+async def _send_safe(
     bot: Bot,
     chat_id: int,
     text: str,
-    markup: InlineKeyboardMarkup | None,
+    thread_id: int | None = None,
+    markup: InlineKeyboardMarkup | None = None,
 ) -> None:
-    """Безопасная отправка уведомления админам с обработкой флуд-контроля Telegram."""
+    """Безопасная отправка сообщения с обработкой флуд-контроля Telegram."""
+    if not chat_id:
+        return
     for _ in range(2):
         try:
             await bot.send_message(
                 chat_id=chat_id,
+                message_thread_id=thread_id or None,
                 text=text,
                 reply_markup=markup,
                 parse_mode="HTML",
@@ -61,11 +65,61 @@ async def _notify_admins_safe(
             logger.warning("[AUTOBAN] Флуд-контроль ТГ, ждём %s сек...", retry_err.retry_after)
             await asyncio.sleep(retry_err.retry_after + 0.5)
         except TelegramAPIError as tg_err:
-            logger.error("[AUTOBAN] Ошибка Telegram API при отправке уведомления: %s", tg_err)
+            logger.error("[AUTOBAN] Ошибка Telegram API при отправке (chat_id=%s): %s", chat_id, tg_err)
             return
         except Exception as err:
-            logger.error("[AUTOBAN] Непредвиденная ошибка при отправке уведомления: %s", err)
+            logger.error("[AUTOBAN] Непредвиденная ошибка при отправке: %s", err)
             return
+
+
+def _extract_zone_reason(zone, fallback: str) -> str:
+    """Извлекает пользовательскую причину бана из записи зоны или возвращает стандартную."""
+    try:
+        raw = str(zone["reason"] or "").strip()
+        return raw if raw else fallback
+    except Exception:
+        return fallback
+
+
+async def _notify_public_and_player(
+    bot: Bot,
+    db: Database,
+    settings: Settings,
+    nick: str,
+    zone_name: str,
+    reason_text: str,
+) -> None:
+    """Публикует пост об автобане в отдельную тему группы и отправляет ЛС забаненному игроку."""
+    ban_chat_id = getattr(settings, "ban_chat_id", None)
+    ban_thread_id = getattr(settings, "ban_thread_id", None)
+    if ban_chat_id:
+        public_text = (
+            f"🚨 <b>АВТОБАН НА СЕРВЕРЕ</b>\n\n"
+            f"👤 <b>Игрок:</b> <code>{html.escape(nick)}</code>\n"
+            f"📍 <b>Локация:</b> {html.escape(zone_name)}\n"
+            f"📋 <b>Причина:</b> {html.escape(reason_text)}"
+        )
+        await _send_safe(
+            bot=bot,
+            chat_id=ban_chat_id,
+            thread_id=ban_thread_id,
+            text=public_text,
+        )
+
+    user = await db.get_user_by_nick(nick)
+    if user and user["telegram_id"]:
+        pm_text = (
+            f"⛔ <b>Вы получили автоматический бан на сервере!</b>\n\n"
+            f"👤 <b>Игровой ник:</b> <code>{html.escape(nick)}</code>\n"
+            f"📍 <b>Локация:</b> {html.escape(zone_name)}\n"
+            f"📋 <b>Причина:</b> {html.escape(reason_text)}\n\n"
+            f"<i>Если вы считаете блокировку ошибочной — напишите в поддержку через меню бота.</i>"
+        )
+        await _send_safe(
+            bot=bot,
+            chat_id=int(user["telegram_id"]),
+            text=pm_text,
+        )
 async def start_autoban_service(
     bot: Bot,
     db: Database,
@@ -115,14 +169,29 @@ async def start_autoban_service(
                         elif nick.lower() not in banned_in_batch:
                             banned_in_batch.add(nick.lower())
                             ok = await nitrado.ban_player(nick)
+                            reason_text = _extract_zone_reason(
+                                matched,
+                                "Запрещённая постройка в недопустимой зоне",
+                            )
                             logger.warning(
-                                "[AUTOBAN] Автобан за стройку: игрок=%s, зона=%s, X=%.1f Z=%.1f, успех=%s",
+                                "[AUTOBAN] Автобан за стройку: игрок=%s, зона=%s, X=%.1f Z=%.1f, причина=%s, успех=%s",
                                 nick,
                                 matched["name"],
                                 px,
                                 pz,
+                                reason_text,
                                 ok,
                             )
+                            if ok:
+                                await _notify_public_and_player(
+                                    bot=bot,
+                                    db=db,
+                                    settings=settings,
+                                    nick=nick,
+                                    zone_name=str(matched["name"]),
+                                    reason_text=reason_text,
+                                )
+
                             if settings.admin_chat_id:
                                 markup = _build_unban_markup(nick)
                                 status_str = (
@@ -135,7 +204,7 @@ async def start_autoban_service(
                                     if markup
                                     else "\nℹ️ <i>Ник слишком длинный для кнопки — разбаньте через меню банов.</i>"
                                 )
-                                await _notify_admins_safe(
+                                await _send_safe(
                                     bot=bot,
                                     chat_id=settings.admin_chat_id,
                                     text=(
@@ -144,6 +213,7 @@ async def start_autoban_service(
                                         f"🏗 <b>Объект:</b> <code>{html.escape(str(ev.get('item', 'Неизвестно')))}</code>\n"
                                         f"📍 <b>Зона:</b> {html.escape(matched['name'])} "
                                         f"(<code>X: {px:.1f} | Z: {pz:.1f}</code>)\n"
+                                        f"📋 <b>Причина:</b> {html.escape(reason_text)}\n"
                                         f"📊 <b>Статус:</b> {status_str}{hint}"
                                     ),
                                     markup=markup,
@@ -184,13 +254,28 @@ async def start_autoban_service(
                             ok = await nitrado.ban_player(killer)
                             disp_x = vx if vx is not None else kx
                             disp_z = vz if vz is not None else kz
+                            reason_text = _extract_zone_reason(
+                                matched,
+                                "PvP-убийство в запретной зоне",
+                            )
                             logger.warning(
-                                "[AUTOBAN] Автобан за убийство: убийца=%s, жертва=%s, зона=%s, успех=%s",
+                                "[AUTOBAN] Автобан за убийство: убийца=%s, жертва=%s, зона=%s, причина=%s, успех=%s",
                                 killer,
                                 victim,
                                 matched["name"],
+                                reason_text,
                                 ok,
                             )
+                            if ok:
+                                await _notify_public_and_player(
+                                    bot=bot,
+                                    db=db,
+                                    settings=settings,
+                                    nick=killer,
+                                    zone_name=str(matched["name"]),
+                                    reason_text=reason_text,
+                                )
+
                             if settings.admin_chat_id:
                                 markup = _build_unban_markup(killer)
                                 status_str = (
@@ -203,7 +288,7 @@ async def start_autoban_service(
                                     if markup
                                     else "\nℹ️ <i>Ник слишком длинный для кнопки — разбаньте через меню банов.</i>"
                                 )
-                                await _notify_admins_safe(
+                                await _send_safe(
                                     bot=bot,
                                     chat_id=settings.admin_chat_id,
                                     text=(
@@ -212,6 +297,7 @@ async def start_autoban_service(
                                         f"⚰️ <b>Жертва:</b> <code>{html.escape(victim)}</code>\n"
                                         f"📍 <b>Зона:</b> {html.escape(matched['name'])} "
                                         f"(<code>X: {disp_x:.1f} | Z: {disp_z:.1f}</code>)\n"
+                                        f"📋 <b>Причина:</b> {html.escape(reason_text)}\n"
                                         f"📊 <b>Статус:</b> {status_str}{hint}"
                                     ),
                                     markup=markup,
