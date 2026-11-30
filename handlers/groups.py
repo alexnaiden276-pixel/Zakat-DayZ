@@ -9,7 +9,13 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -48,6 +54,15 @@ def _format_msk_dt(dt_str: str | None) -> str:
         return str(dt_str)
 
 
+async def _ensure_topic_slots_table(db) -> None:
+    """Создаёт таблицу пула переиспользуемых постов в теме, если её ещё нет."""
+    await db.execute(
+        """CREATE TABLE IF NOT EXISTS group_topic_slots (
+               message_id INTEGER PRIMARY KEY,
+               has_photo INTEGER NOT NULL DEFAULT 0,
+               freed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+           )"""
+    )
 async def _build_group_topic_card(db, settings, group_id: int) -> tuple[str, str | None] | None:
     """Формирует текст карточки группировки строго по шаблону и возвращает (text, photo_file_id)."""
     group = await db.fetchone("SELECT * FROM groups WHERE id = ?", (group_id,))
@@ -101,6 +116,77 @@ async def _build_group_topic_card(db, settings, group_id: int) -> tuple[str, str
 
     text = header + "\n".join(member_lines) + footer
     return text, photo_id
+
+
+async def _release_or_delete_topic_post(
+    bot: Bot, db, chat_id: int | str, msg_id: int, has_photo: bool
+) -> None:
+    """Удаляет пост из темы, а если прошло >48ч — переводит его в пул свободных слотов."""
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+        return
+    except TelegramAPIError as del_err:
+        logger.info(
+            "[GROUPS] Пост #%s нельзя удалить (%s), освобождаем слот для переиспользования...",
+            msg_id,
+            del_err,
+        )
+
+    placeholder_text = (
+        "🏴 <b>Свободный слот группировки</b>\n"
+        "<i>Место освободилось и будет занято при создании нового клана.</i>"
+    )
+    try:
+        if has_photo:
+            await bot.edit_message_caption(
+                chat_id=chat_id,
+                message_id=msg_id,
+                caption=placeholder_text,
+                parse_mode="HTML",
+            )
+        else:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=msg_id,
+                text=placeholder_text,
+                parse_mode="HTML",
+            )
+        await _ensure_topic_slots_table(db)
+        await db.execute(
+            "INSERT OR REPLACE INTO group_topic_slots (message_id, has_photo) VALUES (?, ?)",
+            (msg_id, 1 if has_photo else 0),
+        )
+    except TelegramAPIError as edit_err:
+        logger.warning("[GROUPS] Не удалось освободить слот #%s: %s", msg_id, edit_err)
+
+
+async def _try_edit_topic_post(
+    bot: Bot, chat_id: int | str, msg_id: int, has_photo: bool, text: str, photo_id: str | None
+) -> bool:
+    """Пытается отредактировать существующий пост в теме под новые данные."""
+    if not ((photo_id and has_photo) or (not photo_id and not has_photo)):
+        return False
+
+    try:
+        if photo_id:
+            await bot.edit_message_media(
+                chat_id=chat_id,
+                message_id=msg_id,
+                media=InputMediaPhoto(media=photo_id, caption=text, parse_mode="HTML"),
+            )
+        else:
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=msg_id,
+                text=text,
+                parse_mode="HTML",
+            )
+        return True
+    except TelegramAPIError as e:
+        if "message is not modified" in str(e).lower():
+            return True
+        logger.warning("[GROUPS] Не удалось отредактировать пост #%s: %s", msg_id, e)
+        return False
 async def sync_group_topic_post(bot: Bot, db, settings, group_id: int) -> None:
     """Публикует новую или редактирует существующую карточку группировки в теме Telegram-группы."""
     chat_id = getattr(settings, "groups_chat_id", None)
@@ -125,31 +211,32 @@ async def sync_group_topic_post(bot: Bot, db, settings, group_id: int) -> None:
     msg_id = group["topic_message_id"] if group else None
     had_photo = bool(group["topic_has_photo"]) if group else False
 
-    if msg_id and ((photo_id and had_photo) or (not photo_id and not had_photo)):
-        try:
-            if photo_id:
-                await bot.edit_message_media(
-                    chat_id=chat_id,
-                    message_id=msg_id,
-                    media=InputMediaPhoto(media=photo_id, caption=text, parse_mode="HTML"),
-                )
-            else:
-                await bot.edit_message_text(
-                    chat_id=chat_id,
-                    message_id=msg_id,
-                    text=text,
-                    parse_mode="HTML",
-                )
-            return
-        except TelegramAPIError as e:
-            if "message is not modified" in str(e).lower():
-                return
-            logger.warning("[GROUPS] Не удалось отредактировать карточку клана #%s (%s), пересоздаём...", group_id, e)
+    # 1. Если у клана уже есть пост и тип медиа совпадает — просто редактируем
+    if msg_id and await _try_edit_topic_post(bot, chat_id, msg_id, had_photo, text, photo_id):
+        return
 
+    # 2. Если у клана был пост другого типа (например, текст вместо фото) — удаляем или убираем в пул
     if msg_id:
-        with contextlib.suppress(Exception):
-            await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+        await _release_or_delete_topic_post(bot, db, chat_id, msg_id, had_photo)
 
+    # 3. Пробуем занять подходящий свободный слот из пула (чтобы не плодить новые сообщения)
+    await _ensure_topic_slots_table(db)
+    want_photo_flag = 1 if photo_id else 0
+    free_slot = await db.fetchone(
+        "SELECT message_id FROM group_topic_slots WHERE has_photo = ? ORDER BY freed_at ASC LIMIT 1",
+        (want_photo_flag,),
+    )
+    if free_slot:
+        slot_msg_id = int(free_slot["message_id"])
+        await db.execute("DELETE FROM group_topic_slots WHERE message_id = ?", (slot_msg_id,))
+        if await _try_edit_topic_post(bot, chat_id, slot_msg_id, bool(want_photo_flag), text, photo_id):
+            await db.execute(
+                "UPDATE groups SET topic_message_id = ?, topic_has_photo = ? WHERE id = ?",
+                (slot_msg_id, want_photo_flag, group_id),
+            )
+            return
+
+    # 4. Если подходящих свободных слотов нет — отправляем новое сообщение в тему
     try:
         if photo_id:
             sent = await bot.send_photo(
@@ -225,8 +312,6 @@ async def admin_flags_menu(event: Message | CallbackQuery, db, settings, state: 
         await event.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
         await event.answer()
 
-
-# --- ДОБАВЛЕНИЕ ФЛАГА ---
 
 @router.callback_query(F.data == "aflags:add")
 async def aflags_add_start(callback: CallbackQuery, state: FSMContext, settings):
@@ -332,8 +417,6 @@ async def aflags_add_photo_save(message: Message, state: FSMContext, db):
         reply_markup=markup,
         parse_mode="HTML",
     )
-# --- ПРОСМОТР, ПЕРЕИМЕНОВАНИЕ, ЗАМЕНА ФОТО И УДАЛЕНИЕ ФЛАГА ---
-
 async def _render_flag_detail(callback: CallbackQuery, db, flag_id: int) -> bool:
     fl = await db.get_group_flag_by_id(flag_id)
     if not fl:
@@ -351,7 +434,9 @@ async def _render_flag_detail(callback: CallbackQuery, db, flag_id: int) -> bool
         [InlineKeyboardButton(text="🖼 Загрузить / заменить картинку", callback_data=f"aflags:photo:{flag_id}")],
     ]
     if fl["photo_file_id"]:
-        rows.append([InlineKeyboardButton(text="🧹 Убрать картинку (оставить текст)", callback_data=f"aflags:clear_photo:{flag_id}")])
+        rows.append([
+            InlineKeyboardButton(text="🧹 Убрать картинку (оставить текст)", callback_data=f"aflags:clear_photo:{flag_id}")
+        ])
     rows.append([InlineKeyboardButton(text="🗑 Удалить флаг", callback_data=f"aflags:del_ask:{flag_id}")])
     rows.append([InlineKeyboardButton(text="⬅️ К списку флагов", callback_data="aflags:menu")])
 
@@ -363,10 +448,8 @@ async def _render_flag_detail(callback: CallbackQuery, db, flag_id: int) -> bool
 async def aflags_item_detail(callback: CallbackQuery, db, settings):
     if callback.from_user.id not in settings.admin_ids:
         return
-
     _, _, flag_id_str = callback.data.split(":", 2)
-    flag_id = int(flag_id_str)
-    if await _render_flag_detail(callback, db, flag_id):
+    if await _render_flag_detail(callback, db, int(flag_id_str)):
         await callback.answer()
 
 
@@ -375,8 +458,7 @@ async def aflags_rename_prompt(callback: CallbackQuery, state: FSMContext, setti
     if callback.from_user.id not in settings.admin_ids:
         return
     _, _, flag_id_str = callback.data.split(":", 2)
-    flag_id = int(flag_id_str)
-    await state.update_data(edit_flag_id=flag_id)
+    await state.update_data(edit_flag_id=int(flag_id_str))
     await state.set_state(AdminFlags.rename_name)
     await callback.message.edit_text("Введите <b>новое название флага</b> (или /cancel):", parse_mode="HTML")
     await callback.answer()
@@ -424,8 +506,7 @@ async def aflags_photo_prompt(callback: CallbackQuery, state: FSMContext, settin
     if callback.from_user.id not in settings.admin_ids:
         return
     _, _, flag_id_str = callback.data.split(":", 2)
-    flag_id = int(flag_id_str)
-    await state.update_data(edit_flag_id=flag_id)
+    await state.update_data(edit_flag_id=int(flag_id_str))
     await state.set_state(AdminFlags.replace_photo)
     await callback.message.edit_text("Отправьте <b>новую картинку (фото)</b> для этого флага (или /cancel):", parse_mode="HTML")
     await callback.answer()
@@ -624,6 +705,8 @@ async def _send_or_update_flag_carousel(
         await msg.answer_photo(photo=photo_id, caption=caption, reply_markup=markup, parse_mode="HTML")
     else:
         await msg.answer(text=caption, reply_markup=markup, parse_mode="HTML")
+
+
 # ==========================================
 # ГЛАВНОЕ МЕНЮ ГРУППИРОВКИ И СПИСОК КЛАНОВ
 # ==========================================
@@ -923,7 +1006,10 @@ async def group_add_prompt(callback: CallbackQuery, db, state: FSMContext):
         return
 
     await state.set_state(GroupManage.wait_invite_nick)
-    await callback.message.answer("Введите <b>игровой ник</b> игрока, которого хотите пригласить (или /cancel):", parse_mode="HTML")
+    await callback.message.answer(
+        "Введите <b>игровой ник</b> игрока, которого хотите пригласить (или /cancel):",
+        parse_mode="HTML",
+    )
     await callback.answer()
 
 
@@ -949,7 +1035,10 @@ async def group_add_process(message: Message, state: FSMContext, db, bot: Bot):
         return
     if target["group_id"]:
         await state.clear()
-        await message.answer(f"❌ Игрок <code>{html.escape(target['game_nick'])}</code> уже состоит в группировке.", parse_mode="HTML")
+        await message.answer(
+            f"❌ Игрок <code>{html.escape(target['game_nick'])}</code> уже состоит в группировке.",
+            parse_mode="HTML",
+        )
         return
 
     group = await db.fetchone("SELECT * FROM groups WHERE id = ?", (actor["group_id"],))
@@ -1031,7 +1120,10 @@ async def group_remove_prompt(callback: CallbackQuery, db, state: FSMContext):
         return
 
     await state.set_state(GroupManage.wait_kick_nick)
-    await callback.message.answer("Введите <b>игровой ник</b> участника для исключения (или /cancel):", parse_mode="HTML")
+    await callback.message.answer(
+        "Введите <b>игровой ник</b> участника для исключения (или /cancel):",
+        parse_mode="HTML",
+    )
     await callback.answer()
 
 
@@ -1065,7 +1157,12 @@ async def group_remove_process(message: Message, state: FSMContext, db, bot: Bot
     await state.clear()
     await sync_group_topic_post(bot, db, settings, group_id)
 
-    await message.answer(f"🗑 Игрок <code>{html.escape(target['game_nick'])}</code> исключён из группировки.", parse_mode="HTML")
+    await message.answer(
+        f"🗑 Игрок <code>{html.escape(target['game_nick'])}</code> исключён из группировки.",
+        parse_mode="HTML",
+    )
+
+
 @router.callback_query(F.data == "group:promote")
 async def group_promote_prompt(callback: CallbackQuery, db, state: FSMContext):
     user = await db.get_user(callback.from_user.id)
@@ -1074,7 +1171,10 @@ async def group_promote_prompt(callback: CallbackQuery, db, state: FSMContext):
         return
 
     await state.set_state(GroupManage.wait_promote_nick)
-    await callback.message.answer("Введите <b>игровой ник</b> участника для смены должности (или /cancel):", parse_mode="HTML")
+    await callback.message.answer(
+        "Введите <b>игровой ник</b> участника для смены должности (или /cancel):",
+        parse_mode="HTML",
+    )
     await callback.answer()
 
 
@@ -1135,8 +1235,6 @@ async def set_group_role(callback: CallbackQuery, db, bot: Bot, settings):
         parse_mode="HTML",
     )
     await callback.answer()
-
-
 # ==========================================
 # СМЕНА ФЛАГА, ОПИСАНИЯ, ВЫХОД И РОСПУСК
 # ==========================================
@@ -1217,6 +1315,8 @@ async def group_change_flag_save(callback: CallbackQuery, db, state: FSMContext,
 
     await callback.answer(f"✅ Флаг изменён на «{new_flag}»!", show_alert=True)
     await _return_to_group_menu()
+
+
 @router.callback_query(F.data == "group:edit_desc")
 async def group_edit_desc_prompt(callback: CallbackQuery, db, state: FSMContext):
     user = await db.get_user(callback.from_user.id)
@@ -1225,7 +1325,10 @@ async def group_edit_desc_prompt(callback: CallbackQuery, db, state: FSMContext)
         return
 
     await state.set_state(GroupManage.wait_new_desc)
-    await callback.message.answer("Введите новое <b>описание группировки</b> (до 500 символов) или /cancel:", parse_mode="HTML")
+    await callback.message.answer(
+        "Введите новое <b>описание группировки</b> (до 500 символов) или /cancel:",
+        parse_mode="HTML",
+    )
     await callback.answer()
 
 
@@ -1303,8 +1406,12 @@ async def group_dissolve_execute(callback: CallbackQuery, db, bot: Bot, settings
         return
 
     group_id = user["group_id"]
-    group = await db.fetchone("SELECT topic_message_id FROM groups WHERE id = ?", (group_id,))
+    group = await db.fetchone(
+        "SELECT topic_message_id, topic_has_photo FROM groups WHERE id = ?",
+        (group_id,),
+    )
     msg_id = group["topic_message_id"] if group else None
+    has_photo = bool(group["topic_has_photo"]) if group else False
 
     async with db.connect() as conn:
         await conn.execute("BEGIN IMMEDIATE")
@@ -1314,8 +1421,7 @@ async def group_dissolve_execute(callback: CallbackQuery, db, bot: Bot, settings
 
     chat_id = getattr(settings, "groups_chat_id", None)
     if chat_id and msg_id:
-        with contextlib.suppress(Exception):
-            await bot.delete_message(chat_id=chat_id, message_id=msg_id)
+        await _release_or_delete_topic_post(bot, db, chat_id, int(msg_id), has_photo)
 
     await callback.message.edit_text("💥 Группировка распущена.")
     await callback.answer()
