@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 
 from aiogram import Bot
 
@@ -40,24 +41,40 @@ async def start_online_salary(
                 logger.debug("[ONLINE_SALARY] Базовая награда за онлайн равна 0 — начисление пропущено.")
                 continue
 
-            _, online_nicks = await nitrado.get_online_players()
+            # Проверяем, активна ли Опасная зона
+            hz = None
+            if (
+                hotzone_service is not None
+                and hotzone_service.active_zone is not None
+                and hotzone_service.active_zone.get("status") == "active"
+            ):
+                hz = hotzone_service.active_zone
+
+            # Если зона активна — берём онлайн сразу с координатами за один FTP-запрос
+            if hz is not None:
+                _, pos_map = await nitrado.get_online_players_with_positions()
+                online_nicks = list(pos_map.keys())
+            else:
+                _, online_nicks = await nitrado.get_online_players()
+                pos_map = {}
+
             if not online_nicks:
                 logger.debug("[ONLINE_SALARY] На сервере нет игроков онлайн.")
                 continue
 
-            # Если активна Опасная зона — проверяем, кто из игроков находится внутри её радиуса
             inside_hotzone_lower: set[str] = set()
             zone_mult = 1.0
-            if hotzone_service is not None and hotzone_service.active_zone is not None:
-                hz = hotzone_service.active_zone
-                if hz.get("status") == "active":
-                    raw_inside = await nitrado.get_players_in_sell_zone(
-                        center_x=float(hz["x"]),
-                        center_z=float(hz["z"]),
-                        radius=float(hz["radius"]),
-                    )
-                    inside_hotzone_lower = {n.strip().lower() for n in raw_inside}
-                    zone_mult = float(hz.get("salary_mult", 3.0))
+            if hz is not None:
+                hz_x = float(hz["x"])
+                hz_z = float(hz["z"])
+                hz_r = float(hz["radius"])
+                zone_mult = float(hz.get("salary_mult", 3.0))
+
+                for nick, coords in pos_map.items():
+                    if coords is not None:
+                        px, pz = coords
+                        if math.hypot(px - hz_x, pz - hz_z) <= hz_r:
+                            inside_hotzone_lower.add(nick.strip().lower())
 
             rewards_map: dict[str, int] = {}
             boosted_players = 0
