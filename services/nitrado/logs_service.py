@@ -44,6 +44,22 @@ class NitradoLogsMixin(NitradoFTPMixin):
             return None
 
     @staticmethod
+    def _extract_player_from_line(line: str) -> tuple[str, str] | None:
+        """Извлекает (full_id, nick) из строки подключения, позиции или отключения."""
+        for pattern in (PLAYER_POS_PATTERN, DISCONNECT_PATTERN, *CONNECT_PATTERNS):
+            match = pattern.search(line)
+            if match:
+                groups = match.groupdict()
+                raw_nick = groups.get("nick")
+                raw_id = groups.get("id")
+                if raw_nick and raw_id:
+                    nick = raw_nick.strip()
+                    full_id = raw_id.strip()
+                    if len(full_id) >= 8 and nick:
+                        return full_id, nick
+        return None
+
+    @staticmethod
     def _search_short_id_via_ftp_sync(
         host: str,
         port: int,
@@ -66,13 +82,11 @@ class NitradoLogsMixin(NitradoFTPMixin):
                 text = buf.getvalue().decode("utf-8", errors="ignore")
 
                 for line in reversed(text.splitlines()):
-                    for pattern in CONNECT_PATTERNS:
-                        match = pattern.search(line)
-                        if match:
-                            nick = match.group("nick").strip()
-                            full_id = match.group("id").strip()
-                            if full_id.lower().endswith(target_suffix):
-                                return nick, full_id
+                    extracted = NitradoLogsMixin._extract_player_from_line(line)
+                    if extracted:
+                        full_id, nick = extracted
+                        if full_id.lower().endswith(target_suffix):
+                            return nick, full_id
             return None
         finally:
             NitradoFTPMixin._close_ftp(ftp)
@@ -91,6 +105,55 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка чтения FTP логов Nitrado: %s", e)
             return None
+    @staticmethod
+    def _collect_players_from_adm_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        limit: int = 2,
+    ) -> list[tuple[str, str]]:
+        """Скачивает свежие .ADM логи и возвращает уникальные пары (full_id, nick)."""
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        try:
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=limit)
+            if not recent_files:
+                return []
+
+            ftp.cwd("/")
+            ftp.cwd(target_dir)
+            players_by_short_id: dict[str, tuple[str, str]] = {}
+
+            for fname in reversed(recent_files):
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {fname}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
+
+                for line in text.splitlines():
+                    extracted = NitradoLogsMixin._extract_player_from_line(line)
+                    if extracted:
+                        full_id, nick = extracted
+                        players_by_short_id[full_id[-8:].lower()] = (full_id, nick)
+
+            return list(players_by_short_id.values())
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def collect_recent_players_from_adm(self, limit: int = 2) -> list[tuple[str, str]]:
+        """Асинхронно собирает список (full_id, nick) из свежих .ADM логов."""
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return []
+        try:
+            async with self._ftp_semaphore:
+                return await asyncio.to_thread(
+                    self._collect_players_from_adm_sync,
+                    *creds,
+                    limit,
+                )
+        except Exception as e:
+            logger.error("Ошибка сбора игроков из FTP логов Nitrado: %s", e)
+            return []
 
     @staticmethod
     def _search_id_by_nick_sync(
@@ -115,13 +178,11 @@ class NitradoLogsMixin(NitradoFTPMixin):
                 text = buf.getvalue().decode("utf-8", errors="ignore")
 
                 for line in reversed(text.splitlines()):
-                    for pattern in CONNECT_PATTERNS:
-                        match = pattern.search(line)
-                        if match:
-                            nick = match.group("nick").strip().lower()
-                            full_id = match.group("id").strip()
-                            if nick == clean_target:
-                                return full_id
+                    extracted = NitradoLogsMixin._extract_player_from_line(line)
+                    if extracted:
+                        full_id, nick = extracted
+                        if nick.lower() == clean_target:
+                            return full_id
             return None
         finally:
             NitradoFTPMixin._close_ftp(ftp)
@@ -394,13 +455,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         break
 
             if not is_online:
-                logger.info(
-                    "[SHOP_POS] Игрок nick='%s' (id='%s') не найден онлайн в %s. Встреченные ники: %s",
-                    target_nick,
-                    target_id,
-                    recent_files,
-                    sorted(seen_nicks),
-                )
                 return {
                     "is_fresh": False,
                     "reason": "Вы не найдены онлайн в логах сервера. Если вы уже в игре — сделайте любую эмоцию и подождите 15 сек.",
@@ -569,4 +623,3 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при парсинге событий гео-автобана из FTP логов: %s", e)
             return [], file_arg, hash_arg
-
