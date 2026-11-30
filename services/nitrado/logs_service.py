@@ -1,1 +1,572 @@
+import asyncio
+import logging
+import re
+from io import BytesIO
+from typing import Any, Callable
+
+from services.nitrado.adm_parser import (
+    ANY_DEATH_PATTERN,
+    CONNECT_PATTERNS,
+    DISCONNECT_PATTERN,
+    PLAYER_POS_PATTERN,
+    adm_elapsed_seconds,
+    line_hash,
+    parse_adm_autoban_events,
+    parse_adm_kills_and_deaths,
+)
+from services.nitrado.ftp_client import NitradoFTPMixin
+
+logger = logging.getLogger(__name__)
+
+
+class NitradoLogsMixin(NitradoFTPMixin):
+    """Чтение и анализ .ADM логов: онлайн игроков, координаты, убийства и гео-автобан."""
+
+    async def get_latest_adm_filename(self) -> str | None:
+        """Возвращает имя самого свежего .ADM лог-файла на сервере."""
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return None
+
+        def _worker() -> str | None:
+            ftp = self._open_ftp(*creds)
+            try:
+                _, files = self._find_adm_files_on_ftp(ftp, limit=1)
+                return next(iter(files), None)
+            finally:
+                self._close_ftp(ftp)
+
+        try:
+            async with self._ftp_semaphore:
+                return await asyncio.to_thread(_worker)
+        except Exception as e:
+            logger.error("Ошибка при получении имени .ADM файла: %s", e)
+            return None
+
+    @staticmethod
+    def _search_short_id_via_ftp_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        short_id_suffix: str,
+    ) -> tuple[str, str] | None:
+        target_suffix = short_id_suffix.strip().lower()
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        try:
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=3)
+            if not recent_files:
+                return None
+
+            ftp.cwd("/")
+            ftp.cwd(target_dir)
+            for fname in recent_files:
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {fname}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
+
+                for line in reversed(text.splitlines()):
+                    for pattern in CONNECT_PATTERNS:
+                        match = pattern.search(line)
+                        if match:
+                            nick = match.group("nick").strip()
+                            full_id = match.group("id").strip()
+                            if full_id.lower().endswith(target_suffix):
+                                return nick, full_id
+            return None
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def find_player_by_short_id(self, short_id_suffix: str) -> tuple[str, str] | None:
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return None
+        try:
+            async with self._ftp_semaphore:
+                return await asyncio.to_thread(
+                    self._search_short_id_via_ftp_sync,
+                    *creds,
+                    short_id_suffix,
+                )
+        except Exception as e:
+            logger.error("Ошибка чтения FTP логов Nitrado: %s", e)
+            return None
+
+    @staticmethod
+    def _search_id_by_nick_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        target_nick: str,
+    ) -> str | None:
+        clean_target = target_nick.strip().lower()
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        try:
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=4)
+            if not recent_files:
+                return None
+
+            ftp.cwd("/")
+            ftp.cwd(target_dir)
+            for fname in recent_files:
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {fname}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
+
+                for line in reversed(text.splitlines()):
+                    for pattern in CONNECT_PATTERNS:
+                        match = pattern.search(line)
+                        if match:
+                            nick = match.group("nick").strip().lower()
+                            full_id = match.group("id").strip()
+                            if nick == clean_target:
+                                return full_id
+            return None
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def find_player_id_in_logs(self, nick: str) -> str | None:
+        """Ищет уникальный ID игрока по его нику в последних .ADM логах."""
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return None
+        try:
+            async with self._ftp_semaphore:
+                return await asyncio.to_thread(self._search_id_by_nick_sync, *creds, nick)
+        except Exception as e:
+            logger.error("Ошибка при поиске ID игрока %s в логах: %s", nick, e)
+            return None
+    @staticmethod
+    def _parse_online_from_adm_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+    ) -> list[str]:
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        try:
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=1)
+            latest_file = next(iter(recent_files), None)
+            if not latest_file:
+                return []
+
+            ftp.cwd("/")
+            ftp.cwd(target_dir)
+            buf = BytesIO()
+            ftp.retrbinary(f"RETR {latest_file}", buf.write)
+            text = buf.getvalue().decode("utf-8", errors="ignore")
+
+            online_map: dict[str, str] = {}
+            for line in text.splitlines():
+                low = line.lower()
+                disc = DISCONNECT_PATTERN.search(line)
+                if disc:
+                    nick_key = disc.group("nick").strip().lower()
+                    online_map.pop(nick_key, None)
+                    continue
+
+                if "(dead)" in low:
+                    continue
+
+                connected_nick: str | None = None
+                for pattern in CONNECT_PATTERNS:
+                    m = pattern.search(line)
+                    if m:
+                        connected_nick = m.group("nick").strip()
+                        break
+
+                if not connected_nick and "disconnected" not in low:
+                    pos_m = PLAYER_POS_PATTERN.search(line)
+                    if pos_m:
+                        connected_nick = pos_m.group("nick").strip()
+
+                if connected_nick:
+                    online_map[connected_nick.lower()] = connected_nick
+
+            return list(online_map.values())
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def get_online_players(self) -> tuple[int, list[str]]:
+        """Возвращает (количество_онлайн, список_ников_онлайн)."""
+        gs = await self.get_server_status()
+        if not gs:
+            return 0, []
+
+        query = gs.get("query") or {}
+        count = int(query.get("player_current") or 0)
+        if count <= 0:
+            return 0, []
+
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return count, []
+
+        try:
+            async with self._ftp_semaphore:
+                nicks = await asyncio.to_thread(self._parse_online_from_adm_sync, *creds)
+            return count, nicks
+        except Exception as e:
+            logger.error("Ошибка при получении списка игроков онлайн из логов: %s", e)
+            return count, []
+
+    @staticmethod
+    def _parse_online_positions_from_adm_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+    ) -> dict[str, tuple[float, float] | None]:
+        """Возвращает словарь {game_nick: (x, z) или None} для игроков на сервере (2D-координаты карты)."""
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        try:
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=1)
+            latest_file = next(iter(recent_files), None)
+            if not latest_file:
+                return {}
+
+            ftp.cwd("/")
+            ftp.cwd(target_dir)
+            buf = BytesIO()
+            ftp.retrbinary(f"RETR {latest_file}", buf.write)
+            text = buf.getvalue().decode("utf-8", errors="ignore")
+
+            online_pos: dict[str, tuple[str, tuple[float, float] | None]] = {}
+            for line in text.splitlines():
+                low = line.lower()
+                disc = DISCONNECT_PATTERN.search(line)
+                if disc:
+                    nick_key = disc.group("nick").strip().lower()
+                    online_pos.pop(nick_key, None)
+                    continue
+
+                if "(dead)" in low:
+                    continue
+
+                pos_m = PLAYER_POS_PATTERN.search(line)
+                if pos_m and "disconnected" not in low:
+                    nick = pos_m.group("nick").strip()
+                    x_str, z_str = pos_m.group("x"), pos_m.group("z")
+                    coords = (float(x_str), float(z_str)) if (x_str is not None and z_str is not None) else None
+                    prev = online_pos.get(nick.lower())
+                    prev_coords = prev if prev else None
+                    online_pos[nick.lower()] = (nick, coords if coords is not None else prev_coords)
+                    continue
+
+                for pattern in CONNECT_PATTERNS:
+                    m = pattern.search(line)
+                    if m:
+                        nick = m.group("nick").strip()
+                        prev = online_pos.get(nick.lower())
+                        prev_coords = prev if prev else None
+                        online_pos[nick.lower()] = (nick, prev_coords)
+                        break
+
+            return {nick: coords for nick, coords in online_pos.values()}
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def get_online_players_with_positions(self) -> tuple[int, dict[str, tuple[float, float] | None]]:
+        """Возвращает (количество_онлайн, {nick: (x, z) | None}) для расчёта зарплаты с учётом Опасной зоны."""
+        gs = await self.get_server_status()
+        if not gs:
+            return 0, {}
+
+        query = gs.get("query") or {}
+        count = int(query.get("player_current") or 0)
+        if count <= 0:
+            return 0, {}
+
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return count, {}
+
+        try:
+            async with self._ftp_semaphore:
+                pos_map = await asyncio.to_thread(self._parse_online_positions_from_adm_sync, *creds)
+            return count, pos_map
+        except Exception as e:
+            logger.error("Ошибка при получении координат игроков онлайн из логов: %s", e)
+            return count, {}
+    @staticmethod
+    def _get_player_live_position_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        game_nick: str,
+        player_id: str | None = None,
+        max_age_seconds: int = 300,
+    ) -> dict[str, Any]:
+        """Ищет последнюю 3D-позицию живого игрока в последних .ADM файлах."""
+        target_nick = game_nick.strip().lower()
+        target_id = (player_id or "").strip().lower()
+
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        try:
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=2)
+            if not recent_files:
+                return {"is_fresh": False, "reason": "Лог-файл сервера (.ADM) ещё не создан."}
+
+            ftp.cwd("/")
+            ftp.cwd(target_dir)
+
+            lines: list[str] = []
+            for fname in reversed(recent_files):
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {fname}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
+                lines.extend(ln.strip() for ln in text.splitlines() if ln.strip())
+
+            if not lines:
+                return {"is_fresh": False, "reason": "Лог-файл сервера пуст."}
+
+            latest_adm_time: str | None = None
+            for ln in reversed(lines):
+                tm = re.match(r"^(\d{2}:\d{2}:\d{2})\s*\|", ln)
+                if tm:
+                    latest_adm_time = tm.group(1)
+                    break
+
+            if not latest_adm_time:
+                return {"is_fresh": False, "reason": "Не удалось определить текущее время лога сервера."}
+
+            is_online = False
+            is_dead = False
+            last_coords: tuple[float, float, float] | None = None
+            last_pos_time: str | None = None
+            seen_nicks: set[str] = set()
+
+            for line in lines:
+                tm = re.match(r"^(\d{2}:\d{2}:\d{2})\s*\|", line)
+                line_time = tm.group(1) if tm else None
+                low = line.lower()
+
+                disc = DISCONNECT_PATTERN.search(line)
+                if disc:
+                    d_nick = disc.group("nick").strip().lower()
+                    d_id = (disc.group("id") or "").strip().lower()
+                    seen_nicks.add(d_nick)
+                    if (target_id and d_id == target_id) or (target_nick and d_nick == target_nick):
+                        is_online = False
+                        last_coords = None
+                        last_pos_time = None
+                    continue
+
+                if "(dead)" in low:
+                    death_m = ANY_DEATH_PATTERN.match(line)
+                    if death_m:
+                        v_nick = death_m.group("victim").strip().lower()
+                        seen_nicks.add(v_nick)
+                        if v_nick == target_nick:
+                            is_dead = True
+                            last_coords = None
+                            last_pos_time = None
+                    continue
+
+                pos_m = PLAYER_POS_PATTERN.search(line)
+                if pos_m and "disconnected" not in low:
+                    p_nick = pos_m.group("nick").strip().lower()
+                    p_id = (pos_m.group("id") or "").strip().lower()
+                    seen_nicks.add(p_nick)
+                    if (target_id and p_id == target_id) or (target_nick and p_nick == target_nick):
+                        is_online = True
+                        is_dead = False
+                        if None not in (pos_m.group("x"), pos_m.group("z"), pos_m.group("y")) and line_time:
+                            last_coords = (
+                                float(pos_m.group("x")),
+                                float(pos_m.group("z")),
+                                float(pos_m.group("y")),
+                            )
+                            last_pos_time = line_time
+                    continue
+
+                for pattern in CONNECT_PATTERNS:
+                    m = pattern.search(line)
+                    if m:
+                        c_nick = m.group("nick").strip().lower()
+                        c_id = m.group("id").strip().lower()
+                        seen_nicks.add(c_nick)
+                        if (target_id and c_id == target_id) or (target_nick and c_nick == target_nick):
+                            is_online = True
+                            is_dead = False
+                        break
+
+            if not is_online:
+                logger.info(
+                    "[SHOP_POS] Игрок nick='%s' (id='%s') не найден онлайн в %s. Встреченные ники: %s",
+                    target_nick,
+                    target_id,
+                    recent_files,
+                    sorted(seen_nicks),
+                )
+                return {
+                    "is_fresh": False,
+                    "reason": "Вы не найдены онлайн в логах сервера. Если вы уже в игре — сделайте любую эмоцию и подождите 15 сек.",
+                }
+            if is_dead:
+                return {"is_fresh": False, "reason": "Ваш персонаж мёртв. Возродитесь и выйдите на открытое место."}
+            if not last_coords or not last_pos_time:
+                return {
+                    "is_fresh": False,
+                    "reason": "Сервер ещё не записал ваши координаты в лог. Сделайте любую эмоцию персонажем, подождите 15 сек. и нажмите «Обновить».",
+                }
+
+            age_sec = adm_elapsed_seconds(last_pos_time, latest_adm_time)
+            if age_sec is None or age_sec > max_age_seconds:
+                return {
+                    "is_fresh": False,
+                    "reason": f"Координаты устарели ({age_sec or '?'} сек. назад). Сделайте любую эмоцию в игре, подождите 15 сек. и нажмите «Обновить».",
+                }
+
+            coord_x, coord_z, coord_y_height = last_coords
+            return {
+                "is_fresh": True,
+                "x": coord_x,
+                "y_height": coord_y_height,
+                "z": coord_z,
+                "age_seconds": age_sec,
+                "adm_time": last_pos_time,
+            }
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def get_player_live_position(
+        self,
+        game_nick: str,
+        player_id: str | None = None,
+        max_age_seconds: int = 300,
+    ) -> dict[str, Any]:
+        """Возвращает актуальную 3D-позицию игрока (x, y_height, z) и статус её свежести из .ADM лога."""
+        gs = await self.get_server_status()
+        if not gs or str(gs.get("status", "")).lower() != "started":
+            return {"is_fresh": False, "reason": "Игровой сервер сейчас перезагружается или выключен."}
+
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return {"is_fresh": False, "reason": "Не удалось подключиться к FTP сервера."}
+
+        try:
+            async with self._ftp_semaphore:
+                return await asyncio.to_thread(
+                    self._get_player_live_position_sync,
+                    *creds,
+                    game_nick,
+                    player_id,
+                    max_age_seconds,
+                )
+        except Exception as e:
+            logger.error("Ошибка проверки позиции игрока %s: %s", game_nick, e)
+            return {"is_fresh": False, "reason": "Ошибка чтения логов сервера. Попробуйте через минуту."}
+    @staticmethod
+    def _fetch_adm_events_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        last_file: str | None,
+        last_hash: str | None,
+        parser_fn: Callable[[str, str, str | None], tuple[list[dict[str, Any]], str | None]],
+    ) -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        try:
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=3)
+            if not recent_files:
+                return [], last_file, last_hash, False
+
+            ftp.cwd("/")
+            ftp.cwd(target_dir)
+
+            if not last_file:
+                latest_name = recent_files
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {latest_name}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                newest_hash = line_hash(lines[-1]) if lines else None
+                return [], latest_name, newest_hash, True
+
+            chronological_files = list(reversed(recent_files))
+            if last_file in chronological_files:
+                start_idx = chronological_files.index(last_file)
+                files_to_read = chronological_files[start_idx:]
+            else:
+                files_to_read = chronological_files
+
+            all_events: list[dict[str, Any]] = []
+            final_file = last_file
+            final_hash = last_hash
+
+            for fname in files_to_read:
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {fname}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
+
+                stop_hash = last_hash if fname == last_file else None
+                file_events, f_newest_hash = parser_fn(fname, text, stop_hash)
+
+                all_events.extend(file_events)
+                final_file = fname
+                if f_newest_hash:
+                    final_hash = f_newest_hash
+
+            return all_events, final_file, final_hash, True
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def get_new_kills(
+        self,
+        last_file_name: str | None = None,
+        last_line_hash: str | None = None,
+        last_file: str | None = None,
+        last_hash: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, str | None]:
+        file_arg = last_file_name if last_file_name is not None else last_file
+        hash_arg = last_line_hash if last_line_hash is not None else last_hash
+
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return [], file_arg, hash_arg
+        try:
+            async with self._ftp_semaphore:
+                events, final_file, final_hash, _ = await asyncio.to_thread(
+                    self._fetch_adm_events_sync,
+                    *creds,
+                    file_arg,
+                    hash_arg,
+                    parse_adm_kills_and_deaths,
+                )
+            return events, final_file, final_hash
+        except Exception as e:
+            logger.error("Ошибка при парсинге убийств из FTP логов Nitrado: %s", e)
+            return [], file_arg, hash_arg
+
+    async def get_new_autoban_events(
+        self,
+        last_file_name: str | None = None,
+        last_line_hash: str | None = None,
+        last_file: str | None = None,
+        last_hash: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, str | None]:
+        """Возвращает новые события постройки и PvP-убийств из .ADM логов для проверки гео-автобана."""
+        file_arg = last_file_name if last_file_name is not None else last_file
+        hash_arg = last_line_hash if last_line_hash is not None else last_hash
+
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return [], file_arg, hash_arg
+        try:
+            async with self._ftp_semaphore:
+                events, final_file, final_hash, _ = await asyncio.to_thread(
+                    self._fetch_adm_events_sync,
+                    *creds,
+                    file_arg,
+                    hash_arg,
+                    parse_adm_autoban_events,
+                )
+            return events, final_file, final_hash
+        except Exception as e:
+            logger.error("Ошибка при парсинге событий гео-автобана из FTP логов: %s", e)
+            return [], file_arg, hash_arg
 
