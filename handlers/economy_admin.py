@@ -368,7 +368,7 @@ async def asub_add_save(message: Message, db, state: FSMContext):
 
 @router.callback_query(F.data.startswith("asub:view:"))
 async def asub_detail(callback: CallbackQuery, db):
-    sub_id = int(callback.data.split(":"))
+    sub_id = int(callback.data.split(":")[индекс 2])
     sub = await db.get_subcategory(sub_id)
     if not sub:
         await callback.answer("Подкатегория не найдена", show_alert=True)
