@@ -253,7 +253,11 @@ class NitradoLogsMixin(NitradoFTPMixin):
     async def get_online_players(self) -> tuple[int, list[str]]:
         """Возвращает (количество_онлайн, список_ников_онлайн)."""
         gs = await self.get_server_status()
-        if not gs or str(gs.get("status", "")).lower() != "started":
+        if not gs:
+            return 0, []
+
+        status = str(gs.get("status", "")).lower()
+        if status and status != "started":
             return 0, []
 
         query = gs.get("query") or {}
@@ -270,6 +274,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при получении списка игроков онлайн из логов: %s", e)
             return api_count, []
+   
     @staticmethod
     def _parse_online_positions_from_adm_sync(
         host: str,
