@@ -67,7 +67,7 @@ async def admin_shop_menu(event: Message | CallbackQuery, db, state: FSMContext 
         await state.set_state(None)
 
     cats = await db.get_shop_categories()
-    first_slug = str(cats[индекс 0]["slug"]) if cats else "weapon"
+    first_slug = str(cats[0]["slug"]) if cats else "weapon"
 
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
