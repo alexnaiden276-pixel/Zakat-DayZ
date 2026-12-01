@@ -207,43 +207,44 @@ class NitradoLogsMixin(NitradoFTPMixin):
     ) -> list[str]:
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
         try:
-            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=1)
-            latest_file = next(iter(recent_files), None)
-            if not latest_file:
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=2)
+            if not recent_files:
                 return []
 
             ftp.cwd("/")
             ftp.cwd(target_dir)
-            buf = BytesIO()
-            ftp.retrbinary(f"RETR {latest_file}", buf.write)
-            text = buf.getvalue().decode("utf-8", errors="ignore")
 
             online_map: dict[str, str] = {}
-            for line in text.splitlines():
-                low = line.lower()
-                disc = DISCONNECT_PATTERN.search(line)
-                if disc:
-                    nick_key = disc.group("nick").strip().lower()
-                    online_map.pop(nick_key, None)
-                    continue
+            for fname in reversed(recent_files):
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {fname}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
 
-                if "(dead)" in low:
-                    continue
+                for line in text.splitlines():
+                    low = line.lower()
+                    disc = DISCONNECT_PATTERN.search(line)
+                    if disc:
+                        nick_key = disc.group("nick").strip().lower()
+                        online_map.pop(nick_key, None)
+                        continue
 
-                connected_nick: str | None = None
-                for pattern in CONNECT_PATTERNS:
-                    m = pattern.search(line)
-                    if m:
-                        connected_nick = m.group("nick").strip()
-                        break
+                    if "(dead)" in low:
+                        continue
 
-                if not connected_nick and "disconnected" not in low:
-                    pos_m = PLAYER_POS_PATTERN.search(line)
-                    if pos_m:
-                        connected_nick = pos_m.group("nick").strip()
+                    connected_nick: str | None = None
+                    for pattern in CONNECT_PATTERNS:
+                        m = pattern.search(line)
+                        if m:
+                            connected_nick = m.group("nick").strip()
+                            break
 
-                if connected_nick:
-                    online_map[connected_nick.lower()] = connected_nick
+                    if not connected_nick and "disconnected" not in low:
+                        pos_m = PLAYER_POS_PATTERN.search(line)
+                        if pos_m:
+                            connected_nick = pos_m.group("nick").strip()
+
+                    if connected_nick:
+                        online_map[connected_nick.lower()] = connected_nick
 
             return list(online_map.values())
         finally:
