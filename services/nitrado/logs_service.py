@@ -654,3 +654,200 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при парсинге событий гео-автобана из FTP логов: %s", e)
             return [], file_arg, hash_arg
+
+    async def get_new_autoban_events(
+        self,
+        last_file_name: str | None = None,
+        last_line_hash: str | None = None,
+        last_file: str | None = None,
+        last_hash: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, str | None]:
+        """Возвращает новые события постройки и PvP-убийств из .ADM логов для проверки гео-автобана."""
+        file_arg = last_file_name if last_file_name is not None else last_file
+        hash_arg = last_line_hash if last_line_hash is not None else last_hash
+
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return [], file_arg, hash_arg
+        try:
+            async with self._ftp_semaphore:
+                events, final_file, final_hash, _ = await asyncio.to_thread(
+                    self._fetch_adm_events_sync,
+                    *creds,
+                    file_arg,
+                    hash_arg,
+                    parse_adm_autoban_events,
+                )
+            return events, final_file, final_hash
+        except Exception as e:
+            logger.error("Ошибка при парсинге событий гео-автобана из FTP логов: %s", e)
+            return [], file_arg, hash_arg
+
+    @staticmethod
+    def _calc_minutes_from_adm_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        last_file: str | None,
+        last_hash: str | None,
+    ) -> tuple[dict[str, tuple[float, tuple[float, float] | None]], str | None, str | None]:
+        """
+        Считает фактические минуты онлайна игроков по новым строкам .ADM логов.
+        Корректно обрабатывает задержку сброса буфера и переход через рестарт сервера.
+        Возвращает: ({nick: (minutes, last_coords_2d)}, final_file, final_hash).
+        """
+        from services.nitrado.adm_parser import extract_new_lines, parse_adm_seconds
+
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        try:
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=4)
+            if not recent_files:
+                return {}, last_file, last_hash
+
+            ftp.cwd("/")
+            ftp.cwd(target_dir)
+
+            chronological_files = list(reversed(recent_files))
+
+            if not last_file:
+                latest_name = chronological_files[-1]
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {latest_name}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                newest_hash = line_hash(lines[-1]) if lines else None
+                return {}, latest_name, newest_hash
+
+            if last_file in chronological_files:
+                start_idx = chronological_files.index(last_file)
+                files_to_read = chronological_files[start_idx:]
+            else:
+                files_to_read = chronological_files
+
+            total_seconds: dict[str, int] = {}
+            display_nicks: dict[str, str] = {}
+            last_coords: dict[str, tuple[float, float] | None] = {}
+
+            final_file = last_file
+            final_hash = last_hash
+
+            for fname in files_to_read:
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {fname}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                if not lines:
+                    final_file = fname
+                    continue
+
+                f_newest_hash = line_hash(lines[-1])
+                stop_hash = last_hash if fname == last_file else None
+                new_lines = extract_new_lines(lines, stop_hash)
+
+                active_since: dict[str, int] = {}
+                last_seen: dict[str, int] = {}
+                file_last_sec: int | None = None
+
+                for line in new_lines:
+                    tm = re.match(r"^(\d{2}:\d{2}:\d{2})\s*\|", line)
+                    if not tm:
+                        continue
+                    sec = parse_adm_seconds(tm.group(1))
+                    if sec is None:
+                        continue
+
+                    if file_last_sec is not None and sec < file_last_sec - 43200:
+                        sec += 86400
+                    file_last_sec = sec
+                    low = line.lower()
+
+                    disc = DISCONNECT_PATTERN.search(line)
+                    if disc:
+                        n_raw = disc.group("nick").strip()
+                        n_key = n_raw.lower()
+                        if n_key in active_since:
+                            total_seconds[n_key] = total_seconds.get(n_key, 0) + max(0, sec - active_since[n_key])
+                            active_since.pop(n_key, None)
+                            last_seen.pop(n_key, None)
+                        continue
+
+                    if "(dead)" in low:
+                        death_m = ANY_DEATH_PATTERN.match(line)
+                        if death_m:
+                            n_key = death_m.group("victim").strip().lower()
+                            if n_key in active_since:
+                                total_seconds[n_key] = total_seconds.get(n_key, 0) + max(0, sec - active_since[n_key])
+                                active_since.pop(n_key, None)
+                                last_seen.pop(n_key, None)
+                        continue
+
+                    nick_found: str | None = None
+                    coords_found: tuple[float, float] | None = None
+
+                    pos_m = PLAYER_POS_PATTERN.search(line)
+                    if pos_m and "disconnected" not in low:
+                        nick_found = pos_m.group("nick").strip()
+                        x_s, z_s = pos_m.group("x"), pos_m.group("z")
+                        if x_s is not None and z_s is not None:
+                            coords_found = (float(x_s), float(z_s))
+                    else:
+                        for pattern in CONNECT_PATTERNS:
+                            m = pattern.search(line)
+                            if m:
+                                nick_found = m.group("nick").strip()
+                                break
+
+                    if nick_found:
+                        n_key = nick_found.lower()
+                        display_nicks[n_key] = nick_found
+                        if coords_found is not None:
+                            last_coords[n_key] = coords_found
+                        elif n_key not in last_coords:
+                            last_coords[n_key] = None
+
+                        if n_key not in active_since:
+                            active_since[n_key] = sec
+                        last_seen[n_key] = sec
+
+                if file_last_sec is not None:
+                    for n_key, start_sec in active_since.items():
+                        end_sec = last_seen.get(n_key, file_last_sec)
+                        if file_last_sec - end_sec <= 360:
+                            end_sec = file_last_sec
+                        total_seconds[n_key] = total_seconds.get(n_key, 0) + max(0, end_sec - start_sec)
+
+                final_file = fname
+                final_hash = f_newest_hash
+
+            result: dict[str, tuple[float, tuple[float, float] | None]] = {}
+            for n_key, secs in total_seconds.items():
+                mins = round(secs / 60.0, 2)
+                if mins > 0:
+                    result[display_nicks[n_key]] = (mins, last_coords.get(n_key))
+
+            return result, final_file, final_hash
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def get_salary_session_minutes(
+        self,
+        last_file: str | None,
+        last_hash: str | None,
+    ) -> tuple[dict[str, tuple[float, tuple[float, float] | None]], str | None, str | None]:
+        """Асинхронно возвращает накопленные минуты онлайна по новым записям .ADM логов."""
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return {}, last_file, last_hash
+        try:
+            async with self._ftp_semaphore:
+                return await asyncio.to_thread(
+                    self._calc_minutes_from_adm_sync,
+                    *creds,
+                    last_file,
+                    last_hash,
+                )
+        except Exception as e:
+            logger.error("[ONLINE_SALARY] Ошибка расчёта минут из .ADM логов: %s", e)
+            return {}, last_file, last_hash
+
