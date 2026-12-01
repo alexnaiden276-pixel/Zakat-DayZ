@@ -320,7 +320,7 @@ async def _render_asub_cat(callback: CallbackQuery, db, slug: str) -> None:
 @router.callback_query(F.data.startswith("asub:cat:"))
 async def asub_cat_view(callback: CallbackQuery, db, state: FSMContext):
     await state.set_state(None)
-    slug = callback.data.split(":", 2)[индекс 2]
+    slug = callback.data.split(":", 2)[2]
     await _render_asub_cat(callback, db, slug)
     await callback.answer()
 
