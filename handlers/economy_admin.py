@@ -327,7 +327,7 @@ async def asub_cat_view(callback: CallbackQuery, db, state: FSMContext):
 
 @router.callback_query(F.data.startswith("asub:add:"))
 async def asub_add_start(callback: CallbackQuery, state: FSMContext):
-    slug = callback.data.split(":", 2)[индекс 2]
+    slug = callback.data.split(":", 2)[2]
     await state.update_data(sub_target_cat=slug)
     await state.set_state(AdminShop.sub_create_title)
     await safe_render_menu(
