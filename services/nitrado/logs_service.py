@@ -90,7 +90,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             return None
         finally:
             NitradoFTPMixin._close_ftp(ftp)
-
     async def find_player_by_short_id(self, short_id_suffix: str) -> tuple[str, str] | None:
         creds = await self._get_ftp_credentials()
         if not creds:
@@ -105,6 +104,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка чтения FTP логов Nitrado: %s", e)
             return None
+
     @staticmethod
     def _collect_players_from_adm_sync(
         host: str,
@@ -207,7 +207,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
     ) -> list[str]:
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
         try:
-            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=2)
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=3)
             if not recent_files:
                 return []
 
@@ -249,32 +249,35 @@ class NitradoLogsMixin(NitradoFTPMixin):
             return list(online_map.values())
         finally:
             NitradoFTPMixin._close_ftp(ftp)
-            
+
     async def get_online_players(self) -> tuple[int, list[str]]:
         """Возвращает (количество_онлайн, список_ников_онлайн)."""
-        gs = await self.get_server_status()
-        if not gs:
-            return 0, []
-
-        status = str(gs.get("status", "")).lower()
-        if status and status != "started":
-            return 0, []
-
-        query = gs.get("query") or {}
-        api_count = int(query.get("player_current") or 0)
-
         creds = await self._get_ftp_credentials()
         if not creds:
-            return api_count, []
+            logger.warning("[ONLINE] Не получены FTP-реквизиты для чтения онлайна.")
+            return 0, []
 
         try:
             async with self._ftp_semaphore:
                 nicks = await asyncio.to_thread(self._parse_online_from_adm_sync, *creds)
-            return max(api_count, len(nicks)), nicks
         except Exception as e:
-            logger.error("Ошибка при получении списка игроков онлайн из логов: %s", e)
-            return api_count, []
-   
+            logger.error("[ONLINE] Ошибка при получении списка игроков онлайн из логов: %s", e)
+            return 0, []
+
+        api_count = 0
+        gs = await self.get_server_status()
+        if gs:
+            query = gs.get("query") or {}
+            api_count = int(query.get("player_current") or 0)
+
+        if api_count > 0 and not nicks:
+            logger.warning(
+                "[ONLINE] Nitrado API показывает %d игроков, но в .ADM не найдено ни одного ника.",
+                api_count,
+            )
+
+        return max(api_count, len(nicks)), nicks
+
     @staticmethod
     def _parse_online_positions_from_adm_sync(
         host: str,
@@ -285,7 +288,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
         """Возвращает словарь {game_nick: (x, z) или None} для игроков на сервере (2D-координаты карты)."""
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
         try:
-            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=2)
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=3)
             if not recent_files:
                 return {}
 
@@ -331,27 +334,33 @@ class NitradoLogsMixin(NitradoFTPMixin):
             return {nick: coords for nick, coords in online_pos.values()}
         finally:
             NitradoFTPMixin._close_ftp(ftp)
-
     async def get_online_players_with_positions(self) -> tuple[int, dict[str, tuple[float, float] | None]]:
         """Возвращает (количество_онлайн, {nick: (x, z) | None}) для расчёта зарплаты с учётом Опасной зоны."""
-        gs = await self.get_server_status()
-        if not gs or str(gs.get("status", "")).lower() != "started":
-            return 0, {}
-
-        query = gs.get("query") or {}
-        api_count = int(query.get("player_current") or 0)
-
         creds = await self._get_ftp_credentials()
         if not creds:
-            return api_count, {}
+            logger.warning("[ONLINE] Не получены FTP-реквизиты для чтения позиций онлайна.")
+            return 0, {}
 
         try:
             async with self._ftp_semaphore:
                 pos_map = await asyncio.to_thread(self._parse_online_positions_from_adm_sync, *creds)
-            return max(api_count, len(pos_map)), pos_map
         except Exception as e:
-            logger.error("Ошибка при получении координат игроков онлайн из логов: %s", e)
-            return api_count, {}
+            logger.error("[ONLINE] Ошибка при получении координат игроков онлайн из логов: %s", e)
+            return 0, {}
+
+        api_count = 0
+        gs = await self.get_server_status()
+        if gs:
+            query = gs.get("query") or {}
+            api_count = int(query.get("player_current") or 0)
+
+        if api_count > 0 and not pos_map:
+            logger.warning(
+                "[ONLINE] Nitrado API показывает %d игроков, но парсер позиций .ADM вернул пустой словарь.",
+                api_count,
+            )
+
+        return max(api_count, len(pos_map)), pos_map
 
     @staticmethod
     def _get_player_live_position_sync(
@@ -445,7 +454,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
                             )
                             last_pos_time = line_time
                     continue
-
                 for pattern in CONNECT_PATTERNS:
                     m = pattern.search(line)
                     if m:
@@ -516,6 +524,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка проверки позиции игрока %s: %s", game_nick, e)
             return {"is_fresh": False, "reason": "Ошибка чтения логов сервера. Попробуйте через минуту."}
+
     @staticmethod
     def _fetch_adm_events_sync(
         host: str,
@@ -534,11 +543,10 @@ class NitradoLogsMixin(NitradoFTPMixin):
 
             ftp.cwd("/")
             ftp.cwd(target_dir)
-            
+
             if not last_file:
                 latest_name = recent_files[0]
                 buf = BytesIO()
-
                 ftp.retrbinary(f"RETR {latest_name}", buf.write)
                 text = buf.getvalue().decode("utf-8", errors="ignore")
                 lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -597,7 +605,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                 )
             return events, final_file, final_hash
         except Exception as e:
-            logger.error("Ошибка при парсинге убийств из FTP логов Nitrado: %s", e)
+            logger.error("Ошибка при парсинге убийств из FTP логов: %s", e)
             return [], file_arg, hash_arg
 
     async def get_new_autoban_events(
