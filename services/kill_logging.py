@@ -279,7 +279,7 @@ async def start_kill_logging(
     last_file_name = (await db.get_setting("last_kill_log_file")) or None
     last_line_hash = (await db.get_setting("last_kill_log_hash")) or None
 
-    cached_server_name = "RUSSVET"
+    cached_server_name = "Zakat Dayz"
     last_name_fetch = 0.0
 
     while True:
