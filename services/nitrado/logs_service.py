@@ -532,7 +532,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
             ftp.cwd(target_dir)
 
             if not last_file:
-                latest_name = recent_files
+                latest_name = recent_files[0]
                 buf = BytesIO()
                 ftp.retrbinary(f"RETR {latest_name}", buf.write)
                 text = buf.getvalue().decode("utf-8", errors="ignore")
