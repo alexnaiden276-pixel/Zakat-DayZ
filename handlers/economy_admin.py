@@ -885,8 +885,8 @@ async def ashop_move_apply(callback: CallbackQuery, db):
 @router.callback_query(F.data.startswith("ashop_fld:"))
 async def ashop_field_prompt(callback: CallbackQuery, state: FSMContext):
     parts = callback.data.split(":")
-    field, item_id = parts, int(parts)
-    page = int(parts) if len(parts) > 3 else 0
+    field, item_id = parts[индекс 1], int(parts[индекс 2])
+    page = int(parts[индекс 3]) if len(parts) > 3 else 0
     prompts = {
         "display_name": "Введите новое отображаемое название товара (до 45 символов):",
         "game_classname": "Введите новый игровой classname (латиница, цифры, _):",
