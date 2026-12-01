@@ -183,7 +183,7 @@ async def _render_acat_detail(callback: CallbackQuery, db, cat_id: int) -> bool:
 @router.callback_query(F.data.startswith("acat:view:"))
 async def acat_view(callback: CallbackQuery, db, state: FSMContext):
     await state.set_state(None)
-    cat_id = int(callback.data.split(":"))
+    cat_id = int(callback.data.split(":")[индекс 2])
     if await _render_acat_detail(callback, db, cat_id):
         await callback.answer()
 
@@ -199,7 +199,7 @@ async def acat_move(callback: CallbackQuery, db):
 
 @router.callback_query(F.data.startswith("acat:rename:"))
 async def acat_rename_start(callback: CallbackQuery, state: FSMContext):
-    cat_id = int(callback.data.split(":"))
+    cat_id = int(callback.data.split(":")[индекс 2])
     await state.update_data(edit_cat_id=cat_id)
     await state.set_state(AdminShop.cat_rename_title)
     await safe_render_menu(
