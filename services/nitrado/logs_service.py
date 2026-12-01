@@ -346,16 +346,13 @@ class NitradoLogsMixin(NitradoFTPMixin):
     async def get_online_players_with_positions(self) -> tuple[int, dict[str, tuple[float, float] | None]]:
         """Возвращает (количество_онлайн, {nick: (x, z) | None}) для расчёта зарплаты с учётом Опасной зоны."""
         creds = await self._get_ftp_credentials()
-        if not creds:
-            logger.warning("[ONLINE] Не получены FTP-реквизиты для чтения позиций онлайна.")
-            return 0, {}
-
-        try:
-            async with self._ftp_semaphore:
-                pos_map = await asyncio.to_thread(self._parse_online_positions_from_adm_sync, *creds)
-        except Exception as e:
-            logger.error("[ONLINE] Ошибка при получении координат игроков онлайн из логов: %s", e)
-            return 0, {}
+        pos_map: dict[str, tuple[float, float] | None] = {}
+        if creds:
+            try:
+                async with self._ftp_semaphore:
+                    pos_map = await asyncio.to_thread(self._parse_online_positions_from_adm_sync, *creds)
+            except Exception as e:
+                logger.error("[ONLINE] Ошибка при получении координат игроков онлайн из логов: %s", e)
 
         api_count = 0
         gs = await self.get_server_status()
@@ -363,13 +360,26 @@ class NitradoLogsMixin(NitradoFTPMixin):
             query = gs.get("query") or {}
             api_count = int(query.get("player_current") or 0)
 
+        # Если .ADM ещё не записался после рестарта, добираем ники из Nitrado Player API (без координат -> базовая зарплата)
+        if (api_count > 0 and len(pos_map) < api_count) or not pos_map:
+            get_api_players = getattr(self, "get_nitrado_online_player_names", None)
+            if callable(get_api_players):
+                api_nicks = await get_api_players()
+                if api_nicks:
+                    existing_lower = {n.lower() for n in pos_map}
+                    for an in api_nicks:
+                        if an.lower() not in existing_lower:
+                            pos_map[an] = None
+                            existing_lower.add(an.lower())
+
         if api_count > 0 and not pos_map:
             logger.warning(
-                "[ONLINE] Nitrado API показывает %d игроков, но парсер позиций .ADM вернул пустой словарь.",
+                "[ONLINE] Nitrado API показывает %d игроков, но ни в .ADM, ни в Player API ники не найдены.",
                 api_count,
             )
 
         return max(api_count, len(pos_map)), pos_map
+
 
     @staticmethod
     def _get_player_live_position_sync(
