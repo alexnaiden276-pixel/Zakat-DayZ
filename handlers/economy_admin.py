@@ -390,7 +390,7 @@ async def asub_detail(callback: CallbackQuery, db):
 
 @router.callback_query(F.data.startswith("asub:rename:"))
 async def asub_rename_start(callback: CallbackQuery, state: FSMContext):
-    sub_id = int(callback.data.split(":"))
+    sub_id = int(callback.data.split(":")[индекс 2])
     await state.update_data(edit_sub_id=sub_id)
     await state.set_state(AdminShop.sub_rename_title)
     await safe_render_menu(
