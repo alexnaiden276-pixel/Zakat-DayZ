@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from ftplib import FTP, error_perm
 from io import BytesIO
 from typing import Any
@@ -108,7 +109,12 @@ class NitradoFTPMixin:
         if not adm_files:
             return "", []
 
-        adm_files.sort(reverse=True)
+        # Активный лог без даты (DayZServer_PS4_x64.ADM) всегда должен идти первым
+        def _adm_sort_key(filename: str) -> tuple[int, str]:
+            has_date = bool(re.search(r"\d{4}-\d{2}-\d{2}", filename))
+            return (0 if has_date else 1, filename)
+
+        adm_files.sort(key=_adm_sort_key, reverse=True)
         return target_dir, adm_files[:limit]
 
     @staticmethod
@@ -174,4 +180,3 @@ class NitradoFTPMixin:
                 continue
         logger.error("Не найдена папка custom на FTP Nitrado")
         return None
-
