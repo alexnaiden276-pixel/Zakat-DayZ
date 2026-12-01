@@ -13,6 +13,7 @@ from services.nitrado.adm_parser import (
     line_hash,
     parse_adm_autoban_events,
     parse_adm_kills_and_deaths,
+    parse_adm_seconds,
 )
 from services.nitrado.ftp_client import NitradoFTPMixin
 
@@ -42,7 +43,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при получении имени .ADM файла: %s", e)
             return None
-
     @staticmethod
     def _extract_player_from_line(line: str) -> tuple[str, str] | None:
         """Извлекает (full_id, nick) из строки подключения, позиции или отключения."""
@@ -90,6 +90,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
             return None
         finally:
             NitradoFTPMixin._close_ftp(ftp)
+
     async def find_player_by_short_id(self, short_id_suffix: str) -> tuple[str, str] | None:
         creds = await self._get_ftp_credentials()
         if not creds:
@@ -104,7 +105,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка чтения FTP логов Nitrado: %s", e)
             return None
-
     @staticmethod
     def _collect_players_from_adm_sync(
         host: str,
@@ -216,6 +216,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
 
             online_map: dict[str, str] = {}
             for fname in reversed(recent_files):
+                online_map.clear()  # Новый .ADM файл = новый запуск после рестарта
                 buf = BytesIO()
                 ftp.retrbinary(f"RETR {fname}", buf.write)
                 text = buf.getvalue().decode("utf-8", errors="ignore")
@@ -267,7 +268,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             query = gs.get("query") or {}
             api_count = int(query.get("player_current") or 0)
 
-        # Если .ADM ещё не записался после рестарта, добираем ники из Nitrado Player API
         if (api_count > 0 and len(nicks) < api_count) or not nicks:
             get_api_players = getattr(self, "get_nitrado_online_player_names", None)
             if callable(get_api_players):
@@ -294,7 +294,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
         username: str,
         password: str,
     ) -> dict[str, tuple[float, float] | None]:
-        """Возвращает словарь {game_nick: (x, z) или None} для игроков на сервере (2D-координаты карты)."""
+        """Возвращает словарь {game_nick: (x, z) или None} для игроков на сервере."""
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
         try:
             target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=3)
@@ -306,6 +306,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
 
             online_pos: dict[str, tuple[str, tuple[float, float] | None]] = {}
             for fname in reversed(recent_files):
+                online_pos.clear()
                 buf = BytesIO()
                 ftp.retrbinary(f"RETR {fname}", buf.write)
                 text = buf.getvalue().decode("utf-8", errors="ignore")
@@ -343,8 +344,9 @@ class NitradoLogsMixin(NitradoFTPMixin):
             return {nick: coords for nick, coords in online_pos.values()}
         finally:
             NitradoFTPMixin._close_ftp(ftp)
+
     async def get_online_players_with_positions(self) -> tuple[int, dict[str, tuple[float, float] | None]]:
-        """Возвращает (количество_онлайн, {nick: (x, z) | None}) для расчёта зарплаты с учётом Опасной зоны."""
+        """Возвращает (количество_онлайн, {nick: (x, z) | None})."""
         creds = await self._get_ftp_credentials()
         pos_map: dict[str, tuple[float, float] | None] = {}
         if creds:
@@ -360,7 +362,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             query = gs.get("query") or {}
             api_count = int(query.get("player_current") or 0)
 
-        # Если .ADM ещё не записался после рестарта, добираем ники из Nitrado Player API (без координат -> базовая зарплата)
         if (api_count > 0 and len(pos_map) < api_count) or not pos_map:
             get_api_players = getattr(self, "get_nitrado_online_player_names", None)
             if callable(get_api_players):
@@ -379,8 +380,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             )
 
         return max(api_count, len(pos_map)), pos_map
-
-
     @staticmethod
     def _get_player_live_position_sync(
         host: str,
@@ -397,9 +396,9 @@ class NitradoLogsMixin(NitradoFTPMixin):
 
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
         try:
-            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=2)
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=3)
             if not recent_files:
-                return {"is_fresh": False, "reason": "Лог-файл сервера (.ADM) ещё не создан."}
+                return {"is_fresh": False, "reason": "Лог-файлы сервера не найдены."}
 
             ftp.cwd("/")
             ftp.cwd(target_dir)
@@ -428,7 +427,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             is_dead = False
             last_coords: tuple[float, float, float] | None = None
             last_pos_time: str | None = None
-            seen_nicks: set[str] = set()
 
             for line in lines:
                 tm = re.match(r"^(\d{2}:\d{2}:\d{2})\s*\|", line)
@@ -439,7 +437,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
                 if disc:
                     d_nick = disc.group("nick").strip().lower()
                     d_id = (disc.group("id") or "").strip().lower()
-                    seen_nicks.add(d_nick)
                     if (target_id and d_id == target_id) or (target_nick and d_nick == target_nick):
                         is_online = False
                         last_coords = None
@@ -450,7 +447,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
                     death_m = ANY_DEATH_PATTERN.match(line)
                     if death_m:
                         v_nick = death_m.group("victim").strip().lower()
-                        seen_nicks.add(v_nick)
                         if v_nick == target_nick:
                             is_dead = True
                             last_coords = None
@@ -461,7 +457,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
                 if pos_m and "disconnected" not in low:
                     p_nick = pos_m.group("nick").strip().lower()
                     p_id = (pos_m.group("id") or "").strip().lower()
-                    seen_nicks.add(p_nick)
                     if (target_id and p_id == target_id) or (target_nick and p_nick == target_nick):
                         is_online = True
                         is_dead = False
@@ -473,12 +468,12 @@ class NitradoLogsMixin(NitradoFTPMixin):
                             )
                             last_pos_time = line_time
                     continue
+
                 for pattern in CONNECT_PATTERNS:
                     m = pattern.search(line)
                     if m:
                         c_nick = m.group("nick").strip().lower()
                         c_id = m.group("id").strip().lower()
-                        seen_nicks.add(c_nick)
                         if (target_id and c_id == target_id) or (target_nick and c_nick == target_nick):
                             is_online = True
                             is_dead = False
@@ -543,7 +538,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка проверки позиции игрока %s: %s", game_nick, e)
             return {"is_fresh": False, "reason": "Ошибка чтения логов сервера. Попробуйте через минуту."}
-
     @staticmethod
     def _fetch_adm_events_sync(
         host: str,
@@ -590,13 +584,13 @@ class NitradoLogsMixin(NitradoFTPMixin):
 
                 stop_hash = last_hash if fname == last_file else None
                 file_events, f_newest_hash = parser_fn(fname, text, stop_hash)
-
                 all_events.extend(file_events)
+
                 final_file = fname
                 if f_newest_hash:
                     final_hash = f_newest_hash
 
-            return all_events, final_file, final_hash, True
+            return all_events, final_file, final_hash, False
         finally:
             NitradoFTPMixin._close_ftp(ftp)
 
@@ -654,35 +648,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при парсинге событий гео-автобана из FTP логов: %s", e)
             return [], file_arg, hash_arg
-
-    async def get_new_autoban_events(
-        self,
-        last_file_name: str | None = None,
-        last_line_hash: str | None = None,
-        last_file: str | None = None,
-        last_hash: str | None = None,
-    ) -> tuple[list[dict[str, Any]], str | None, str | None]:
-        """Возвращает новые события постройки и PvP-убийств из .ADM логов для проверки гео-автобана."""
-        file_arg = last_file_name if last_file_name is not None else last_file
-        hash_arg = last_line_hash if last_line_hash is not None else last_hash
-
-        creds = await self._get_ftp_credentials()
-        if not creds:
-            return [], file_arg, hash_arg
-        try:
-            async with self._ftp_semaphore:
-                events, final_file, final_hash, _ = await asyncio.to_thread(
-                    self._fetch_adm_events_sync,
-                    *creds,
-                    file_arg,
-                    hash_arg,
-                    parse_adm_autoban_events,
-                )
-            return events, final_file, final_hash
-        except Exception as e:
-            logger.error("Ошибка при парсинге событий гео-автобана из FTP логов: %s", e)
-            return [], file_arg, hash_arg
-
     @staticmethod
     def _calc_minutes_from_adm_sync(
         host: str,
@@ -694,11 +659,9 @@ class NitradoLogsMixin(NitradoFTPMixin):
     ) -> tuple[dict[str, tuple[float, tuple[float, float] | None]], str | None, str | None]:
         """
         Считает фактические минуты онлайна игроков по новым строкам .ADM логов.
-        Корректно обрабатывает задержку сброса буфера и переход через рестарт сервера.
-        Возвращает: ({nick: (minutes, last_coords_2d)}, final_file, final_hash).
+        Корректно учитывает игроков, которые уже были онлайн на момент прошлого курсора,
+        задержку сброса буфера и переход через рестарт сервера.
         """
-        from services.nitrado.adm_parser import extract_new_lines, parse_adm_seconds
-
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
         try:
             target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=4)
@@ -743,29 +706,96 @@ class NitradoLogsMixin(NitradoFTPMixin):
 
                 f_newest_hash = line_hash(lines[-1])
                 stop_hash = last_hash if fname == last_file else None
-                new_lines = extract_new_lines(lines, stop_hash)
+
+                start_line_idx = 0
+                if stop_hash:
+                    for idx in range(len(lines) - 1, -1, -1):
+                        if line_hash(lines[idx]) == stop_hash:
+                            start_line_idx = idx + 1
+                            break
+
+                new_lines = lines[start_line_idx:]
+                if not new_lines:
+                    final_file = fname
+                    final_hash = f_newest_hash
+                    continue
 
                 active_since: dict[str, int] = {}
                 last_seen: dict[str, int] = {}
                 file_last_sec: int | None = None
+                days_offset = 0
+                prev_raw_sec: int | None = None
 
+                if start_line_idx > 0:
+                    cursor_sec: int | None = None
+                    online_at_cursor: dict[str, tuple[str, tuple[float, float] | None]] = {}
+
+                    for old_line in lines[:start_line_idx]:
+                        tm_old = re.match(r"^(\d{2}:\d{2}:\d{2})\s*\|", old_line)
+                        if tm_old:
+                            raw_s = parse_adm_seconds(tm_old.group(1))
+                            if raw_s is not None:
+                                if prev_raw_sec is not None and raw_s < prev_raw_sec - 43200:
+                                    days_offset += 86400
+                                prev_raw_sec = raw_s
+                                cursor_sec = raw_s + days_offset
+
+                        low_old = old_line.lower()
+                        disc_old = DISCONNECT_PATTERN.search(old_line)
+                        if disc_old:
+                            online_at_cursor.pop(disc_old.group("nick").strip().lower(), None)
+                            continue
+                        if "(dead)" in low_old:
+                            d_old = ANY_DEATH_PATTERN.match(old_line)
+                            if d_old:
+                                online_at_cursor.pop(d_old.group("victim").strip().lower(), None)
+                            continue
+
+                        pos_old = PLAYER_POS_PATTERN.search(old_line)
+                        if pos_old and "disconnected" not in low_old:
+                            n_old = pos_old.group("nick").strip()
+                            xs, zs = pos_old.group("x"), pos_old.group("z")
+                            c_old = (float(xs), float(zs)) if (xs is not None and zs is not None) else None
+                            prev_c = online_at_cursor.get(n_old.lower(), (n_old, None))[1]
+                            online_at_cursor[n_old.lower()] = (n_old, c_old if c_old is not None else prev_c)
+                            continue
+
+                        for pat in CONNECT_PATTERNS:
+                            m_old = pat.search(old_line)
+                            if m_old:
+                                n_old = m_old.group("nick").strip()
+                                prev_c = online_at_cursor.get(n_old.lower(), (n_old, None))[1]
+                                online_at_cursor[n_old.lower()] = (n_old, prev_c)
+                                break
+
+                    if cursor_sec is not None:
+                        file_last_sec = cursor_sec
+                        for n_key, (n_disp, c_prev) in online_at_cursor.items():
+                            active_since[n_key] = cursor_sec
+                            last_seen[n_key] = cursor_sec
+                            display_nicks[n_key] = n_disp
+                            if c_prev is not None:
+                                last_coords[n_key] = c_prev
+                            elif n_key not in last_coords:
+                                last_coords[n_key] = None
                 for line in new_lines:
                     tm = re.match(r"^(\d{2}:\d{2}:\d{2})\s*\|", line)
                     if not tm:
                         continue
-                    sec = parse_adm_seconds(tm.group(1))
-                    if sec is None:
+                    raw_sec = parse_adm_seconds(tm.group(1))
+                    if raw_sec is None:
                         continue
 
-                    if file_last_sec is not None and sec < file_last_sec - 43200:
-                        sec += 86400
+                    if prev_raw_sec is not None and raw_sec < prev_raw_sec - 43200:
+                        days_offset += 86400
+                    prev_raw_sec = raw_sec
+                    sec = raw_sec + days_offset
                     file_last_sec = sec
                     low = line.lower()
 
                     disc = DISCONNECT_PATTERN.search(line)
                     if disc:
-                        n_raw = disc.group("nick").strip()
-                        n_key = n_raw.lower()
+                        n_key = disc.group("nick").strip().lower()
                         if n_key in active_since:
                             total_seconds[n_key] = total_seconds.get(n_key, 0) + max(0, sec - active_since[n_key])
                             active_since.pop(n_key, None)
@@ -850,4 +880,3 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("[ONLINE_SALARY] Ошибка расчёта минут из .ADM логов: %s", e)
             return {}, last_file, last_hash
-
