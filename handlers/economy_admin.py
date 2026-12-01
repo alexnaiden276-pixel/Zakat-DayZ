@@ -742,8 +742,8 @@ async def ashop_quick_add(callback: CallbackQuery, db, state: FSMContext):
 @router.callback_query(F.data.startswith("ashop:list:"))
 async def ashop_list(callback: CallbackQuery, db):
     parts = callback.data.split(":")
-    cat = parts
-    page = int(parts) if len(parts) > 3 else 0
+    cat = parts[индекс 2]
+    page = int(parts[индекс 3]) if len(parts) > 3 else 0
     await _render_ashop_list(callback, db, cat, page)
     await callback.answer()
 
