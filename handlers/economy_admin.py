@@ -183,7 +183,7 @@ async def _render_acat_detail(callback: CallbackQuery, db, cat_id: int) -> bool:
 @router.callback_query(F.data.startswith("acat:view:"))
 async def acat_view(callback: CallbackQuery, db, state: FSMContext):
     await state.set_state(None)
-    cat_id = int(callback.data.split(":")[индекс 2])
+    cat_id = int(callback.data.split(":")[2])
     if await _render_acat_detail(callback, db, cat_id):
         await callback.answer()
 
