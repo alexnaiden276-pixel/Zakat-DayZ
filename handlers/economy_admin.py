@@ -958,8 +958,8 @@ async def ashop_field_save(message: Message, db, state: FSMContext):
 @router.callback_query(F.data.startswith("ashop_photo:"))
 async def ashop_photo_prompt(callback: CallbackQuery, state: FSMContext):
     parts = callback.data.split(":")
-    item_id = int(parts[индекс 1])
-    page = int(parts[индекс 2]) if len(parts) > 2 else 0
+    item_id = int(parts[1])
+    page = int(parts[2]) if len(parts) > 2 else 0
     await state.update_data(edit_item_id=item_id, edit_item_page=page)
     await state.set_state(AdminShop.edit_photo)
     await safe_render_menu(
