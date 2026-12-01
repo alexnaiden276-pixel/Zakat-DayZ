@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import math
+from typing import Any
 
 from aiogram import Bot
 
@@ -14,6 +15,25 @@ logger = logging.getLogger(__name__)
 # Проверяем лог каждые 5 минут, начисляем зарплату при накоплении 60 минут
 CHECK_INTERVAL_SECONDS = 300
 PAYOUT_THRESHOLD_MINUTES = 60.0
+
+
+async def _commit_cursor(
+    db: Database,
+    last_file: str | None,
+    last_hash: str | None,
+    updated_file: str | None,
+    updated_hash: str | None,
+) -> tuple[str | None, str | None]:
+    """Сохраняет новую позицию чтения логов в БД только после успешной обработки тика."""
+    if updated_file and updated_file != last_file:
+        last_file = updated_file
+        await db.set_setting("last_salary_log_file", last_file)
+
+    if updated_hash and updated_hash != last_hash:
+        last_hash = updated_hash
+        await db.set_setting("last_salary_log_hash", last_hash)
+
+    return last_file, last_hash
 
 
 async def start_online_salary(
@@ -52,15 +72,10 @@ async def start_online_salary(
                 last_hash=last_hash,
             )
 
-            if updated_file and updated_file != last_file:
-                last_file = updated_file
-                await db.set_setting("last_salary_log_file", last_file)
-
-            if updated_hash and updated_hash != last_hash:
-                last_hash = updated_hash
-                await db.set_setting("last_salary_log_hash", last_hash)
-
             if not session_data:
+                last_file, last_hash = await _commit_cursor(
+                    db, last_file, last_hash, updated_file, updated_hash
+                )
                 logger.info("[ONLINE_SALARY] Проверка логов: новых минут онлайна пока нет.")
                 continue
 
@@ -77,10 +92,14 @@ async def start_online_salary(
             hz_r = float(hz["radius"]) if hz else 0.0
             zone_mult = float(hz.get("salary_mult", 3.0)) if hz else 1.0
 
+            users_cache: dict[str, Any] = {}
+            pending_mins_updates: dict[str, float] = {}
             rewards_map: dict[str, int] = {}
+            cycles_map: dict[str, int] = {}
             boosted_nicks: set[str] = set()
             processed_players = 0
 
+            # 1. Расчёт накопленных минут и выплат в памяти без мутации курсора
             for nick, (earned_mins, coords) in session_data.items():
                 clean_nick = nick.strip()
                 if not clean_nick or earned_mins <= 0:
@@ -90,7 +109,9 @@ async def start_online_salary(
                 if not user:
                     continue
 
+                users_cache[clean_nick] = user
                 processed_players += 1
+
                 nick_key = f"online_mins:{clean_nick.lower()}"
                 raw_mins = await db.get_setting(nick_key)
                 try:
@@ -102,7 +123,9 @@ async def start_online_salary(
 
                 if accumulated >= PAYOUT_THRESHOLD_MINUTES:
                     payout_cycles = int(accumulated // PAYOUT_THRESHOLD_MINUTES)
-                    accumulated = round(accumulated - payout_cycles * PAYOUT_THRESHOLD_MINUTES, 2)
+                    accumulated = round(
+                        accumulated - payout_cycles * PAYOUT_THRESHOLD_MINUTES, 2
+                    )
 
                     in_zone = False
                     if hz is not None and coords is not None:
@@ -111,54 +134,84 @@ async def start_online_salary(
                             in_zone = True
 
                     if in_zone and zone_mult > 1.0:
-                        rewards_map[clean_nick] = int(round(base_reward * zone_mult)) * payout_cycles
+                        rewards_map[clean_nick] = (
+                            int(round(base_reward * zone_mult)) * payout_cycles
+                        )
                         boosted_nicks.add(clean_nick.lower())
                     else:
                         rewards_map[clean_nick] = base_reward * payout_cycles
 
-                await db.set_setting(nick_key, f"{accumulated:.2f}")
+                    cycles_map[clean_nick] = payout_cycles
 
-            if not rewards_map:
+                pending_mins_updates[nick_key] = accumulated
+
+            # 2. Запись остатков минут и начисление монет в БД
+            for nick_key, new_mins in pending_mins_updates.items():
+                await db.set_setting(nick_key, f"{new_mins:.2f}")
+
+            if rewards_map:
+                rewarded_count = await db.reward_online_players_map(rewards_map)
                 logger.info(
-                    "[ONLINE_SALARY] Засчитаны минуты для %d игроков (порог 60 мин пока не достигнут).",
-                    processed_players,
+                    "[ONLINE_SALARY] Начислена зарплата %d игрокам (база: %d 🪙, буст x%g: %d).",
+                    rewarded_count,
+                    base_reward,
+                    zone_mult,
+                    len(boosted_nicks),
                 )
-                continue
+            else:
+                logger.info(
+                    "[ONLINE_SALARY] Засчитаны минуты для %d игроков (порог %d мин пока не достигнут).",
+                    processed_players,
+                    int(PAYOUT_THRESHOLD_MINUTES),
+                )
 
-            rewarded_count = await db.reward_online_players_map(rewards_map)
-            logger.info(
-                "[ONLINE_SALARY] Начислена зарплата %d игрокам (база: %d 🪙, буст x%g: %d).",
-                rewarded_count,
-                base_reward,
-                zone_mult,
-                len(boosted_nicks),
+            # 3. Фиксируем курсор логов строго ПОСЛЕ успешной записи всех изменений в БД
+            last_file, last_hash = await _commit_cursor(
+                db, last_file, last_hash, updated_file, updated_hash
             )
 
-            if bot:
+            # 4. Отправка уведомлений из локального кэша пользователей
+            if bot and rewards_map:
                 for nick, reward in rewards_map.items():
                     if reward <= 0:
                         continue
-                    user = await db.get_user_by_nick(nick)
+
+                    user = users_cache.get(nick)
                     if not user or not user["telegram_id"]:
                         continue
 
-                    is_boosted = nick.strip().lower() in boosted_nicks
+                    hours = cycles_map.get(nick, 1)
+                    is_boosted = nick.lower() in boosted_nicks
                     reason = (
-                        f"Зарплата за 1 час онлайн в ☢️ Опасной зоне (x{zone_mult:g})"
+                        f"Зарплата за {hours} ч. онлайн в ☢️ Опасной зоне (x{zone_mult:g})"
                         if is_boosted
-                        else "Зарплата за 1 час онлайн на сервере"
+                        else f"Зарплата за {hours} ч. онлайн на сервере"
                     )
-                    await notify_balance_change(
-                        bot=bot,
-                        telegram_id=int(user["telegram_id"]),
-                        delta=reward,
-                        reason=reason,
-                        new_balance=int(user["balance"] or 0),
-                    )
+                    updated_balance = int(user["balance"] or 0) + reward
+
+                    try:
+                        await notify_balance_change(
+                            bot=bot,
+                            telegram_id=int(user["telegram_id"]),
+                            delta=reward,
+                            reason=reason,
+                            new_balance=updated_balance,
+                        )
+                    except Exception as notify_err:
+                        logger.debug(
+                            "[ONLINE_SALARY] Не удалось отправить уведомление игроку %s: %s",
+                            nick,
+                            notify_err,
+                        )
+
                     await asyncio.sleep(0.05)
 
         except asyncio.CancelledError:
             logger.info("[ONLINE_SALARY] Служба зарплаты остановлена.")
             raise
         except Exception as e:
-            logger.error("[ONLINE_SALARY] Ошибка при начислении зарплаты за онлайн: %s", e, exc_info=True)
+            logger.error(
+                "[ONLINE_SALARY] Ошибка при начислении зарплаты за онлайн: %s",
+                e,
+                exc_info=True,
+            )
