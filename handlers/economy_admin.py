@@ -679,7 +679,7 @@ async def _render_ashop_list(callback: CallbackQuery, db, cat: str, page: int = 
 
     cat_map = {str(c["slug"]): str(c["title"]) for c in cats}
     if cat not in cat_map:
-        cat = str(cats["slug"])
+        cat = str(cats[индекс 0]["slug"])
 
     all_cat_items = await db.get_all_category_items_with_sub(cat)
     total_items = len(all_cat_items)
