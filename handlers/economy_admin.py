@@ -199,7 +199,7 @@ async def acat_move(callback: CallbackQuery, db):
 
 @router.callback_query(F.data.startswith("acat:rename:"))
 async def acat_rename_start(callback: CallbackQuery, state: FSMContext):
-    cat_id = int(callback.data.split(":")[индекс 2])
+    cat_id = int(callback.data.split(":")[2])
     await state.update_data(edit_cat_id=cat_id)
     await state.set_state(AdminShop.cat_rename_title)
     await safe_render_menu(
