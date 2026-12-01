@@ -805,8 +805,8 @@ async def _render_admin_item_detail(callback: CallbackQuery, db, item_id: int, p
 @router.callback_query(F.data.startswith("ashop:edit:"))
 async def ashop_edit_item(callback: CallbackQuery, db):
     parts = callback.data.split(":")
-    item_id = int(parts)
-    page = int(parts) if len(parts) > 3 else 0
+    item_id = int(parts[индекс 2])
+    page = int(parts[индекс 3]) if len(parts) > 3 else 0
     if await _render_admin_item_detail(callback, db, item_id, page):
         await callback.answer()
 @router.callback_query(F.data.startswith("ashop_dup:"))
