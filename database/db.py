@@ -224,7 +224,7 @@ class Database:
         conn = await aiosqlite.connect(self.path, timeout=30.0)
         conn.row_factory = aiosqlite.Row
         await conn.execute("PRAGMA foreign_keys = ON;")
-        await conn.execute("PRAGMA busy_timeout = 5000;")
+        await conn.execute("PRAGMA busy_timeout = 15000;")
         try:
             yield conn
         finally:
