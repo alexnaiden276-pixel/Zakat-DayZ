@@ -331,7 +331,7 @@ async def recheck_registration(callback: CallbackQuery, state: FSMContext, db, n
         return
 
     await state.update_data(last_check_ts=now)
-    short_id = callback.data.split(":", 1)[индекс 1]
+    short_id = callback.data.split(":", 1)[1]
 
     status, nick = await _process_verification(
         tg_id=callback.from_user.id,
