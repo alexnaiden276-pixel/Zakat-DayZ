@@ -310,7 +310,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                     x_str, z_str = pos_m.group("x"), pos_m.group("z")
                     coords = (float(x_str), float(z_str)) if (x_str is not None and z_str is not None) else None
                     prev = online_pos.get(nick.lower())
-                    prev_coords = prev if prev else None
+                    prev_coords = prev[индекс 1] if prev else None
                     online_pos[nick.lower()] = (nick, coords if coords is not None else prev_coords)
                     continue
 
@@ -319,9 +319,10 @@ class NitradoLogsMixin(NitradoFTPMixin):
                     if m:
                         nick = m.group("nick").strip()
                         prev = online_pos.get(nick.lower())
-                        prev_coords = prev if prev else None
+                        prev_coords = prev[индекс 1] if prev else None
                         online_pos[nick.lower()] = (nick, prev_coords)
                         break
+
 
             return {nick: coords for nick, coords in online_pos.values()}
         finally:
