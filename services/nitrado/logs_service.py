@@ -319,7 +319,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         if m:
                             nick = m.group("nick").strip()
                             prev = online_pos.get(nick.lower())
-                            prev_coords = prev[индекс 1] if prev else None
+                            prev_coords = prev[1] if prev else None
                             online_pos[nick.lower()] = (nick, prev_coords)
                             break
 
