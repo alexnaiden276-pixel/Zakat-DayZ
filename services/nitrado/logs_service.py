@@ -328,7 +328,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
         finally:
             NitradoFTPMixin._close_ftp(ftp)
 
-        async def get_online_players_with_positions(self) -> tuple[int, dict[str, tuple[float, float] | None]]:
+    async def get_online_players_with_positions(self) -> tuple[int, dict[str, tuple[float, float] | None]]:
         """Возвращает (количество_онлайн, {nick: (x, z) | None}) для расчёта зарплаты с учётом Опасной зоны."""
         gs = await self.get_server_status()
         if not gs or str(gs.get("status", "")).lower() != "started":
