@@ -78,6 +78,27 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
             logger.error("Ошибка при запросе статуса к Nitrado API: %r", e)
             return None
 
+    async def get_nitrado_online_player_names(self) -> list[str]:
+        """Возвращает список ников онлайн напрямую из Nitrado Player Management API (резерв при задержке .ADM)."""
+        url = f"{self.BASE_URL}/services/{self.service_id}/gameservers/games/players"
+        session = await self._get_session()
+        try:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    return []
+                payload = await resp.json()
+                players = payload.get("data", {}).get("players", [])
+                online_nicks: list[str] = []
+                for p in players:
+                    if isinstance(p, dict) and p.get("online"):
+                        name = str(p.get("name") or "").strip()
+                        if name:
+                            online_nicks.append(name)
+                return online_nicks
+        except Exception as e:
+            logger.debug("Ошибка запроса списка игроков из Nitrado Player API: %r", e)
+            return []
+
     async def restart_server(self) -> bool:
         url = f"{self.BASE_URL}/services/{self.service_id}/gameservers/restart"
         session = await self._get_session()
