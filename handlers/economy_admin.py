@@ -240,7 +240,7 @@ async def acat_rename_save(message: Message, db, state: FSMContext):
 
 @router.callback_query(F.data.startswith("acat:del_ask:"))
 async def acat_delete_ask(callback: CallbackQuery, db):
-    cat_id = int(callback.data.split(":")[индекс 2])
+    cat_id = int(callback.data.split(":")[2])
     cat = await db.get_shop_category_by_id(cat_id)
     if not cat:
         await callback.answer("Категория не найдена", show_alert=True)
