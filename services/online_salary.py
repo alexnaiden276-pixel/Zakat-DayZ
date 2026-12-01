@@ -11,24 +11,28 @@ from utils.ui import notify_balance_change
 
 logger = logging.getLogger(__name__)
 
-# Интервал начисления зарплаты за онлайн: 1 час (3600 секунд)
-SALARY_INTERVAL_SECONDS = 3600
+# Проверяем онлайн каждые 10 минут, начисляем зарплату при накоплении 60 минут
+CHECK_INTERVAL_SECONDS = 600
+CHECK_INTERVAL_MINUTES = 10
+PAYOUT_THRESHOLD_MINUTES = 60
 
 
 async def start_online_salary(
     db: Database,
     nitrado: NitradoAPI,
     hotzone_service: HotzoneService | None = None,
-    poll_interval: int = SALARY_INTERVAL_SECONDS,
+    poll_interval: int = CHECK_INTERVAL_SECONDS,
     bot: Bot | None = None,
 ) -> None:
     """
-    Фоновая служба начисления зарплаты игрокам, находящимся онлайн на сервере DayZ.
-    Срабатывает раз в час и начисляет eco_online_reward (с множителем в Опасной зоне).
+    Фоновая служба начисления зарплаты игрокам онлайн на сервере DayZ.
+    Опрашивает сервер каждые 10 минут, накапливает сыгранные минуты в БД
+    и при достижении 60 минут начисляет eco_online_reward с уведомлением в Telegram.
     """
     logger.info(
-        "[ONLINE_SALARY] Служба почасовой зарплаты запущена (интервал: %d сек).",
+        "[ONLINE_SALARY] Служба зарплаты запущена (опрос: %d сек, выплата каждые %d мин).",
         poll_interval,
+        PAYOUT_THRESHOLD_MINUTES,
     )
 
     while True:
@@ -38,7 +42,7 @@ async def start_online_salary(
             base_reward = int(eco.get("eco_online_reward", 15))
 
             if base_reward <= 0:
-                logger.debug("[ONLINE_SALARY] Базовая награда за онлайн равна 0 — начисление пропущено.")
+                logger.debug("[ONLINE_SALARY] Базовая награда за онлайн равна 0 — пропуск.")
                 continue
 
             # Проверяем, активна ли Опасная зона
@@ -59,7 +63,7 @@ async def start_online_salary(
                 pos_map = {}
 
             if not online_nicks:
-                logger.debug("[ONLINE_SALARY] На сервере нет игроков онлайн.")
+                logger.info("[ONLINE_SALARY] Проверка онлайна: игроков на сервере нет.")
                 continue
 
             inside_hotzone_lower: set[str] = set()
@@ -77,29 +81,50 @@ async def start_online_salary(
                             inside_hotzone_lower.add(nick.strip().lower())
 
             rewards_map: dict[str, int] = {}
-            boosted_players = 0
+            boosted_nicks: set[str] = set()
 
             for nick in online_nicks:
                 clean_nick = nick.strip()
                 if not clean_nick:
                     continue
-                if clean_nick.lower() in inside_hotzone_lower and zone_mult > 1.0:
-                    rewards_map[clean_nick] = int(round(base_reward * zone_mult))
-                    boosted_players += 1
-                else:
-                    rewards_map[clean_nick] = base_reward
+
+                user = await db.get_user_by_nick(clean_nick)
+                if not user:
+                    continue
+
+                nick_key = f"online_mins:{clean_nick.lower()}"
+                raw_mins = await db.get_setting(nick_key)
+                accumulated = int(raw_mins) if (raw_mins and raw_mins.isdigit()) else 0
+                accumulated += CHECK_INTERVAL_MINUTES
+
+                if accumulated >= PAYOUT_THRESHOLD_MINUTES:
+                    accumulated -= PAYOUT_THRESHOLD_MINUTES
+                    is_boosted = clean_nick.lower() in inside_hotzone_lower and zone_mult > 1.0
+                    if is_boosted:
+                        rewards_map[clean_nick] = int(round(base_reward * zone_mult))
+                        boosted_nicks.add(clean_nick.lower())
+                    else:
+                        rewards_map[clean_nick] = base_reward
+
+                await db.set_setting(nick_key, str(accumulated))
+
+            if not rewards_map:
+                logger.info(
+                    "[ONLINE_SALARY] Онлайн: %d игроков — минуты засчитаны, порог 60 мин пока не достигнут.",
+                    len(online_nicks),
+                )
+                continue
 
             rewarded_count = await db.reward_online_players_map(rewards_map)
             logger.info(
-                "[ONLINE_SALARY] Начислена зарплата %d зарегистрированным игрокам (база: %d 🪙, в опасной зоне x%g: %d, всего онлайн: %d).",
+                "[ONLINE_SALARY] Начислена зарплата %d игрокам (база: %d 🪙, буст x%g: %d).",
                 rewarded_count,
                 base_reward,
                 zone_mult,
-                boosted_players,
-                len(online_nicks),
+                len(boosted_nicks),
             )
 
-            if rewarded_count > 0 and bot:
+            if bot:
                 for nick, reward in rewards_map.items():
                     if reward <= 0:
                         continue
@@ -107,11 +132,11 @@ async def start_online_salary(
                     if not user or not user["telegram_id"]:
                         continue
 
-                    is_boosted = nick.strip().lower() in inside_hotzone_lower and zone_mult > 1.0
+                    is_boosted = nick.strip().lower() in boosted_nicks
                     reason = (
-                        f"Почасовой онлайн в ☢️ Опасной зоне (множитель x{zone_mult:g})"
+                        f"Зарплата за 1 час онлайн в ☢️ Опасной зоне (x{zone_mult:g})"
                         if is_boosted
-                        else "Почасовой онлайн на сервере"
+                        else "Зарплата за 1 час онлайн на сервере"
                     )
                     await notify_balance_change(
                         bot=bot,
@@ -123,7 +148,7 @@ async def start_online_salary(
                     await asyncio.sleep(0.05)
 
         except asyncio.CancelledError:
-            logger.info("[ONLINE_SALARY] Служба почасовой зарплаты остановлена.")
+            logger.info("[ONLINE_SALARY] Служба зарплаты остановлена.")
             raise
         except Exception as e:
             logger.error("[ONLINE_SALARY] Ошибка при начислении зарплаты за онлайн: %s", e, exc_info=True)
