@@ -328,28 +328,27 @@ class NitradoLogsMixin(NitradoFTPMixin):
         finally:
             NitradoFTPMixin._close_ftp(ftp)
 
-    async def get_online_players_with_positions(self) -> tuple[int, dict[str, tuple[float, float] | None]]:
+        async def get_online_players_with_positions(self) -> tuple[int, dict[str, tuple[float, float] | None]]:
         """Возвращает (количество_онлайн, {nick: (x, z) | None}) для расчёта зарплаты с учётом Опасной зоны."""
         gs = await self.get_server_status()
-        if not gs:
+        if not gs or str(gs.get("status", "")).lower() != "started":
             return 0, {}
 
         query = gs.get("query") or {}
-        count = int(query.get("player_current") or 0)
-        if count <= 0:
-            return 0, {}
+        api_count = int(query.get("player_current") or 0)
 
         creds = await self._get_ftp_credentials()
         if not creds:
-            return count, {}
+            return api_count, {}
 
         try:
             async with self._ftp_semaphore:
                 pos_map = await asyncio.to_thread(self._parse_online_positions_from_adm_sync, *creds)
-            return count, pos_map
+            return max(api_count, len(pos_map)), pos_map
         except Exception as e:
             logger.error("Ошибка при получении координат игроков онлайн из логов: %s", e)
-            return count, {}
+            return api_count, {}
+
     @staticmethod
     def _get_player_live_position_sync(
         host: str,
