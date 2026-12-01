@@ -11,9 +11,9 @@ from utils.ui import notify_balance_change
 
 logger = logging.getLogger(__name__)
 
-# Проверяем онлайн каждые 10 минут, начисляем зарплату при накоплении 60 минут
-CHECK_INTERVAL_SECONDS = 600
-CHECK_INTERVAL_MINUTES = 10
+# Проверяем онлайн каждые 5 минут, начисляем зарплату при накоплении 60 минут
+CHECK_INTERVAL_SECONDS = 300
+CHECK_INTERVAL_MINUTES = 5
 PAYOUT_THRESHOLD_MINUTES = 60
 
 
@@ -26,7 +26,7 @@ async def start_online_salary(
 ) -> None:
     """
     Фоновая служба начисления зарплаты игрокам онлайн на сервере DayZ.
-    Опрашивает сервер каждые 10 минут, накапливает сыгранные минуты в БД
+    Опрашивает сервер каждые 5 минут, накапливает сыгранные минуты в БД
     и при достижении 60 минут начисляет eco_online_reward с уведомлением в Telegram.
     """
     logger.info(
@@ -45,7 +45,6 @@ async def start_online_salary(
                 logger.debug("[ONLINE_SALARY] Базовая награда за онлайн равна 0 — пропуск.")
                 continue
 
-            # Проверяем, активна ли Опасная зона
             hz = None
             if (
                 hotzone_service is not None
@@ -54,7 +53,6 @@ async def start_online_salary(
             ):
                 hz = hotzone_service.active_zone
 
-            # Если зона активна — берём онлайн сразу с координатами за один FTP-запрос
             if hz is not None:
                 _, pos_map = await nitrado.get_online_players_with_positions()
                 online_nicks = list(pos_map.keys())
