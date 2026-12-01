@@ -734,7 +734,7 @@ async def _render_ashop_list(callback: CallbackQuery, db, cat: str, page: int = 
 @router.callback_query(F.data.startswith("ashop_cat_quick:"))
 async def ashop_quick_add(callback: CallbackQuery, db, state: FSMContext):
     """Быстрое добавление товара сразу в текущую открытую категорию."""
-    slug = callback.data.split(":", 1)[индекс 1]
+    slug = callback.data.split(":", 1)[1]
     fake_cb = callback.model_copy(update={"data": f"ashop_cat:{slug}"})
     await ashop_add_category(fake_cb, db, state)
 
@@ -742,8 +742,8 @@ async def ashop_quick_add(callback: CallbackQuery, db, state: FSMContext):
 @router.callback_query(F.data.startswith("ashop:list:"))
 async def ashop_list(callback: CallbackQuery, db):
     parts = callback.data.split(":")
-    cat = parts[индекс 2]
-    page = int(parts[индекс 3]) if len(parts) > 3 else 0
+    cat = parts[2]
+    page = int(parts[3]) if len(parts) > 3 else 0
     await _render_ashop_list(callback, db, cat, page)
     await callback.answer()
 
