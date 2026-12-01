@@ -11,10 +11,9 @@ from utils.ui import notify_balance_change
 
 logger = logging.getLogger(__name__)
 
-# Проверяем онлайн каждые 5 минут, начисляем зарплату при накоплении 60 минут
+# Проверяем лог каждые 5 минут, начисляем зарплату при накоплении 60 минут
 CHECK_INTERVAL_SECONDS = 300
-CHECK_INTERVAL_MINUTES = 5
-PAYOUT_THRESHOLD_MINUTES = 60
+PAYOUT_THRESHOLD_MINUTES = 60.0
 
 
 async def start_online_salary(
@@ -26,14 +25,17 @@ async def start_online_salary(
 ) -> None:
     """
     Фоновая служба начисления зарплаты игрокам онлайн на сервере DayZ.
-    Опрашивает сервер каждые 5 минут, накапливает сыгранные минуты в БД
-    и при достижении 60 минут начисляет eco_online_reward с уведомлением в Telegram.
+    Считает фактическое время в игре по .ADM логам с сохранением курсора в БД,
+    учитывая задержку сброса буфера логов и переход через рестарт сервера.
     """
     logger.info(
         "[ONLINE_SALARY] Служба зарплаты запущена (опрос: %d сек, выплата каждые %d мин).",
         poll_interval,
-        PAYOUT_THRESHOLD_MINUTES,
+        int(PAYOUT_THRESHOLD_MINUTES),
     )
+
+    last_file = (await db.get_setting("last_salary_log_file")) or None
+    last_hash = (await db.get_setting("last_salary_log_hash")) or None
 
     while True:
         try:
@@ -45,6 +47,23 @@ async def start_online_salary(
                 logger.debug("[ONLINE_SALARY] Базовая награда за онлайн равна 0 — пропуск.")
                 continue
 
+            session_data, updated_file, updated_hash = await nitrado.get_salary_session_minutes(
+                last_file=last_file,
+                last_hash=last_hash,
+            )
+
+            if updated_file and updated_file != last_file:
+                last_file = updated_file
+                await db.set_setting("last_salary_log_file", last_file)
+
+            if updated_hash and updated_hash != last_hash:
+                last_hash = updated_hash
+                await db.set_setting("last_salary_log_hash", last_hash)
+
+            if not session_data:
+                logger.info("[ONLINE_SALARY] Проверка логов: новых минут онлайна пока нет.")
+                continue
+
             hz = None
             if (
                 hotzone_service is not None
@@ -53,63 +72,56 @@ async def start_online_salary(
             ):
                 hz = hotzone_service.active_zone
 
-            if hz is not None:
-                _, pos_map = await nitrado.get_online_players_with_positions()
-                online_nicks = list(pos_map.keys())
-            else:
-                _, online_nicks = await nitrado.get_online_players()
-                pos_map = {}
-
-            if not online_nicks:
-                logger.info("[ONLINE_SALARY] Проверка онлайна: игроков на сервере нет.")
-                continue
-
-            inside_hotzone_lower: set[str] = set()
-            zone_mult = 1.0
-            if hz is not None:
-                hz_x = float(hz["x"])
-                hz_z = float(hz["z"])
-                hz_r = float(hz["radius"])
-                zone_mult = float(hz.get("salary_mult", 3.0))
-
-                for nick, coords in pos_map.items():
-                    if coords is not None:
-                        px, pz = coords
-                        if math.hypot(px - hz_x, pz - hz_z) <= hz_r:
-                            inside_hotzone_lower.add(nick.strip().lower())
+            hz_x = float(hz["x"]) if hz else 0.0
+            hz_z = float(hz["z"]) if hz else 0.0
+            hz_r = float(hz["radius"]) if hz else 0.0
+            zone_mult = float(hz.get("salary_mult", 3.0)) if hz else 1.0
 
             rewards_map: dict[str, int] = {}
             boosted_nicks: set[str] = set()
+            processed_players = 0
 
-            for nick in online_nicks:
+            for nick, (earned_mins, coords) in session_data.items():
                 clean_nick = nick.strip()
-                if not clean_nick:
+                if not clean_nick or earned_mins <= 0:
                     continue
 
                 user = await db.get_user_by_nick(clean_nick)
                 if not user:
                     continue
 
+                processed_players += 1
                 nick_key = f"online_mins:{clean_nick.lower()}"
                 raw_mins = await db.get_setting(nick_key)
-                accumulated = int(raw_mins) if (raw_mins and raw_mins.isdigit()) else 0
-                accumulated += CHECK_INTERVAL_MINUTES
+                try:
+                    accumulated = float(raw_mins) if raw_mins else 0.0
+                except ValueError:
+                    accumulated = 0.0
+
+                accumulated = round(accumulated + earned_mins, 2)
 
                 if accumulated >= PAYOUT_THRESHOLD_MINUTES:
-                    accumulated -= PAYOUT_THRESHOLD_MINUTES
-                    is_boosted = clean_nick.lower() in inside_hotzone_lower and zone_mult > 1.0
-                    if is_boosted:
-                        rewards_map[clean_nick] = int(round(base_reward * zone_mult))
+                    payout_cycles = int(accumulated // PAYOUT_THRESHOLD_MINUTES)
+                    accumulated = round(accumulated - payout_cycles * PAYOUT_THRESHOLD_MINUTES, 2)
+
+                    in_zone = False
+                    if hz is not None and coords is not None:
+                        px, pz = coords
+                        if math.hypot(px - hz_x, pz - hz_z) <= hz_r:
+                            in_zone = True
+
+                    if in_zone and zone_mult > 1.0:
+                        rewards_map[clean_nick] = int(round(base_reward * zone_mult)) * payout_cycles
                         boosted_nicks.add(clean_nick.lower())
                     else:
-                        rewards_map[clean_nick] = base_reward
+                        rewards_map[clean_nick] = base_reward * payout_cycles
 
-                await db.set_setting(nick_key, str(accumulated))
+                await db.set_setting(nick_key, f"{accumulated:.2f}")
 
             if not rewards_map:
                 logger.info(
-                    "[ONLINE_SALARY] Онлайн: %d игроков — минуты засчитаны, порог 60 мин пока не достигнут.",
-                    len(online_nicks),
+                    "[ONLINE_SALARY] Засчитаны минуты для %d игроков (порог 60 мин пока не достигнут).",
+                    processed_players,
                 )
                 continue
 
