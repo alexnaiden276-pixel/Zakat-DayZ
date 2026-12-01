@@ -253,16 +253,13 @@ class NitradoLogsMixin(NitradoFTPMixin):
     async def get_online_players(self) -> tuple[int, list[str]]:
         """Возвращает (количество_онлайн, список_ников_онлайн)."""
         creds = await self._get_ftp_credentials()
-        if not creds:
-            logger.warning("[ONLINE] Не получены FTP-реквизиты для чтения онлайна.")
-            return 0, []
-
-        try:
-            async with self._ftp_semaphore:
-                nicks = await asyncio.to_thread(self._parse_online_from_adm_sync, *creds)
-        except Exception as e:
-            logger.error("[ONLINE] Ошибка при получении списка игроков онлайн из логов: %s", e)
-            return 0, []
+        nicks: list[str] = []
+        if creds:
+            try:
+                async with self._ftp_semaphore:
+                    nicks = await asyncio.to_thread(self._parse_online_from_adm_sync, *creds)
+            except Exception as e:
+                logger.error("[ONLINE] Ошибка при получении списка игроков онлайн из логов: %s", e)
 
         api_count = 0
         gs = await self.get_server_status()
@@ -270,9 +267,21 @@ class NitradoLogsMixin(NitradoFTPMixin):
             query = gs.get("query") or {}
             api_count = int(query.get("player_current") or 0)
 
+        # Если .ADM ещё не записался после рестарта, добираем ники из Nitrado Player API
+        if (api_count > 0 and len(nicks) < api_count) or not nicks:
+            get_api_players = getattr(self, "get_nitrado_online_player_names", None)
+            if callable(get_api_players):
+                api_nicks = await get_api_players()
+                if api_nicks:
+                    existing_lower = {n.lower() for n in nicks}
+                    for an in api_nicks:
+                        if an.lower() not in existing_lower:
+                            nicks.append(an)
+                            existing_lower.add(an.lower())
+
         if api_count > 0 and not nicks:
             logger.warning(
-                "[ONLINE] Nitrado API показывает %d игроков, но в .ADM не найдено ни одного ника.",
+                "[ONLINE] Nitrado API показывает %d игроков, но ни в .ADM, ни в Player API ники не найдены.",
                 api_count,
             )
 
