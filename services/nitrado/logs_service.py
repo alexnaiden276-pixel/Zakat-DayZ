@@ -248,29 +248,28 @@ class NitradoLogsMixin(NitradoFTPMixin):
             return list(online_map.values())
         finally:
             NitradoFTPMixin._close_ftp(ftp)
-
+            
     async def get_online_players(self) -> tuple[int, list[str]]:
         """Возвращает (количество_онлайн, список_ников_онлайн)."""
         gs = await self.get_server_status()
-        if not gs:
+        if not gs or str(gs.get("status", "")).lower() != "started":
             return 0, []
 
         query = gs.get("query") or {}
-        count = int(query.get("player_current") or 0)
-        if count <= 0:
-            return 0, []
+        api_count = int(query.get("player_current") or 0)
 
         creds = await self._get_ftp_credentials()
         if not creds:
-            return count, []
+            return api_count, []
 
         try:
             async with self._ftp_semaphore:
                 nicks = await asyncio.to_thread(self._parse_online_from_adm_sync, *creds)
-            return count, nicks
+            return max(api_count, len(nicks)), nicks
         except Exception as e:
             logger.error("Ошибка при получении списка игроков онлайн из логов: %s", e)
-            return count, []
+            return api_count, []
+
 
     @staticmethod
     def _parse_online_positions_from_adm_sync(
