@@ -270,8 +270,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при получении списка игроков онлайн из логов: %s", e)
             return api_count, []
-
-
     @staticmethod
     def _parse_online_positions_from_adm_sync(
         host: str,
@@ -282,48 +280,48 @@ class NitradoLogsMixin(NitradoFTPMixin):
         """Возвращает словарь {game_nick: (x, z) или None} для игроков на сервере (2D-координаты карты)."""
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
         try:
-            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=1)
-            latest_file = next(iter(recent_files), None)
-            if not latest_file:
+            target_dir, recent_files = NitradoFTPMixin._find_adm_files_on_ftp(ftp, limit=2)
+            if not recent_files:
                 return {}
 
             ftp.cwd("/")
             ftp.cwd(target_dir)
-            buf = BytesIO()
-            ftp.retrbinary(f"RETR {latest_file}", buf.write)
-            text = buf.getvalue().decode("utf-8", errors="ignore")
 
             online_pos: dict[str, tuple[str, tuple[float, float] | None]] = {}
-            for line in text.splitlines():
-                low = line.lower()
-                disc = DISCONNECT_PATTERN.search(line)
-                if disc:
-                    nick_key = disc.group("nick").strip().lower()
-                    online_pos.pop(nick_key, None)
-                    continue
+            for fname in reversed(recent_files):
+                buf = BytesIO()
+                ftp.retrbinary(f"RETR {fname}", buf.write)
+                text = buf.getvalue().decode("utf-8", errors="ignore")
 
-                if "(dead)" in low:
-                    continue
+                for line in text.splitlines():
+                    low = line.lower()
+                    disc = DISCONNECT_PATTERN.search(line)
+                    if disc:
+                        nick_key = disc.group("nick").strip().lower()
+                        online_pos.pop(nick_key, None)
+                        continue
 
-                pos_m = PLAYER_POS_PATTERN.search(line)
-                if pos_m and "disconnected" not in low:
-                    nick = pos_m.group("nick").strip()
-                    x_str, z_str = pos_m.group("x"), pos_m.group("z")
-                    coords = (float(x_str), float(z_str)) if (x_str is not None and z_str is not None) else None
-                    prev = online_pos.get(nick.lower())
-                    prev_coords = prev[1] if prev else None
-                    online_pos[nick.lower()] = (nick, coords if coords is not None else prev_coords)
-                    continue
+                    if "(dead)" in low:
+                        continue
 
-                for pattern in CONNECT_PATTERNS:
-                    m = pattern.search(line)
-                    if m:
-                        nick = m.group("nick").strip()
+                    pos_m = PLAYER_POS_PATTERN.search(line)
+                    if pos_m and "disconnected" not in low:
+                        nick = pos_m.group("nick").strip()
+                        x_str, z_str = pos_m.group("x"), pos_m.group("z")
+                        coords = (float(x_str), float(z_str)) if (x_str is not None and z_str is not None) else None
                         prev = online_pos.get(nick.lower())
-                        prev_coords = prev[1] if prev else None
-                        online_pos[nick.lower()] = (nick, prev_coords)
-                        break
+                        prev_coords = prev[индекс 1] if prev else None
+                        online_pos[nick.lower()] = (nick, coords if coords is not None else prev_coords)
+                        continue
 
+                    for pattern in CONNECT_PATTERNS:
+                        m = pattern.search(line)
+                        if m:
+                            nick = m.group("nick").strip()
+                            prev = online_pos.get(nick.lower())
+                            prev_coords = prev[индекс 1] if prev else None
+                            online_pos[nick.lower()] = (nick, prev_coords)
+                            break
 
             return {nick: coords for nick, coords in online_pos.values()}
         finally:
