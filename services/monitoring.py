@@ -2,7 +2,9 @@ import asyncio
 import contextlib
 import html
 import logging
+import re
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
@@ -14,11 +16,14 @@ from services.wipe_scheduler import format_ts_msk, load_wipe_config
 
 logger = logging.getLogger(__name__)
 MSK = timezone(timedelta(hours=3))
+SERVER_TZ = ZoneInfo("Europe/Berlin")  # Франкфурт (автоматический учёт летнего/зимнего времени)
 POLL_INTERVAL_SECONDS = 120
 POST_RESTART_CLEANUP_DELAY_SECONDS = 480
+SERVER_UPTIME_RESTART_MINUTES = 120  # Соответствует <deadline>120</deadline> в messages.xml
 
-# Чётные часы рестартов по МСК (каждые 2 часа начиная с 00:00)
-RESTART_HOURS_MSK = (0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22)
+# Регулярка для парсинга даты/времени старта из имени лога:
+# DayZServer_PS4_x64_2026-12-02_10-00-34.ADM
+ADM_TIMESTAMP_RE = re.compile(r"(\d{4}-\d{2}-\d{2})_(\d{2}-\d{2}-\d{2})\.ADM$", re.IGNORECASE)
 
 STATUS_MAP = {
     "started": "🟢 Онлайн",
@@ -30,17 +35,36 @@ STATUS_MAP = {
 }
 
 
-def get_next_scheduled_restart_msk(now_msk: datetime | None = None) -> datetime:
-    """Вычисляет ближайший чётный час рестарта по МСК."""
+def get_next_restart_from_adm(
+    adm_filename: str | None,
+    now_msk: datetime | None = None,
+) -> datetime | None:
+    """
+    Парсит время старта миссии из имени .ADM файла (Europe/Berlin),
+    прибавляет deadline (120 мин) и переводит в МСК.
+    """
+    if not adm_filename:
+        return None
+
+    match = ADM_TIMESTAMP_RE.search(adm_filename.strip())
+    if not match:
+        logger.warning("[MONITOR] Не удалось распарсить время из имени файла: %s", adm_filename)
+        return None
+
+    date_part, time_part = match.groups()
+    try:
+        naive_dt = datetime.strptime(f"{date_part} {time_part}", "%Y-%m-%d %H-%M-%S")
+        start_server_dt = naive_dt.replace(tzinfo=SERVER_TZ)
+        restart_msk_dt = (start_server_dt + timedelta(minutes=SERVER_UPTIME_RESTART_MINUTES)).astimezone(MSK)
+    except ValueError as err:
+        logger.warning("[MONITOR] Ошибка парсинга даты из %s: %s", adm_filename, err)
+        return None
+
     current = now_msk or datetime.now(MSK)
-    candidates: list[datetime] = []
-    for day_offset in (0, 1):
-        base_date = (current + timedelta(days=day_offset)).date()
-        for hour in RESTART_HOURS_MSK:
-            dt = datetime(base_date.year, base_date.month, base_date.day, hour, 0, 0, tzinfo=MSK)
-            if dt > current:
-                candidates.append(dt)
-    return min(candidates)
+    if restart_msk_dt <= current:
+        return current + timedelta(minutes=1)
+
+    return restart_msk_dt
 
 
 def format_restart_line(status_raw: str, next_restart_msk: datetime | None) -> str:
@@ -116,6 +140,8 @@ def format_wipe_block(wipe_cfg: dict | None) -> str:
         lines.append(f"🚗 <b>Следующий вайп авто:</b> <code>{format_ts_msk(int(cfg['car_next_ts']))}</code>")
 
     return ("\n".join(lines) + "\n") if lines else ""
+
+
 def format_server_info(
     server_data: dict | None,
     next_restart_msk: datetime | None = None,
@@ -165,8 +191,6 @@ def format_server_info(
         f"{wipe_block}\n"
         f"🔄 <i>Обновлено: {now_str} (каждые {interval_min} мин.)</i>"
     )
-
-
 async def _process_post_restart_orders(
     bot: Bot,
     db: Database,
@@ -221,6 +245,8 @@ async def _process_post_restart_orders(
         raise
     except Exception as e:
         logger.error("[MONITOR] Ошибка при обработке заказов после рестарта: %s", e, exc_info=True)
+
+
 async def start_server_monitoring(
     bot: Bot,
     db: Database,
@@ -269,15 +295,18 @@ async def start_server_monitoring(
             try:
                 server_data = await nitrado.get_server_status()
                 now_msk = datetime.now(MSK)
-                next_restart_msk = get_next_scheduled_restart_msk(now_msk)
                 raid_cfg = await load_raid_config(db)
                 wipe_cfg = await load_wipe_config(db)
+                active_adm_file = last_adm_file
 
                 if server_data:
                     current_status = str(server_data.get("status", "")).lower()
 
                     if current_status == "started":
                         current_adm_file = await nitrado.get_latest_adm_filename()
+                        if current_adm_file:
+                            active_adm_file = current_adm_file
+
                         if current_adm_file and last_adm_file and current_adm_file != last_adm_file:
                             logger.info(
                                 "[MONITOR] Обнаружен новый лог %s (был %s) — рестарт завершён! "
@@ -298,6 +327,7 @@ async def start_server_monitoring(
                         elif await db.get_setting("monitor_pending_xml_cleanup") == "1":
                             _schedule_xml_cleanup(tag="retry", delay=30)
 
+                next_restart_msk = get_next_restart_from_adm(active_adm_file, now_msk)
                 text = format_server_info(server_data, next_restart_msk, raid_cfg, wipe_cfg)
 
                 if message_id:
@@ -350,7 +380,7 @@ async def start_server_monitoring(
                             await db.set_setting("dayz_monitor_message_id", str(message_id))
                             logger.info("[MONITOR] Новый ID сообщения (%s) сохранен в БД.", message_id)
                         except Exception as db_err:
-                            logger.error("[MONITOR] Ошибка записи ID сообщения в БД: %s", db_err)
+                            logger.error("[MONITOR] Ошибка записи ID сообщения из БД: %s", db_err)
                     except Exception as send_err:
                         logger.error("[MONITOR] Не удалось отправить новое сообщение: %s", send_err)
 
