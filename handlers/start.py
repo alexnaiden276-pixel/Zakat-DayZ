@@ -82,7 +82,7 @@ async def start(message: Message, state: FSMContext, db, settings):
         "(чтобы сервер сразу записал вас в лог).\n"
         "2. Отправьте сюда <b>последние 8 символов вашего ID</b> из игры "
         "(ваш игровой ник определится автоматически).\n\n"
-        "Пример отправки:\n<code>e5f6g7h8</code>",
+        "Пример отправки:\n<code>e5f6g7h=</code>",
         parse_mode="HTML",
     )
 
