@@ -3,7 +3,6 @@ import contextlib
 import html
 import logging
 
-from keyboards.menus import MenuBtn
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
@@ -17,6 +16,7 @@ from aiogram.types import (
 )
 
 from filters.admin import IsAdmin
+from keyboards.menus import MenuBtn
 from services.group_topic import (
     release_or_delete_topic_post,
     sync_all_groups_with_flag,
@@ -41,6 +41,10 @@ class AdminFlags(StatesGroup):
 class AdminGroups(StatesGroup):
     edit_cost = State()
     edit_default_limit = State()
+    edit_alarm_setup_cost = State()
+    edit_alarm_extend_cost = State()
+    edit_alarm_hours = State()
+    edit_alarm_radius = State()
     rename_group = State()
     retag_group = State()
     edit_group_limit = State()
@@ -49,6 +53,7 @@ class AdminGroups(StatesGroup):
 # ГЛАВНОЕ МЕНЮ АДМИНКИ КЛАНОВ И ФЛАГОВ
 # ==========================================
 
+@router.message(F.text == MenuBtn.ADMIN_CLANS)
 @router.message(F.text == "🏳️ Управление флагами")
 @router.message(Command("flags", "clans"))
 @router.callback_query(F.data == "agroups:menu")
@@ -63,6 +68,11 @@ async def admin_clans_menu(
     eco = await db.get_economy_config()
     create_cost = int(eco.get("eco_group_create_cost", 0))
     max_members = int(eco.get("eco_group_max_members", 10))
+    alarm_setup = int(eco.get("eco_group_alarm_setup_cost", 1000))
+    alarm_extend = int(eco.get("eco_group_alarm_extend_cost", 300))
+    alarm_hours = int(eco.get("eco_group_alarm_hours", 24))
+    alarm_radius = int(eco.get("eco_group_alarm_radius", 100))
+
     cnt_row = await db.fetchone("SELECT COUNT(*) AS cnt FROM groups")
     total_groups = int(cnt_row["cnt"]) if cnt_row else 0
 
@@ -71,14 +81,26 @@ async def admin_clans_menu(
         f"• Всего кланов на сервере: <b>{total_groups}</b>\n"
         f"• Стоимость создания клана: <b>{create_cost} 🪙</b>\n"
         f"• Стандартный лимит бойцов: <b>{max_members} чел.</b>\n\n"
+        "🚨 <b>Настройки клановой сигнализации:</b>\n"
+        f"• Установка точки: <b>{alarm_setup} 🪙</b>\n"
+        f"• Продление: <b>{alarm_extend} 🪙</b> за <b>{alarm_hours} ч.</b>\n"
+        f"• Радиус срабатывания: <b>{alarm_radius} м</b>\n\n"
         "Выберите раздел для настройки:"
     )
     markup = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"📋 Список кланов ({total_groups})", callback_data="agroups:list:0")],
         [InlineKeyboardButton(text="🏳️ Управление флагами", callback_data="aflags:menu")],
         [
-            InlineKeyboardButton(text="💰 Цена создания", callback_data="agroups:set_cost"),
+            InlineKeyboardButton(text="💰 Цена клана", callback_data="agroups:set_cost"),
             InlineKeyboardButton(text="👥 Лимит бойцов", callback_data="agroups:set_limit"),
+        ],
+        [
+            InlineKeyboardButton(text="🚨 Установка сигн.", callback_data="agroups:alarm_setup_cost"),
+            InlineKeyboardButton(text="⏳ Продление сигн.", callback_data="agroups:alarm_extend_cost"),
+        ],
+        [
+            InlineKeyboardButton(text="🕒 Срок сигн. (ч.)", callback_data="agroups:alarm_hours"),
+            InlineKeyboardButton(text="📡 Радиус сигн. (м)", callback_data="agroups:alarm_radius"),
         ],
     ])
 
@@ -91,7 +113,7 @@ async def admin_clans_menu(
 
 
 # ==========================================
-# ГЛОБАЛЬНЫЕ НАСТРОЙКИ КЛАНОВ
+# ГЛОБАЛЬНЫЕ НАСТРОЙКИ КЛАНОВ И СИГНАЛИЗАЦИИ
 # ==========================================
 
 @router.callback_query(F.data == "agroups:set_cost")
@@ -150,6 +172,116 @@ async def agroups_set_limit_save(message: Message, state: FSMContext, db) -> Non
     await db.update_economy_setting("eco_group_max_members", val)
     await state.clear()
     await message.answer(f"✅ Стандартный лимит участников установлен: <b>{val} чел.</b>", parse_mode="HTML")
+    await admin_clans_menu(message, db, state)
+@router.callback_query(F.data == "agroups:alarm_setup_cost")
+async def agroups_alarm_setup_cost_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminGroups.edit_alarm_setup_cost)
+    await callback.message.edit_text(
+        "Введите <b>стоимость установки / переноса сигнализации</b> в монетах (<code>0</code> — бесплатно) или /cancel:",
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminGroups.edit_alarm_setup_cost)
+async def agroups_alarm_setup_cost_save(message: Message, state: FSMContext, db) -> None:
+    raw = (message.text or "").strip()
+    if raw.lower() == "/cancel":
+        await state.clear()
+        await admin_clans_menu(message, db, state)
+        return
+    if not raw.isdigit():
+        await message.answer("❌ Введите целое неотрицательное число:")
+        return
+
+    val = int(raw)
+    await db.update_economy_setting("eco_group_alarm_setup_cost", val)
+    await state.clear()
+    await message.answer(f"✅ Цена установки сигнализации: <b>{val} 🪙</b>", parse_mode="HTML")
+    await admin_clans_menu(message, db, state)
+
+
+@router.callback_query(F.data == "agroups:alarm_extend_cost")
+async def agroups_alarm_extend_cost_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminGroups.edit_alarm_extend_cost)
+    await callback.message.edit_text(
+        "Введите <b>стоимость продления сигнализации</b> в монетах (<code>0</code> — бесплатно) или /cancel:",
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminGroups.edit_alarm_extend_cost)
+async def agroups_alarm_extend_cost_save(message: Message, state: FSMContext, db) -> None:
+    raw = (message.text or "").strip()
+    if raw.lower() == "/cancel":
+        await state.clear()
+        await admin_clans_menu(message, db, state)
+        return
+    if not raw.isdigit():
+        await message.answer("❌ Введите целое неотрицательное число:")
+        return
+
+    val = int(raw)
+    await db.update_economy_setting("eco_group_alarm_extend_cost", val)
+    await state.clear()
+    await message.answer(f"✅ Цена продления сигнализации: <b>{val} 🪙</b>", parse_mode="HTML")
+    await admin_clans_menu(message, db, state)
+
+
+@router.callback_query(F.data == "agroups:alarm_hours")
+async def agroups_alarm_hours_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminGroups.edit_alarm_hours)
+    await callback.message.edit_text(
+        "Введите <b>срок действия сигнализации в часах</b> за одну оплату (от 1 до 720) или /cancel:",
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminGroups.edit_alarm_hours)
+async def agroups_alarm_hours_save(message: Message, state: FSMContext, db) -> None:
+    raw = (message.text or "").strip()
+    if raw.lower() == "/cancel":
+        await state.clear()
+        await admin_clans_menu(message, db, state)
+        return
+    if not raw.isdigit() or not (1 <= int(raw) <= 720):
+        await message.answer("❌ Введите число часов от 1 до 720:")
+        return
+
+    val = int(raw)
+    await db.update_economy_setting("eco_group_alarm_hours", val)
+    await state.clear()
+    await message.answer(f"✅ Срок действия сигнализации установлен: <b>{val} ч.</b>", parse_mode="HTML")
+    await admin_clans_menu(message, db, state)
+
+
+@router.callback_query(F.data == "agroups:alarm_radius")
+async def agroups_alarm_radius_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(AdminGroups.edit_alarm_radius)
+    await callback.message.edit_text(
+        "Введите <b>радиус срабатывания сигнализации в метрах</b> (от 10 до 1000) или /cancel:",
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(AdminGroups.edit_alarm_radius)
+async def agroups_alarm_radius_save(message: Message, state: FSMContext, db) -> None:
+    raw = (message.text or "").strip()
+    if raw.lower() == "/cancel":
+        await state.clear()
+        await admin_clans_menu(message, db, state)
+        return
+    if not raw.isdigit() or not (10 <= int(raw) <= 1000):
+        await message.answer("❌ Введите число метров от 10 до 1000:")
+        return
+
+    val = int(raw)
+    await db.update_economy_setting("eco_group_alarm_radius", val)
+    await state.clear()
+    await message.answer(f"✅ Радиус сигнализации установлен: <b>{val} м</b>", parse_mode="HTML")
     await admin_clans_menu(message, db, state)
 # ==========================================
 # СПИСОК КЛАНОВ И КАРТОЧКА КЛАНА
@@ -212,11 +344,23 @@ async def _render_admin_group_detail(callback: CallbackQuery, db, group_id: int)
     cur_limit = int(group["max_members"] or default_limit)
     limit_note = f"{cur_limit} (индив.)" if group["max_members"] else f"{cur_limit} (общий)"
 
+    alarm = await db.get_group_alarm(group_id)
+    if alarm:
+        st_alarm = "🟢 Вкл" if int(alarm["is_enabled"]) == 1 else "🔴 Выкл"
+        exp_str = f" | до <code>{alarm['expires_at']}</code> UTC" if alarm["expires_at"] else ""
+        alarm_line = (
+            f"🚨 Сигнализация: <b>{st_alarm}</b> "
+            f"(<code>X: {alarm['x']:.0f} | Z: {alarm['z']:.0f}</code>, R={int(alarm['radius'])} м{exp_str})"
+        )
+    else:
+        alarm_line = "🚨 Сигнализация: <i>не установлена</i>"
+
     members = await db.get_group_members(group_id)
     lines = [
         f"🏴 <b>{html.escape(str(group['name']))} [{html.escape(str(group['tag']))}]</b> (ID: <code>{group_id}</code>)",
         f"🏳️ Флаг: <b>{html.escape(str(group['flag_name'] or 'Без флага'))}</b>",
         f"👥 Участников: <b>{len(members)} / {limit_note}</b>",
+        alarm_line,
         f"📝 Описание: <i>{html.escape(str(group['description'] or 'Нет'))}</i>",
         "",
         "<b>Состав:</b>",
@@ -748,11 +892,102 @@ async def aflags_rename_save(message: Message, state: FSMContext, db, bot: Bot, 
         reply_markup=markup,
         parse_mode="HTML",
     )
-@router.message(F.text == MenuBtn.ADMIN_CLANS)
-async def process_admin_flags(message: Message, db, settings, state: FSMContext):
-    user = await db.get_user(message.from_user.id)
-    if not is_user_admin(user, settings, message.from_user.id):
-        return
-    await state.set_state(None)
-    await admin_clans_menu(message, db=db, state=state)
 
+
+@router.callback_query(F.data.startswith("aflags:photo:"))
+async def aflags_photo_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    _, _, flag_id_str = callback.data.split(":", 2)
+    await state.update_data(edit_flag_id=int(flag_id_str))
+    await state.set_state(AdminFlags.replace_photo)
+    await callback.message.edit_text("Отправьте <b>новую картинку (фото)</b> для этого флага (или /cancel):", parse_mode="HTML")
+    await callback.answer()
+
+
+@router.message(AdminFlags.replace_photo)
+async def aflags_photo_save(message: Message, state: FSMContext, db, bot: Bot, settings) -> None:
+    if (message.text or "").strip().lower() == "/cancel":
+        await state.clear()
+        await message.answer("Загрузка картинки отменена.")
+        return
+
+    if not message.photo:
+        await message.answer("❌ Пожалуйста, отправьте именно <b>фотографию</b> флага (или /cancel):", parse_mode="HTML")
+        return
+
+    data = await state.get_data()
+    flag_id = data.get("edit_flag_id")
+    await state.clear()
+    if not flag_id:
+        await message.answer("❌ Сессия устарела. Откройте /flags и попробуйте снова.")
+        return
+
+    photo_id = message.photo[-1].file_id
+    await db.update_group_flag_photo(flag_id, photo_id)
+
+    fl = await db.get_group_flag_by_id(flag_id)
+    if fl:
+        await sync_all_groups_with_flag(bot, db, settings, fl["name"])
+
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ К флагу", callback_data=f"aflags:item:{flag_id}")]
+    ])
+    await message.answer("✅ Картинка флага обновлена!", reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("aflags:clear_photo:"))
+async def aflags_clear_photo(callback: CallbackQuery, db, bot: Bot, settings) -> None:
+    _, _, flag_id_str = callback.data.split(":", 2)
+    flag_id = int(flag_id_str)
+    await db.update_group_flag_photo(flag_id, None)
+
+    fl = await db.get_group_flag_by_id(flag_id)
+    if fl:
+        await sync_all_groups_with_flag(bot, db, settings, fl["name"])
+
+    await callback.answer("🧹 Картинка отвязана от флага.", show_alert=True)
+    await _render_flag_detail(callback, db, flag_id)
+
+
+@router.callback_query(F.data.startswith("aflags:del_ask:"))
+async def aflags_delete_confirm(callback: CallbackQuery, db) -> None:
+    _, _, flag_id_str = callback.data.split(":", 2)
+    flag_id = int(flag_id_str)
+    fl = await db.get_group_flag_by_id(flag_id)
+    if not fl:
+        return
+
+    markup = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🗑 Да, удалить", callback_data=f"aflags:del_yes:{flag_id}"),
+        InlineKeyboardButton(text="❌ Отмена", callback_data=f"aflags:item:{flag_id}"),
+    ]])
+    await callback.message.edit_text(
+        f"⚠️ Удалить флаг <b>«{html.escape(fl['name'])}»</b>?\n"
+        "У группировок с этим флагом он автоматически изменится на «Без флага».",
+        reply_markup=markup,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("aflags:del_yes:"))
+async def aflags_delete_execute(callback: CallbackQuery, db, bot: Bot, settings, state: FSMContext) -> None:
+    _, _, flag_id_str = callback.data.split(":", 2)
+    flag_id = int(flag_id_str)
+    fl = await db.get_group_flag_by_id(flag_id)
+    affected_ids = []
+    if fl:
+        rows = await db.fetchall(
+            "SELECT id FROM groups WHERE flag_name = ? COLLATE NOCASE",
+            (fl["name"],),
+        )
+        affected_ids = [int(r["id"]) for r in rows]
+
+    old_name = await db.delete_group_flag(flag_id)
+    if old_name:
+        for idx, gid in enumerate(affected_ids):
+            await sync_group_topic_post(bot, db, settings, gid)
+            if idx + 1 < len(affected_ids):
+                await asyncio.sleep(0.4)
+
+    await callback.answer("🗑 Флаг удалён!", show_alert=True)
+    await admin_flags_menu(callback, db, state)
