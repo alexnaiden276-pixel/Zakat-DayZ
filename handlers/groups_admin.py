@@ -3,6 +3,7 @@ import contextlib
 import html
 import logging
 
+from keyboards.menus import MenuBtn
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import Command
