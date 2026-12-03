@@ -9,6 +9,7 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from config.settings import Settings
 from database.db import Database
+from services.alarm_service import check_group_alarms
 from services.nitrado_api import NitradoAPI
 
 logger = logging.getLogger(__name__)
@@ -127,7 +128,7 @@ async def start_autoban_service(
     settings: Settings,
     poll_interval: int = 45,
 ) -> None:
-    """Фоновый мониторинг .ADM логов на нарушения правил стройки и PvP в запретных зонах."""
+    """Фоновый мониторинг .ADM логов на нарушения правил и срабатывания клановых сигнализаций."""
     logger.info("[AUTOBAN] Служба гео-автобанов запущена.")
 
     last_file = (await db.get_setting("autoban_last_adm_file")) or None
@@ -151,13 +152,19 @@ async def start_autoban_service(
             )
 
             banned_in_batch: set[str] = set()
+            event_coords: dict[str, tuple[float, float]] = {}
 
             for ev in events:
-                if ev["type"] == "build" and build_zones:
+                if ev["type"] == "build":
                     nick = str(ev["nick"]).strip()
                     if ev.get("x") is None or ev.get("z") is None:
                         continue
                     px, pz = float(ev["x"]), float(ev["z"])
+                    if nick:
+                        event_coords[nick] = (px, pz)
+
+                    if not build_zones:
+                        continue
                     matched = next((z for z in build_zones if _in_zone(px, pz, z)), None)
                     if matched:
                         if await _is_exempt_admin(db, settings, nick):
@@ -218,7 +225,7 @@ async def start_autoban_service(
                                     ),
                                     markup=markup,
                                 )
-                elif ev["type"] == "kill" and kill_zones:
+                elif ev["type"] == "kill":
                     killer = str(ev["killer"]).strip()
                     victim = str(ev["victim"]).strip()
                     if killer.lower() == victim.lower():
@@ -234,6 +241,13 @@ async def start_autoban_service(
                     vx = float(ev["vx"]) if has_victim_pos else None
                     vz = float(ev["vz"]) if has_victim_pos else None
 
+                    if killer and kx is not None and kz is not None:
+                        event_coords[killer] = (kx, kz)
+                    if victim and vx is not None and vz is not None:
+                        event_coords[victim] = (vx, vz)
+
+                    if not kill_zones:
+                        continue
                     matched = next(
                         (
                             z for z in kill_zones
@@ -302,6 +316,17 @@ async def start_autoban_service(
                                     ),
                                     markup=markup,
                                 )
+
+            if event_coords:
+                try:
+                    await check_group_alarms(
+                        bot=bot,
+                        db=db,
+                        settings=settings,
+                        player_coords=event_coords,
+                    )
+                except Exception:
+                    logger.exception("[AUTOBAN] Ошибка при проверке клановых сигнализаций:")
 
             if updated_file and updated_file != last_file:
                 last_file = updated_file
