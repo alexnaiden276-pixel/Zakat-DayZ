@@ -1,5 +1,8 @@
 import asyncio
 import logging
+import re
+import time
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +51,8 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
         self._bans_lock = asyncio.Lock()
         self._xml_lock = asyncio.Lock()
         self._ftp_semaphore = asyncio.Semaphore(2)
+        self._cached_deadline_minutes: int | None = None
+        self._cached_deadline_ts: float = 0.0
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -70,7 +75,7 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
                     logger.error("Nitrado API error [%s]: %s", resp.status, text)
                     return None
                 payload = await resp.json()
-                return payload.get("data", {}).get("gameserver", {})
+                return (payload.get("data") or {}).get("gameserver") or {}
         except asyncio.TimeoutError:
             logger.error("Таймаут при запросе статуса к Nitrado API")
             return None
@@ -87,7 +92,7 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
                 if resp.status != 200:
                     return []
                 payload = await resp.json()
-                players = payload.get("data", {}).get("players", [])
+                players = (payload.get("data") or {}).get("players") or []
                 online_nicks: list[str] = []
                 for p in players:
                     if isinstance(p, dict) and p.get("online"):
@@ -144,7 +149,6 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
         if gs and str(gs.get("status", "")).lower() == "stopped":
             return await self.restart_server()
         return True
-
     async def get_settings(self) -> dict[str, Any] | None:
         """Возвращает словарь настроек Nitrado (category -> key -> value)."""
         gs = await self.get_server_status()
@@ -169,3 +173,71 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
         except Exception as e:
             logger.error("Исключение при обновлении настройки Nitrado [%s/%s]: %r", category, key, e)
             return False
+
+    async def get_restart_deadline_minutes(self, cache_ttl: int = 1800) -> int | None:
+        """
+        Читает <deadline> из messages.xml на сервере Nitrado (в минутах) через встроенный FTP-клиент.
+        Кеширует результат на cache_ttl секунд (по умолчанию 30 минут).
+        """
+        now = time.monotonic()
+        if self._cached_deadline_minutes is not None and (now - self._cached_deadline_ts) < cache_ttl:
+            return self._cached_deadline_minutes
+
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return self._cached_deadline_minutes
+
+        def _worker() -> str | None:
+            ftp = self._open_ftp(*creds)
+            candidate_paths = (
+                "/dayzps/mpmissions/dayzOffline.chernarusplus/db/messages.xml",
+                "/dayzps/mpmissions/dayzOffline.enoch/db/messages.xml",
+                "/dayzps/mpmissions/dayzOffline.sakhal/db/messages.xml",
+                "/dayzxb/mpmissions/dayzOffline.chernarusplus/db/messages.xml",
+                "/dayzxb/mpmissions/dayzOffline.enoch/db/messages.xml",
+                "/dayzxb/mpmissions/dayzOffline.sakhal/db/messages.xml",
+            )
+            try:
+                for remote_path in candidate_paths:
+                    buf = BytesIO()
+                    try:
+                        ftp.retrbinary(f"RETR {remote_path}", buf.write)
+                        return buf.getvalue().decode("utf-8", errors="ignore")
+                    except Exception:
+                        continue
+                return None
+            finally:
+                self._close_ftp(ftp)
+
+        try:
+            async with self._ftp_semaphore:
+                xml_text = await asyncio.wait_for(asyncio.to_thread(_worker), timeout=15.0)
+        except Exception as e:
+            logger.warning("[NITRADO] Не удалось прочитать messages.xml по FTP: %r", e)
+            return self._cached_deadline_minutes
+
+        if not xml_text:
+            return self._cached_deadline_minutes
+
+        # Убираем закомментированные примеры <!-- ... -->
+        clean_xml = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
+        messages = re.findall(r"<message>(.*?)</message>", clean_xml, flags=re.DOTALL | re.IGNORECASE)
+
+        found_minutes: int | None = None
+        for msg_block in messages:
+            m = re.search(r"<deadline>\s*(\d+)\s*</deadline>", msg_block, flags=re.IGNORECASE)
+            if not m:
+                continue
+            val = int(m.group(1))
+            if val > 0:
+                found_minutes = val
+                if "shutdown" in msg_block.lower():
+                    break
+
+        if found_minutes:
+            if self._cached_deadline_minutes != found_minutes:
+                logger.info("[NITRADO] Из messages.xml прочитан интервал рестарта: %d мин.", found_minutes)
+            self._cached_deadline_minutes = found_minutes
+            self._cached_deadline_ts = now
+
+        return self._cached_deadline_minutes
