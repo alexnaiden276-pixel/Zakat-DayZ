@@ -6,6 +6,7 @@ from typing import Any
 from aiogram import Bot
 
 from database.db import Database
+from services.alarm_service import check_group_alarms
 from services.hotzone_service import HotzoneService
 from services.nitrado_api import NitradoAPI
 from utils.ui import notify_balance_change
@@ -44,9 +45,8 @@ async def start_online_salary(
     bot: Bot | None = None,
 ) -> None:
     """
-    Фоновая служба начисления зарплаты игрокам онлайн на сервере DayZ.
-    Считает фактическое время в игре по .ADM логам с сохранением курсора в БД,
-    учитывая задержку сброса буфера логов и переход через рестарт сервера.
+    Фоновая служба начисления зарплаты игрокам онлайн на сервере DayZ
+    и проверки попадания игроков в охраняемые зоны клановых сигнализаций.
     """
     logger.info(
         "[ONLINE_SALARY] Служба зарплаты запущена (опрос: %d сек, выплата каждые %d мин).",
@@ -63,10 +63,6 @@ async def start_online_salary(
             eco = await db.get_economy_config()
             base_reward = int(eco.get("eco_online_reward", 15))
 
-            if base_reward <= 0:
-                logger.debug("[ONLINE_SALARY] Базовая награда за онлайн равна 0 — пропуск.")
-                continue
-
             session_data, updated_file, updated_hash = await nitrado.get_salary_session_minutes(
                 last_file=last_file,
                 last_hash=last_hash,
@@ -77,6 +73,29 @@ async def start_online_salary(
                     db, last_file, last_hash, updated_file, updated_hash
                 )
                 logger.info("[ONLINE_SALARY] Проверка логов: новых минут онлайна пока нет.")
+                continue
+
+            # Проверка клановых сигнализаций по свежим координатам игроков
+            live_coords: dict[str, tuple[float, float]] = {}
+            for nick, (_, coords) in session_data.items():
+                if nick and coords is not None:
+                    live_coords[nick.strip()] = (float(coords[0]), float(coords[1]))
+
+            if live_coords:
+                try:
+                    await check_group_alarms(
+                        bot=bot,
+                        db=db,
+                        settings=None,
+                        player_coords=live_coords,
+                    )
+                except Exception:
+                    logger.exception("[ONLINE_SALARY] Ошибка при проверке клановых сигнализаций:")
+
+            if base_reward <= 0:
+                last_file, last_hash = await _commit_cursor(
+                    db, last_file, last_hash, updated_file, updated_hash
+                )
                 continue
 
             hz = None
