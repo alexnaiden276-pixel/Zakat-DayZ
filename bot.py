@@ -19,6 +19,7 @@ from handlers import (
     economy,
     economy_admin,
     groups,
+    groups_admin,
     hotzone_admin,
     raid_admin,
     start,
@@ -101,14 +102,7 @@ async def _safe_close(resource: object, name: str) -> None:
                 close_method()
         except Exception as err:
             logger.warning("Ошибка при закрытии %s: %s", name, err)
-
-
 async def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
-
     db: Database | None = None
     bot: Bot | None = None
     nitrado_api: NitradoAPI | None = None
@@ -136,6 +130,7 @@ async def main() -> None:
             ftp_pass=getattr(settings, "nitrado_ftp_pass", None)
             or os.getenv("NITRADO_FTP_PASS"),
         )
+
         hotzone_service = HotzoneService(db)
         terrain_map = TerrainHeightMap()
         await asyncio.to_thread(terrain_map.load)
@@ -177,6 +172,7 @@ async def main() -> None:
             wipe_admin.router,
             hotzone_admin.router,
             economy_admin.router,
+            groups_admin.router,
             economy.router,
             groups.router,
             summary.router,
@@ -192,6 +188,7 @@ async def main() -> None:
         root_router.include_router(wipe_admin.router)
         root_router.include_router(hotzone_admin.router)
         root_router.include_router(economy_admin.router)
+        root_router.include_router(groups_admin.router)
         root_router.include_router(economy.router)
         root_router.include_router(groups.router)
         root_router.include_router(support.router)
@@ -199,7 +196,6 @@ async def main() -> None:
         root_router.include_router(common.router)
 
         dp.include_router(root_router)
-
         logger.info("Шаг 4: Проверяем соединение с Telegram, меню и незавершённые бэкапы...")
         try:
             await nitrado_api.restore_pending_events_backup()
@@ -207,6 +203,7 @@ async def main() -> None:
             logger.exception(
                 "Не удалось восстановить бэкап событий Nitrado при старте, продолжаем запуск..."
             )
+
         for attempt in range(1, 4):
             try:
                 await bot.delete_webhook(drop_pending_updates=False)
@@ -226,7 +223,6 @@ async def main() -> None:
                     await asyncio.sleep(3)
 
         logger.info("Шаг 5: Запускаем фоновые задачи и поллинг...")
-        # Подсказки типов для статических анализаторов (mypy/pyright)
         assert bot is not None
         assert db is not None
         assert nitrado_api is not None
@@ -361,5 +357,12 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
     with contextlib.suppress(KeyboardInterrupt, SystemExit):
-        asyncio.run(main())
+        try:
+            asyncio.run(main())
+        except Exception:
+            logger.critical("Фатальная ошибка при запуске бота:", exc_info=True)
