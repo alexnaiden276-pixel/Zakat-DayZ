@@ -11,16 +11,16 @@ MSK_TZ = timezone(timedelta(hours=3))
 
 # Значения экономики по умолчанию (можно менять в админ-панели бота)
 DEFAULT_ECONOMY_CONFIG: dict[str, int] = {
-    "eco_start_bonus": 100,       # Стартовый баланс при регистрации
-    "eco_online_reward": 15,      # Награда за интервал онлайна
-    "eco_daily_bonus": 50,        # Ежедневный бонус раз в сутки (по МСК)
-    "eco_death_penalty": 25,      # Штраф за любую смерть
-    "eco_debt_floor": -300,       # Максимальный уход в минус
-    "eco_kill_tier1": 40,         # Обычный выживший (серия 0-2)
-    "eco_kill_tier2": 75,         # Опытный боец (серия 3-5 или Топ 11-20)
-    "eco_kill_tier3": 120,        # Ветеран (серия 6-9 или Топ 4-10)
-    "eco_kill_tier4": 200,        # Цель №1 (серия 10+ или Топ 1-3)
-    "eco_kill_cooldown_hrs": 3,   # Защита от фарма одного игрока (часов)
+    "eco_start_bonus": 100,          # Стартовый баланс при регистрации
+    "eco_online_reward": 15,         # Награда за интервал онлайна
+    "eco_daily_bonus": 50,           # Ежедневный бонус раз в сутки (по МСК)
+    "eco_death_penalty": 25,         # Штраф за любую смерть
+    "eco_debt_floor": -300,          # Максимальный уход в минус
+    "eco_kill_tier1": 40,            # Обычный выживший (серия 0-2)
+    "eco_kill_tier2": 75,            # Опытный боец (серия 3-5 или Топ 11-20)
+    "eco_kill_tier3": 120,           # Ветеран (серия 6-9 или Топ 4-10)
+    "eco_kill_tier4": 200,           # Цель №1 (серия 10+ или Топ 1-3)
+    "eco_kill_cooldown_hrs": 3,      # Защита от фарма одного игрока (часов)
 
     # Настройки Опасных зон (Кровавый час)
     "eco_hotzone_enabled": 1,        # Автозапуск (1 = вкл, 0 = выкл)
@@ -29,6 +29,10 @@ DEFAULT_ECONOMY_CONFIG: dict[str, int] = {
     "eco_hotzone_duration_min": 60,  # Длительность ивента в минутах
     "eco_hotzone_announce_min": 15,  # За сколько минут предупреждать до старта
     "eco_hotzone_min_online": 0,     # Мин. онлайн на сервере для старта (0 = любой)
+
+    # Настройки группировок (кланов)
+    "eco_group_create_cost": 0,      # Стоимость создания клана (0 = бесплатно)
+    "eco_group_max_members": 10,     # Лимит бойцов в клане по умолчанию
 }
 
 DEFAULT_HOTZONE_PRESETS: list[tuple[str, float, float, float]] = [
@@ -48,7 +52,6 @@ DEFAULT_SHOP_CATEGORIES: list[tuple[str, str, int]] = [
     ("resources", "🪵 Ресурсы", 50),
     ("gear", "🎒 Снаряжение", 60),
 ]
-
 SCHEMA = """
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -71,6 +74,7 @@ CREATE TABLE IF NOT EXISTS groups (
     description TEXT DEFAULT '',
     leader_id INTEGER NOT NULL,
     flag_name TEXT DEFAULT 'Без флага',
+    max_members INTEGER,
     topic_message_id INTEGER,
     topic_has_photo INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -92,6 +96,7 @@ CREATE TABLE IF NOT EXISTS users (
     last_daily_bonus TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
 CREATE TABLE IF NOT EXISTS shop_categories (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     slug TEXT NOT NULL UNIQUE COLLATE NOCASE,
@@ -288,6 +293,8 @@ class Database:
         group_cols = await _get_columns("groups")
         if "flag_name" not in group_cols:
             await db.execute("ALTER TABLE groups ADD COLUMN flag_name TEXT DEFAULT 'Без флага'")
+        if "max_members" not in group_cols:
+            await db.execute("ALTER TABLE groups ADD COLUMN max_members INTEGER")
         if "topic_message_id" not in group_cols:
             await db.execute("ALTER TABLE groups ADD COLUMN topic_message_id INTEGER")
         if "topic_has_photo" not in group_cols:
@@ -371,6 +378,7 @@ class Database:
         if not clean:
             clean = [19]
         await self.set_setting("hotzone_prime_hours", ",".join(str(h) for h in clean))
+
     # ==================== ПОЛЬЗОВАТЕЛИ И КЭШ РЕГИСТРАЦИИ ====================
 
     async def get_user(self, telegram_id: int) -> aiosqlite.Row | None:
@@ -385,17 +393,29 @@ class Database:
     async def create_user(self, telegram_id: int, game_nick: str, role: str = "player") -> int:
         eco = await self.get_economy_config()
         start_bonus = int(eco.get("eco_start_bonus", DEFAULT_ECONOMY_CONFIG["eco_start_bonus"]))
-        return await self.execute(
-            """INSERT INTO users (telegram_id, game_nick, role, balance)
-               VALUES (?, ?, ?, ?)""",
-            (telegram_id, game_nick.strip(), role, start_bonus),
-        )
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await db.execute(
+                    "INSERT INTO users (telegram_id, game_nick, role, balance) VALUES (?, ?, ?, ?)",
+                    (telegram_id, game_nick.strip(), role, start_bonus),
+                )
+                uid = int(cur.lastrowid or 0)
+                if start_bonus > 0:
+                    await db.execute(
+                        "INSERT INTO transactions (sender_id, receiver_id, amount, kind) VALUES (NULL, ?, ?, 'start_bonus')",
+                        (uid, start_bonus),
+                    )
+                await db.commit()
+                return uid
+            except Exception:
+                await db.rollback()
+                raise
 
     async def cache_known_player(self, full_id: str, game_nick: str) -> None:
-        """Сохраняет или обновляет игрока из логов в локальный кэш."""
-        if not full_id or len(full_id) < 8:
+        if not full_id or len(full_id) < 8 or not game_nick:
             return
-        short_id = full_id[-8:].lower()
+        short_id = full_id.strip()[-8:].lower()
         await self.execute(
             """
             INSERT INTO known_players (short_id, full_id, game_nick, updated_at)
@@ -407,7 +427,6 @@ class Database:
             """,
             (short_id, full_id.strip(), game_nick.strip()),
         )
-
     async def cache_known_players_batch(self, players: list[tuple[str, str]]) -> None:
         """Пакетно сохраняет/обновляет игроков из логов в локальный кэш."""
         rows_to_insert = []
@@ -499,6 +518,7 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
     # ==================== ЭКОНОМИКА И ТРАНЗАКЦИИ ====================
 
     async def claim_daily_bonus(self, telegram_id: int) -> tuple[bool, str]:
@@ -577,7 +597,6 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
-
     async def reward_online_players_map(self, rewards_map: dict[str, int]) -> int:
         """Индивидуально начисляет зарплату за онлайн (с учётом буста x3 в Опасной зоне)."""
         if not rewards_map:
@@ -587,12 +606,13 @@ class Database:
         async with self.connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             try:
-                for nick, amount in rewards_map.items():
+                for game_nick, raw_amount in rewards_map.items():
+                    amount = int(raw_amount)
                     if amount <= 0:
                         continue
                     cur = await db.execute(
                         "SELECT id FROM users WHERE game_nick = ? COLLATE NOCASE",
-                        (nick.strip(),),
+                        (game_nick.strip(),),
                     )
                     row = await cur.fetchone()
                     if not row:
@@ -609,6 +629,7 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
     # ==================== PVP-ЭКОНОМИКА И СТАТИСТИКА ====================
 
     async def get_player_rank_and_streak(self, game_nick: str) -> tuple[int | None, int]:
@@ -789,14 +810,11 @@ class Database:
             await db.commit()
 
     async def count_category_contents(self, slug: str) -> tuple[int, int]:
-        """Возвращает (кол-во товаров, кол-во подкатегорий) в категории."""
         r_items = await self.fetchone(
-            "SELECT COUNT(*) AS cnt FROM shop_items WHERE category = ? COLLATE NOCASE",
-            (slug,),
+            "SELECT COUNT(*) AS cnt FROM shop_items WHERE category = ? COLLATE NOCASE", (slug,)
         )
         r_subs = await self.fetchone(
-            "SELECT COUNT(*) AS cnt FROM shop_subcategories WHERE category = ? COLLATE NOCASE",
-            (slug,),
+            "SELECT COUNT(*) AS cnt FROM shop_subcategories WHERE category = ? COLLATE NOCASE", (slug,)
         )
         return int(r_items["cnt"] or 0), int(r_subs["cnt"] or 0)
 
@@ -981,7 +999,6 @@ class Database:
             (flag_name.strip(),),
         )
         return str(row["photo_file_id"]) if row and row["photo_file_id"] else None
-
     async def add_group_flag(self, name: str, photo_file_id: str | None = None) -> int:
         return await self.execute(
             "INSERT INTO group_flags (name, photo_file_id) VALUES (?, ?)",
@@ -1036,6 +1053,163 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
+    async def create_group_with_payment(
+        self,
+        user_id: int,
+        name: str,
+        tag: str,
+        description: str,
+        flag_name: str,
+        cost: int,
+    ) -> tuple[bool, str, int | None]:
+        """Атомарно проверяет баланс, списывает стоимость создания и создаёт клан."""
+        clean_name = name.strip()
+        clean_tag = tag.strip().upper()
+        cost = max(0, int(cost))
+
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur_u = await db.execute(
+                    "SELECT id, balance, group_id FROM users WHERE id = ?", (user_id,)
+                )
+                user = await cur_u.fetchone()
+                if not user:
+                    await db.rollback()
+                    return False, "Пользователь не найден.", None
+                if user["group_id"]:
+                    await db.rollback()
+                    return False, "Вы уже состоите в группировке.", None
+
+                cur_dup = await db.execute(
+                    "SELECT id FROM groups WHERE name = ? COLLATE NOCASE OR tag = ? COLLATE NOCASE LIMIT 1",
+                    (clean_name, clean_tag),
+                )
+                if await cur_dup.fetchone():
+                    await db.rollback()
+                    return False, "Группировка с таким названием или тегом уже существует.", None
+
+                balance = int(user["balance"] or 0)
+                if cost > 0 and balance < cost:
+                    await db.rollback()
+                    return (
+                        False,
+                        f"Недостаточно средств для создания клана (нужно {cost} 🪙, у вас {balance} 🪙).",
+                        None,
+                    )
+
+                if cost > 0:
+                    await db.execute(
+                        "UPDATE users SET balance = balance - ? WHERE id = ?", (cost, user_id)
+                    )
+                    await db.execute(
+                        "INSERT INTO transactions (sender_id, receiver_id, amount, kind) VALUES (?, NULL, ?, 'group_create')",
+                        (user_id, cost),
+                    )
+
+                cur_g = await db.execute(
+                    """INSERT INTO groups(name, tag, description, leader_id, flag_name)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (clean_name, clean_tag, description, user_id, flag_name),
+                )
+                group_id = int(cur_g.lastrowid)
+                await db.execute(
+                    "UPDATE users SET group_id = ?, role = 'leader' WHERE id = ?",
+                    (group_id, user_id),
+                )
+                await db.commit()
+                return True, "OK", group_id
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def transfer_group_leadership(self, group_id: int, new_leader_user_id: int) -> bool:
+        """Передаёт права Главы другому участнику группировки."""
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur_g = await db.execute("SELECT leader_id FROM groups WHERE id = ?", (group_id,))
+                group = await cur_g.fetchone()
+                if not group:
+                    await db.rollback()
+                    return False
+
+                cur_u = await db.execute(
+                    "SELECT id, group_id FROM users WHERE id = ?", (new_leader_user_id,)
+                )
+                target = await cur_u.fetchone()
+                if not target or int(target["group_id"] or 0) != group_id:
+                    await db.rollback()
+                    return False
+
+                old_leader_id = int(group["leader_id"])
+                await db.execute(
+                    "UPDATE users SET role = 'officer' WHERE id = ? AND group_id = ?",
+                    (old_leader_id, group_id),
+                )
+                await db.execute(
+                    "UPDATE users SET role = 'leader' WHERE id = ?",
+                    (new_leader_user_id,),
+                )
+                await db.execute(
+                    "UPDATE groups SET leader_id = ? WHERE id = ?",
+                    (new_leader_user_id, group_id),
+                )
+                await db.commit()
+                return True
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def admin_add_user_to_group(self, group_id: int, user_id: int, role: str = "player") -> None:
+        """Принудительно добавляет игрока в клан (для админ-панели)."""
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                await db.execute(
+                    "UPDATE users SET group_id = ?, role = ? WHERE id = ?",
+                    (group_id, role, user_id),
+                )
+                if role == "leader":
+                    cur_g = await db.execute("SELECT leader_id FROM groups WHERE id = ?", (group_id,))
+                    g = await cur_g.fetchone()
+                    if g and int(g["leader_id"]) != user_id:
+                        await db.execute(
+                            "UPDATE users SET role = 'officer' WHERE id = ? AND group_id = ?",
+                            (g["leader_id"], group_id),
+                        )
+                    await db.execute(
+                        "UPDATE groups SET leader_id = ? WHERE id = ?", (user_id, group_id)
+                    )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def dissolve_group_by_id(self, group_id: int) -> tuple[int | None, bool]:
+        """Удаляет группу из БД и возвращает (topic_message_id, topic_has_photo)."""
+        group = await self.fetchone(
+            "SELECT topic_message_id, topic_has_photo FROM groups WHERE id = ?", (group_id,)
+        )
+        if not group:
+            return None, False
+        msg_id = int(group["topic_message_id"]) if group["topic_message_id"] else None
+        has_photo = bool(group["topic_has_photo"])
+
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                await db.execute(
+                    "UPDATE users SET group_id = NULL, role = 'player' WHERE group_id = ?",
+                    (group_id,),
+                )
+                await db.execute("DELETE FROM groups WHERE id = ?", (group_id,))
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+        return msg_id, has_photo
     # ==================== ЗОНЫ ГЕО-АВТОБАНА ====================
 
     async def get_autoban_zones(self, kind: str | None = None) -> list[aiosqlite.Row]:
