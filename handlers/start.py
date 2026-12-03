@@ -10,10 +10,12 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from filters.admin import is_user_admin
 from handlers.common import profile, rules
 from handlers.economy import terminal, wallet
 from handlers.economy_admin import admin_finance_menu, admin_shop_menu
-from handlers.groups import admin_flags_menu, group_menu
+from handlers.groups import group_menu
+from handlers.groups_admin import admin_clans_menu
 from handlers.summary import restart, summary_menu
 from handlers.support import support_start
 from keyboards.menus import MenuBtn, admin_menu, main_menu
@@ -65,7 +67,7 @@ async def start(message: Message, state: FSMContext, db, settings):
     user = await db.get_user(message.from_user.id)
     if user:
         await state.set_state(None)
-        is_admin = message.from_user.id in settings.admin_ids
+        is_admin = is_user_admin(user, settings, message.from_user.id)
         safe_nick = html.escape(str(user["game_nick"]))
         await message.answer(
             f"🤖 Главное меню открыто. Добро пожаловать, <b>{safe_nick}</b>!",
@@ -85,8 +87,6 @@ async def start(message: Message, state: FSMContext, db, settings):
         "Пример отправки:\n<code>e5f6g7h=</code>",
         parse_mode="HTML",
     )
-
-
 # --- ОБРАБОТЧИКИ КНОПОК ГЛАВНОГО МЕНЮ ---
 
 @router.message(F.text == MenuBtn.TERMINAL)
@@ -129,11 +129,14 @@ async def process_profile(message: Message, db, state: FSMContext):
 async def process_rules(message: Message, settings, state: FSMContext):
     await state.set_state(None)
     await rules(get_fake_callback(message, "rules"), settings)
+
+
 # --- АДМИН-ПАНЕЛЬ И АДМИН-КНОПКИ ---
 
 @router.message(F.text == MenuBtn.ADMIN_PANEL)
-async def process_admin_panel(message: Message, settings, state: FSMContext):
-    if message.from_user.id not in settings.admin_ids:
+async def process_admin_panel(message: Message, db, settings, state: FSMContext):
+    user = await db.get_user(message.from_user.id)
+    if not is_user_admin(user, settings, message.from_user.id):
         return
     await state.set_state(None)
     await message.answer(
@@ -144,16 +147,18 @@ async def process_admin_panel(message: Message, settings, state: FSMContext):
 
 
 @router.message(F.text == MenuBtn.ADMIN_RESTART)
-async def process_restart(message: Message, settings, state: FSMContext):
-    if message.from_user.id not in settings.admin_ids:
+async def process_restart(message: Message, db, settings, state: FSMContext):
+    user = await db.get_user(message.from_user.id)
+    if not is_user_admin(user, settings, message.from_user.id):
         return
     await state.set_state(None)
     await restart(get_fake_callback(message, "restart"), settings)
 
 
 @router.message(F.text == MenuBtn.ADMIN_FINANCE)
-async def process_admin_finance(message: Message, settings, state: FSMContext):
-    if message.from_user.id not in settings.admin_ids:
+async def process_admin_finance(message: Message, db, settings, state: FSMContext):
+    user = await db.get_user(message.from_user.id)
+    if not is_user_admin(user, settings, message.from_user.id):
         return
     await state.set_state(None)
     await admin_finance_menu(
@@ -164,24 +169,24 @@ async def process_admin_finance(message: Message, settings, state: FSMContext):
 
 @router.message(F.text == MenuBtn.ADMIN_SHOP)
 async def process_admin_shop(message: Message, db, settings, state: FSMContext):
-    if message.from_user.id not in settings.admin_ids:
+    user = await db.get_user(message.from_user.id)
+    if not is_user_admin(user, settings, message.from_user.id):
         return
     await state.set_state(None)
     await admin_shop_menu(message, db=db, state=state)
 
 
 @router.message(F.text == MenuBtn.ADMIN_CLANS)
-async def process_admin_flags(message: Message, db, settings, state: FSMContext):
-    if message.from_user.id not in settings.admin_ids:
+async def process_admin_clans(message: Message, db, settings, state: FSMContext):
+    user = await db.get_user(message.from_user.id)
+    if not is_user_admin(user, settings, message.from_user.id):
         return
     await state.set_state(None)
     try:
-        await admin_flags_menu(message, db=db, settings=settings, state=state)
+        await admin_clans_menu(message, db=db, state=state)
     except Exception:
-        log.exception("Ошибка при открытии меню 'Кланы и флаги'")
-        await message.answer("⚠️ Ошибка при открытии меню флагов. Подробности записаны в консоль бота.")
-
-
+        log.exception("Ошибка при открытии меню 'Управление группировками и флагами'")
+        await message.answer("⚠️ Ошибка при открытии меню кланов. Подробности записаны в консоль бота.")
 # --- ЛОГИКА ВЕРИФИКАЦИИ И РЕГИСТРАЦИИ ---
 
 async def _process_verification(
@@ -223,7 +228,7 @@ async def _process_verification(
     if await db.get_user_by_nick(nick):
         return "taken", str(nick)
 
-    role = "admin" if tg_id in settings.admin_ids else "player"
+    role = "admin" if is_user_admin(None, settings, tg_id) else "player"
     try:
         await db.create_user(tg_id, nick, role)
         await db.remove_pending_registration(tg_id)
@@ -232,6 +237,8 @@ async def _process_verification(
         return "db_error", None
 
     return "ok", str(nick)
+
+
 @router.message(Registration.waiting_for_data)
 async def register_player(message: Message, state: FSMContext, db, nitrado_api, settings):
     user_short_id = (message.text or "").strip().lower()
@@ -260,7 +267,7 @@ async def register_player(message: Message, state: FSMContext, db, nitrado_api, 
         with contextlib.suppress(TelegramBadRequest):
             await status_msg.delete()
 
-        is_admin = message.from_user.id in settings.admin_ids
+        is_admin = is_user_admin(None, settings, message.from_user.id)
         await message.answer(
             f"🎉 Аккаунт <b>{html.escape(nick)}</b> успешно верифицирован и зарегистрирован!",
             reply_markup=main_menu(is_admin),
@@ -306,7 +313,7 @@ async def recheck_registration(callback: CallbackQuery, state: FSMContext, db, n
     existing_user = await db.get_user(callback.from_user.id)
     if existing_user:
         await state.clear()
-        is_admin = callback.from_user.id in settings.admin_ids
+        is_admin = is_user_admin(existing_user, settings, callback.from_user.id)
         safe_nick = html.escape(str(existing_user["game_nick"]))
         with contextlib.suppress(TelegramBadRequest):
             await callback.message.delete()
@@ -345,7 +352,7 @@ async def recheck_registration(callback: CallbackQuery, state: FSMContext, db, n
         await state.clear()
         with contextlib.suppress(TelegramBadRequest):
             await callback.message.delete()
-        is_admin = callback.from_user.id in settings.admin_ids
+        is_admin = is_user_admin(None, settings, callback.from_user.id)
         await callback.message.answer(
             f"🎉 Логи обновились! Аккаунт <b>{html.escape(nick)}</b> успешно зарегистрирован!",
             reply_markup=main_menu(is_admin),
@@ -392,7 +399,7 @@ async def show_menu(callback: CallbackQuery, db, settings, state: FSMContext):
     with contextlib.suppress(TelegramBadRequest):
         await callback.message.edit_reply_markup(reply_markup=None)
 
-    is_admin = callback.from_user.id in settings.admin_ids
+    is_admin = is_user_admin(user, settings, callback.from_user.id)
     await callback.message.answer(
         "Вы вернулись в главное меню.",
         reply_markup=main_menu(is_admin),
