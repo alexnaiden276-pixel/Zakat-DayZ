@@ -11,28 +11,32 @@ MSK_TZ = timezone(timedelta(hours=3))
 
 # Значения экономики по умолчанию (можно менять в админ-панели бота)
 DEFAULT_ECONOMY_CONFIG: dict[str, int] = {
-    "eco_start_bonus": 100,          # Стартовый баланс при регистрации
-    "eco_online_reward": 15,         # Награда за интервал онлайна
-    "eco_daily_bonus": 50,           # Ежедневный бонус раз в сутки (по МСК)
-    "eco_death_penalty": 25,         # Штраф за любую смерть
-    "eco_debt_floor": -300,          # Максимальный уход в минус
-    "eco_kill_tier1": 40,            # Обычный выживший (серия 0-2)
-    "eco_kill_tier2": 75,            # Опытный боец (серия 3-5 или Топ 11-20)
-    "eco_kill_tier3": 120,           # Ветеран (серия 6-9 или Топ 4-10)
-    "eco_kill_tier4": 200,           # Цель №1 (серия 10+ или Топ 1-3)
-    "eco_kill_cooldown_hrs": 3,      # Защита от фарма одного игрока (часов)
+    "eco_start_bonus": 100,              # Стартовый баланс при регистрации
+    "eco_online_reward": 15,             # Награда за интервал онлайна
+    "eco_daily_bonus": 50,               # Ежедневный бонус раз в сутки (по МСК)
+    "eco_death_penalty": 25,             # Штраф за любую смерть
+    "eco_debt_floor": -300,              # Максимальный уход в минус
+    "eco_kill_tier1": 40,                # Обычный выживший (серия 0-2)
+    "eco_kill_tier2": 75,                # Опытный боец (серия 3-5 или Топ 11-20)
+    "eco_kill_tier3": 120,               # Ветеран (серия 6-9 или Топ 4-10)
+    "eco_kill_tier4": 200,               # Цель №1 (серия 10+ или Топ 1-3)
+    "eco_kill_cooldown_hrs": 3,          # Защита от фарма одного игрока (часов)
 
     # Настройки Опасных зон (Кровавый час)
-    "eco_hotzone_enabled": 1,        # Автозапуск (1 = вкл, 0 = выкл)
-    "eco_hotzone_salary_mult": 3,    # Множитель онлайна внутри зоны (x3)
-    "eco_hotzone_kill_mult": 2,      # Множитель награды за убийство в зоне (x2)
-    "eco_hotzone_duration_min": 60,  # Длительность ивента в минутах
-    "eco_hotzone_announce_min": 15,  # За сколько минут предупреждать до старта
-    "eco_hotzone_min_online": 0,     # Мин. онлайн на сервере для старта (0 = любой)
+    "eco_hotzone_enabled": 1,            # Автозапуск (1 = вкл, 0 = выкл)
+    "eco_hotzone_salary_mult": 3,        # Множитель онлайна внутри зоны (x3)
+    "eco_hotzone_kill_mult": 2,          # Множитель награды за убийство в зоне (x2)
+    "eco_hotzone_duration_min": 60,      # Длительность ивента в минутах
+    "eco_hotzone_announce_min": 15,      # За сколько минут предупреждать до старта
+    "eco_hotzone_min_online": 0,         # Мин. онлайн на сервере для старта (0 = любой)
 
-    # Настройки группировок (кланов)
-    "eco_group_create_cost": 0,      # Стоимость создания клана (0 = бесплатно)
-    "eco_group_max_members": 10,     # Лимит бойцов в клане по умолчанию
+    # Настройки группировок (кланов) и сигнализации
+    "eco_group_create_cost": 0,          # Стоимость создания клана (0 = бесплатно)
+    "eco_group_max_members": 10,         # Лимит бойцов в клане по умолчанию
+    "eco_group_alarm_setup_cost": 1000,  # Цена установки/переноса сигнализации
+    "eco_group_alarm_extend_cost": 300,  # Цена продления сигнализации
+    "eco_group_alarm_hours": 24,         # Срок действия сигнализации (часов)
+    "eco_group_alarm_radius": 100,       # Радиус действия сигнализации (метров)
 }
 
 DEFAULT_HOTZONE_PRESETS: list[tuple[str, float, float, float]] = [
@@ -79,6 +83,16 @@ CREATE TABLE IF NOT EXISTS groups (
     topic_has_photo INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS group_alarms (
+    group_id INTEGER PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+    x REAL NOT NULL,
+    z REAL NOT NULL,
+    radius REAL NOT NULL DEFAULT 100.0,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    expires_at TEXT,
+    last_triggered_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS users (
@@ -302,6 +316,21 @@ class Database:
         if "updated_at" not in group_cols:
             await db.execute("ALTER TABLE groups ADD COLUMN updated_at TEXT")
             await db.execute("UPDATE groups SET updated_at = created_at WHERE updated_at IS NULL")
+
+        await db.execute(
+            """CREATE TABLE IF NOT EXISTS group_alarms (
+                   group_id INTEGER PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+                   x REAL NOT NULL,
+                   z REAL NOT NULL,
+                   radius REAL NOT NULL DEFAULT 100.0,
+                   is_enabled INTEGER NOT NULL DEFAULT 1,
+                   expires_at TEXT,
+                   last_triggered_at TEXT
+               )"""
+        )
+        alarm_cols = await _get_columns("group_alarms")
+        if "expires_at" not in alarm_cols:
+            await db.execute("ALTER TABLE group_alarms ADD COLUMN expires_at TEXT")
 
         item_cols = await _get_columns("shop_items")
         if "subcategory_id" not in item_cols:
@@ -970,7 +999,7 @@ class Database:
                 await db.rollback()
                 raise
 
-    # ==================== ГРУППИРОВКИ И ФЛАГИ ====================
+    # ==================== ГРУППИРОВКИ, ФЛАГИ И СИГНАЛИЗАЦИЯ ====================
 
     async def get_group_members(self, group_id: int) -> list[aiosqlite.Row]:
         return await self.fetchall(
@@ -1210,6 +1239,138 @@ class Database:
                 await db.rollback()
                 raise
         return msg_id, has_photo
+
+    async def get_group_alarm(self, group_id: int) -> aiosqlite.Row | None:
+        return await self.fetchone("SELECT * FROM group_alarms WHERE group_id = ?", (group_id,))
+
+    async def get_all_active_group_alarms(self) -> list[aiosqlite.Row]:
+        """Возвращает только включённые и не просроченные сигнализации."""
+        return await self.fetchall(
+            """SELECT a.*, g.name AS group_name, g.tag AS group_tag
+               FROM group_alarms a
+               JOIN groups g ON g.id = a.group_id
+               WHERE a.is_enabled = 1
+                 AND (a.expires_at IS NULL OR a.expires_at > datetime('now'))"""
+        )
+
+    async def set_group_alarm_with_payment(
+        self,
+        group_id: int,
+        user_id: int,
+        x: float,
+        z: float,
+        cost: int,
+        radius: float,
+        duration_hours: int,
+    ) -> tuple[bool, str]:
+        """Глава устанавливает/переносит точку сигнализации и оплачивает первый срок."""
+        cost = max(0, int(cost))
+        hours = max(1, int(duration_hours))
+        expires_utc = (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur_u = await db.execute("SELECT balance, group_id, role FROM users WHERE id = ?", (user_id,))
+                user = await cur_u.fetchone()
+                if not user or int(user["group_id"] or 0) != group_id or user["role"] != "leader":
+                    await db.rollback()
+                    return False, "Устанавливать точку сигнализации может только Глава группировки."
+                balance = int(user["balance"] or 0)
+                if cost > 0 and balance < cost:
+                    await db.rollback()
+                    return False, f"Недостаточно средств (нужно {cost} 🪙, у вас {balance} 🪙)."
+                if cost > 0:
+                    await db.execute("UPDATE users SET balance = balance - ? WHERE id = ?", (cost, user_id))
+                    await db.execute(
+                        "INSERT INTO transactions (sender_id, receiver_id, amount, kind) VALUES (?, NULL, ?, 'group_alarm_setup')",
+                        (user_id, cost),
+                    )
+                await db.execute(
+                    """INSERT INTO group_alarms (group_id, x, z, radius, is_enabled, expires_at, last_triggered_at)
+                       VALUES (?, ?, ?, ?, 1, ?, NULL)
+                       ON CONFLICT(group_id) DO UPDATE SET
+                           x = excluded.x,
+                           z = excluded.z,
+                           radius = excluded.radius,
+                           is_enabled = 1,
+                           expires_at = excluded.expires_at,
+                           last_triggered_at = NULL""",
+                    (group_id, float(x), float(z), float(radius), expires_utc),
+                )
+                await db.commit()
+                return True, "OK"
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def extend_group_alarm_with_payment(
+        self,
+        group_id: int,
+        user_id: int,
+        cost: int,
+        add_hours: int,
+    ) -> tuple[bool, str, str | None]:
+        """Любой участник клана продлевает срок работы установленной сигнализации."""
+        cost = max(0, int(cost))
+        hours = max(1, int(add_hours))
+        now_utc = datetime.now(timezone.utc)
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur_u = await db.execute("SELECT balance, group_id FROM users WHERE id = ?", (user_id,))
+                user = await cur_u.fetchone()
+                if not user or int(user["group_id"] or 0) != group_id:
+                    await db.rollback()
+                    return False, "Вы не состоите в этой группировке.", None
+                cur_a = await db.execute("SELECT expires_at FROM group_alarms WHERE group_id = ?", (group_id,))
+                alarm = await cur_a.fetchone()
+                if not alarm:
+                    await db.rollback()
+                    return False, "Сигнализация ещё не установлена Главой клана.", None
+                balance = int(user["balance"] or 0)
+                if cost > 0 and balance < cost:
+                    await db.rollback()
+                    return False, f"Недостаточно монет для продления (нужно {cost} 🪙, у вас {balance} 🪙).", None
+                base_dt = now_utc
+                if alarm["expires_at"]:
+                    try:
+                        parsed = datetime.strptime(str(alarm["expires_at"])[:19], "%Y-%m-%d %H:%M:%S").replace(
+                            tzinfo=timezone.utc
+                        )
+                        if parsed > now_utc:
+                            base_dt = parsed
+                    except ValueError:
+                        pass
+                new_expires_str = (base_dt + timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
+                if cost > 0:
+                    await db.execute("UPDATE users SET balance = balance - ? WHERE id = ?", (cost, user_id))
+                    await db.execute(
+                        "INSERT INTO transactions (sender_id, receiver_id, amount, kind) VALUES (?, NULL, ?, 'group_alarm_extend')",
+                        (user_id, cost),
+                    )
+                await db.execute(
+                    "UPDATE group_alarms SET expires_at = ?, is_enabled = 1 WHERE group_id = ?",
+                    (new_expires_str, group_id),
+                )
+                await db.commit()
+                return True, "OK", new_expires_str
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def toggle_group_alarm(self, group_id: int) -> bool | None:
+        alarm = await self.get_group_alarm(group_id)
+        if not alarm:
+            return None
+        new_state = 0 if int(alarm["is_enabled"]) == 1 else 1
+        await self.execute(
+            "UPDATE group_alarms SET is_enabled = ? WHERE group_id = ?",
+            (new_state, group_id),
+        )
+        return bool(new_state)
+
+    async def delete_group_alarm(self, group_id: int) -> None:
+        await self.execute("DELETE FROM group_alarms WHERE group_id = ?", (group_id,))
     # ==================== ЗОНЫ ГЕО-АВТОБАНА ====================
 
     async def get_autoban_zones(self, kind: str | None = None) -> list[aiosqlite.Row]:
