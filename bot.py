@@ -22,6 +22,7 @@ from handlers import (
     groups_admin,
     hotzone_admin,
     raid_admin,
+    season_admin,
     start,
     summary,
     support,
@@ -36,6 +37,7 @@ from services.monitoring import start_server_monitoring
 from services.nitrado_api import NitradoAPI
 from services.online_salary import start_online_salary
 from services.raid_scheduler import start_raid_scheduler
+from services.season_scheduler import start_season_scheduler
 from services.terrain_map import TerrainHeightMap
 from services.wipe_scheduler import start_wipe_scheduler
 
@@ -123,12 +125,9 @@ async def main() -> None:
         nitrado_api = NitradoAPI(
             token=settings.nitrado_token,
             server_id=settings.nitrado_server_id,
-            ftp_host=getattr(settings, "nitrado_ftp_host", None)
-            or os.getenv("NITRADO_FTP_HOST"),
-            ftp_user=getattr(settings, "nitrado_ftp_user", None)
-            or os.getenv("NITRADO_FTP_USER"),
-            ftp_pass=getattr(settings, "nitrado_ftp_pass", None)
-            or os.getenv("NITRADO_FTP_PASS"),
+            ftp_host=getattr(settings, "nitrado_ftp_host", None) or os.getenv("NITRADO_FTP_HOST"),
+            ftp_user=getattr(settings, "nitrado_ftp_user", None) or os.getenv("NITRADO_FTP_USER"),
+            ftp_pass=getattr(settings, "nitrado_ftp_pass", None) or os.getenv("NITRADO_FTP_PASS"),
         )
 
         hotzone_service = HotzoneService(db)
@@ -152,10 +151,8 @@ async def main() -> None:
         )
         root_router.message.filter(allowed_chat_filter)
         root_router.callback_query.filter(
-            F.message
-            & (
-                (F.message.chat.type == "private")
-                | (F.message.chat.id == settings.admin_chat_id)
+            F.message & (
+                (F.message.chat.type == "private") | (F.message.chat.id == settings.admin_chat_id)
             )
         )
 
@@ -170,6 +167,7 @@ async def main() -> None:
             raid_admin.router,
             ban_admin.router,
             wipe_admin.router,
+            season_admin.router,
             hotzone_admin.router,
             economy_admin.router,
             groups_admin.router,
@@ -186,6 +184,7 @@ async def main() -> None:
         root_router.include_router(raid_admin.router)
         root_router.include_router(ban_admin.router)
         root_router.include_router(wipe_admin.router)
+        root_router.include_router(season_admin.router)
         root_router.include_router(hotzone_admin.router)
         root_router.include_router(economy_admin.router)
         root_router.include_router(groups_admin.router)
@@ -194,8 +193,8 @@ async def main() -> None:
         root_router.include_router(support.router)
         root_router.include_router(summary.router)
         root_router.include_router(common.router)
-
         dp.include_router(root_router)
+
         logger.info("Шаг 4: Проверяем соединение с Telegram, меню и незавершённые бэкапы...")
         try:
             await nitrado_api.restore_pending_events_backup()
@@ -221,7 +220,6 @@ async def main() -> None:
                     )
                 else:
                     await asyncio.sleep(3)
-
         logger.info("Шаг 5: Запускаем фоновые задачи и поллинг...")
         assert bot is not None
         assert db is not None
@@ -272,6 +270,17 @@ async def main() -> None:
             (
                 "wipe_scheduler",
                 lambda: start_wipe_scheduler(
+                    bot=bot,
+                    db=db,
+                    nitrado=nitrado_api,
+                    admin_chat_id=settings.admin_chat_id,
+                    public_chat_id=settings.target_chat_id,
+                    public_thread_id=settings.target_thread_id,
+                ),
+            ),
+            (
+                "season_scheduler",
+                lambda: start_season_scheduler(
                     bot=bot,
                     db=db,
                     nitrado=nitrado_api,
