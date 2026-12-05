@@ -563,7 +563,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         rain_chance: int,
         wind_max: float,
     ) -> str:
-        """Генерирует валидный cfgweather.xml для DayZ Chernarus (PS4/PS5)."""
+        """Генерирует валидный cfgweather.xml для DayZ Chernarus (PS4/PS5) со сбросом кэша погоды (reset="1")."""
         ov_min = max(0.0, min(1.0, round(overcast_min, 2)))
         ov_max = max(ov_min, min(1.0, round(overcast_max, 2)))
         fg_min = max(0.0, min(1.0, round(fog_min, 2)))
@@ -573,47 +573,50 @@ class NitradoControlMixin(NitradoFTPMixin):
         rain_threshold = round(max(0.25, min(0.95, 1.0 - (rain_chance / 125.0))), 2)
         w_max = max(1.0, min(20.0, round(float(wind_max), 1)))
         w_min = round(max(0.5, w_max * 0.25), 1)
+        storm_density = 0.8 if rain_chance >= 40 else (0.3 if rain_chance > 0 else 0.0)
 
         return (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n'
-            '<weather reset="0" enable="1">\n'
+            '<weather reset="1" enable="1">\n'
             "    <overcast>\n"
             f'        <current actual="{round((ov_min + ov_max) / 2, 2)}" time="120" duration="240" />\n'
             f'        <limits min="{ov_min}" max="{ov_max}" />\n'
-            '        <timelimits min="900" max="1800" />\n'
-            '        <changelimits min="0.0" max="0.2" />\n'
+            '        <timelimits min="900" max="1500" />\n'
+            '        <changelimits min="0.0" max="0.8" />\n'
             "    </overcast>\n"
             "    <fog>\n"
             f'        <current actual="{fg_min}" time="120" duration="240" />\n'
             f'        <limits min="{fg_min}" max="{fg_max}" />\n'
-            '        <timelimits min="900" max="1800" />\n'
-            '        <changelimits min="0.0" max="0.15" />\n'
+            '        <timelimits min="1800" max="1800" />\n'
+            '        <changelimits min="0.0" max="0.5" />\n'
             "    </fog>\n"
             "    <rain>\n"
             '        <current actual="0.0" time="60" duration="120" />\n'
             f'        <limits min="0.0" max="{r_max}" />\n'
-            '        <timelimits min="300" max="900" />\n'
-            '        <changelimits min="0.0" max="0.35" />\n'
-            f'        <thresholds min="{rain_threshold}" max="1.0" end="120" />\n'
+            '        <timelimits min="60" max="120" />\n'
+            '        <changelimits min="0.0" max="0.8" />\n'
+            f'        <thresholds min="{rain_threshold}" max="1.0" end="60" />\n'
             "    </rain>\n"
             "    <windMagnitude>\n"
             f'        <current actual="{w_min}" time="120" duration="240" />\n'
             f'        <limits min="{w_min}" max="{w_max}" />\n'
-            '        <timelimits min="600" max="1200" />\n'
-            '        <changelimits min="0.0" max="2.5" />\n'
+            '        <timelimits min="120" max="240" />\n'
+            f'        <changelimits min="0.0" max="{w_max}" />\n'
             "    </windMagnitude>\n"
             "    <windDirection>\n"
             '        <current actual="0.0" time="120" duration="240" />\n'
             '        <limits min="-3.14" max="3.14" />\n'
-            '        <timelimits min="600" max="1200" />\n'
-            '        <changelimits min="0.0" max="1.0" />\n'
+            '        <timelimits min="60" max="120" />\n'
+            '        <changelimits min="-1.0" max="1.0" />\n'
             "    </windDirection>\n"
             "    <snowfall>\n"
-            '        <current actual="0.0" time="120" duration="240" />\n'
+            '        <current actual="0.0" time="0" duration="32768" />\n'
             '        <limits min="0.0" max="0.0" />\n'
-            '        <timelimits min="600" max="1200" />\n'
-            '        <changelimits min="0.0" max="0.1" />\n'
+            '        <timelimits min="300" max="3600" />\n'
+            '        <changelimits min="0.0" max="0.0" />\n'
+            '        <thresholds min="1.0" max="1.0" end="120" />\n'
             "    </snowfall>\n"
+            f'    <storm density="{storm_density}" threshold="0.88" timeout="60"/>\n'
             "</weather>\n"
         )
 
@@ -644,8 +647,10 @@ class NitradoControlMixin(NitradoFTPMixin):
             events_xml = buf.getvalue().decode("utf-8", errors="ignore")
 
             active_val = "1" if christmas_events_enabled else "0"
-            # Стандартные имена новогодних событий в DayZ Chernarus (ёлки с подарками и сани Санты)
+            # Точные имена новогодних событий в DayZ PS4/PS5 (events.xml)
             xmas_names = (
+                "StaticChristmasTree",
+                "StaticSantaCrash",
                 "ChristmasTree",
                 "ChristmasTree_1",
                 "StaticSanta",
@@ -730,5 +735,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при применении сезона по FTP: %s", e, exc_info=True)
             return False, f"Ошибка FTP при обновлении погоды/ивентов: {e}"
+
 
 
