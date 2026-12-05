@@ -11,6 +11,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from database.db import Database
 from services.nitrado_api import NitradoAPI
 from services.raid_scheduler import format_days_list, is_raid_active_at, load_raid_config
+from services.season_scheduler import SEASON_META, get_next_season_key, load_season_config
 from services.wipe_scheduler import format_ts_msk, load_wipe_config
 
 logger = logging.getLogger(__name__)
@@ -165,11 +166,55 @@ def format_wipe_block(wipe_cfg: dict | None) -> str:
     return ("\n".join(lines) + "\n") if lines else ""
 
 
+def format_season_block(season_cfg: dict | None, now_msk: datetime | None = None) -> str:
+    """Формирует блок с текущим сезоном, временем до смены и названием следующего сезона."""
+    cfg = season_cfg or {}
+    current_msk = now_msk or datetime.now(MSK)
+
+    cur_key = str(cfg.get("current_season", "summer"))
+    cur_meta = SEASON_META.get(cur_key, SEASON_META["summer"])
+    next_key = get_next_season_key(cur_key)
+    next_meta = SEASON_META[next_key]
+
+    presets = cfg.get("presets") or {}
+    cur_preset = presets.get(cur_key) or {}
+    temp_str = f" (<code>{int(cur_preset['temp_c']):+d}°C</code>)" if "temp_c" in cur_preset else ""
+    xmas_tag = " | 🎄 <i>Новогодний ивент</i>" if cur_preset.get("christmas_events") else ""
+
+    lines = [
+        f"{cur_meta['emoji']} <b>Текущий сезон:</b> {cur_meta['name']}{temp_str}{xmas_tag}"
+    ]
+
+    next_ts = int(cfg.get("next_switch_ts") or 0)
+    if cfg.get("auto_switch", True) and next_ts > 0:
+        delta_sec = max(0, next_ts - int(current_msk.timestamp()))
+        days, rem = divmod(delta_sec, 86400)
+        hours = rem // 3600
+        if days > 0:
+            left_str = f"{days} дн. {hours} ч."
+        elif hours > 0:
+            left_str = f"{hours} ч."
+        else:
+            left_str = "менее 1 ч."
+
+        lines.append(
+            f"⏭ <b>Следующий сезон ({next_meta['emoji']} {next_meta['name']}):</b> "
+            f"через <code>{left_str}</code> (<code>{format_ts_msk(next_ts)}</code>)"
+        )
+    else:
+        lines.append(
+            f"⏭ <b>Следующий сезон:</b> {next_meta['emoji']} {next_meta['name']} <i>(автосмена отключена)</i>"
+        )
+
+    return "\n".join(lines) + "\n"
+
+
 def format_server_info(
     server_data: dict | None,
     next_restart_msk: datetime | None = None,
     raid_cfg: dict | None = None,
     wipe_cfg: dict | None = None,
+    season_cfg: dict | None = None,
 ) -> str:
     now_msk = datetime.now(MSK)
     now_str = now_msk.strftime("%H:%M:%S МСК")
@@ -202,6 +247,7 @@ def format_server_info(
     restart_line = format_restart_line(status_raw, next_restart_msk)
     raid_block = format_raid_block(raid_cfg, now_msk)
     wipe_block = format_wipe_block(wipe_cfg)
+    season_block = format_season_block(season_cfg, now_msk)
 
     return (
         f"🎮 <b>Мониторинг сервера DayZ (PlayStation)</b>\n\n"
@@ -211,11 +257,10 @@ def format_server_info(
         f"👥 <b>Игроки:</b> <code>{players_online}/{slots}</code>\n"
         f"{restart_line}"
         f"{raid_block}"
-        f"{wipe_block}\n"
+        f"{wipe_block}"
+        f"{season_block}\n"
         f"🔄 <i>Обновлено: {now_str} (каждые {interval_min} мин.)</i>"
     )
-
-
 async def _process_post_restart_orders(
     bot: Bot,
     db: Database,
@@ -269,6 +314,8 @@ async def _process_post_restart_orders(
         raise
     except Exception as e:
         logger.error("[MONITOR] Ошибка при обработке заказов после рестарта: %s", e, exc_info=True)
+
+
 async def start_server_monitoring(
     bot: Bot,
     db: Database,
@@ -324,7 +371,6 @@ async def start_server_monitoring(
     if await db.get_setting("monitor_pending_xml_cleanup") == "1":
         logger.info("[MONITOR] Обнаружена незавершённая очистка JSON после перезапуска бота — возобновляем...")
         _schedule_xml_cleanup(tag="recovery", delay=120)
-
     try:
         while True:
             try:
@@ -333,6 +379,7 @@ async def start_server_monitoring(
                 now_utc = datetime.now(timezone.utc)
                 raid_cfg = await load_raid_config(db)
                 wipe_cfg = await load_wipe_config(db)
+                season_cfg = await load_season_config(db)
                 active_adm_file = last_adm_file
 
                 xml_deadline = await nitrado.get_restart_deadline_minutes(cache_ttl=1800)
@@ -375,17 +422,14 @@ async def start_server_monitoring(
                                     POST_RESTART_CLEANUP_DELAY_SECONDS,
                                 )
                                 await db.set_setting("monitor_pending_xml_cleanup", "1")
-                                _schedule_xml_cleanup(tag=current_adm_file, delay=POST_RESTART_CLEANUP_DELAY_SECONDS)
+                                _schedule_xml_cleanup(tag="restart", delay=POST_RESTART_CLEANUP_DELAY_SECONDS)
 
                             last_adm_file = current_adm_file
-                            await db.set_setting("monitor_last_adm_file", current_adm_file)
-
-                        elif await db.get_setting("monitor_pending_xml_cleanup") == "1":
-                            _schedule_xml_cleanup(tag="retry", delay=30)
+                            await db.set_setting("monitor_last_adm_file", last_adm_file)
 
                     if current_status != last_status:
                         last_status = current_status
-                        await db.set_setting("monitor_last_status", current_status)
+                        await db.set_setting("monitor_last_status", last_status)
 
                 next_restart_msk = calculate_next_restart_msk(
                     adm_filename=active_adm_file,
@@ -394,7 +438,14 @@ async def start_server_monitoring(
                     deadline_minutes=deadline_minutes,
                     now_msk=now_msk,
                 )
-                text = format_server_info(server_data, next_restart_msk, raid_cfg, wipe_cfg)
+
+                text = format_server_info(
+                    server_data=server_data,
+                    next_restart_msk=next_restart_msk,
+                    raid_cfg=raid_cfg,
+                    wipe_cfg=wipe_cfg,
+                    season_cfg=season_cfg,
+                )
 
                 if message_id:
                     try:
