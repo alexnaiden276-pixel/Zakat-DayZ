@@ -552,4 +552,183 @@ class NitradoControlMixin(NitradoFTPMixin):
         if not ok_clean:
             return False, msg
         return True, f"Полный вайп завершён. {msg} Сервер запускается."
+    # ==================== УПРАВЛЕНИЕ СЕЗОНАМИ И ПОГОДОЙ ====================
+
+    @staticmethod
+    def _build_cfgweather_xml(
+        overcast_min: float,
+        overcast_max: float,
+        fog_min: float,
+        fog_max: float,
+        rain_chance: int,
+        wind_max: float,
+    ) -> str:
+        """Генерирует валидный cfgweather.xml для DayZ Chernarus (PS4/PS5)."""
+        ov_min = max(0.0, min(1.0, round(overcast_min, 2)))
+        ov_max = max(ov_min, min(1.0, round(overcast_max, 2)))
+        fg_min = max(0.0, min(1.0, round(fog_min, 2)))
+        fg_max = max(fg_min, min(1.0, round(fog_max, 2)))
+        r_max = 1.0 if rain_chance > 0 else 0.0
+        # Чем выше rain_chance (0..100%), тем ниже порог облачности для старта дождя
+        rain_threshold = round(max(0.25, min(0.95, 1.0 - (rain_chance / 125.0))), 2)
+        w_max = max(1.0, min(20.0, round(float(wind_max), 1)))
+        w_min = round(max(0.5, w_max * 0.25), 1)
+
+        return (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n'
+            '<weather reset="0" enable="1">\n'
+            "    <overcast>\n"
+            f'        <current actual="{round((ov_min + ov_max) / 2, 2)}" time="120" duration="240" />\n'
+            f'        <limits min="{ov_min}" max="{ov_max}" />\n'
+            '        <timelimits min="900" max="1800" />\n'
+            '        <changelimits min="0.0" max="0.2" />\n'
+            "    </overcast>\n"
+            "    <fog>\n"
+            f'        <current actual="{fg_min}" time="120" duration="240" />\n'
+            f'        <limits min="{fg_min}" max="{fg_max}" />\n'
+            '        <timelimits min="900" max="1800" />\n'
+            '        <changelimits min="0.0" max="0.15" />\n'
+            "    </fog>\n"
+            "    <rain>\n"
+            '        <current actual="0.0" time="60" duration="120" />\n'
+            f'        <limits min="0.0" max="{r_max}" />\n'
+            '        <timelimits min="300" max="900" />\n'
+            '        <changelimits min="0.0" max="0.35" />\n'
+            f'        <thresholds min="{rain_threshold}" max="1.0" end="120" />\n'
+            "    </rain>\n"
+            "    <windMagnitude>\n"
+            f'        <current actual="{w_min}" time="120" duration="240" />\n'
+            f'        <limits min="{w_min}" max="{w_max}" />\n'
+            '        <timelimits min="600" max="1200" />\n'
+            '        <changelimits min="0.0" max="2.5" />\n'
+            "    </windMagnitude>\n"
+            "    <windDirection>\n"
+            '        <current actual="0.0" time="120" duration="240" />\n'
+            '        <limits min="-3.14" max="3.14" />\n'
+            '        <timelimits min="600" max="1200" />\n'
+            '        <changelimits min="0.0" max="1.0" />\n'
+            "    </windDirection>\n"
+            "    <snowfall>\n"
+            '        <current actual="0.0" time="120" duration="240" />\n'
+            '        <limits min="0.0" max="0.0" />\n'
+            '        <timelimits min="600" max="1200" />\n'
+            '        <changelimits min="0.0" max="0.1" />\n'
+            "    </snowfall>\n"
+            "</weather>\n"
+        )
+
+    @staticmethod
+    def _apply_season_ftp_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        weather_xml: str,
+        christmas_events_enabled: bool,
+    ) -> tuple[bool, str]:
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=20)
+        try:
+            mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
+            if not mission_dir:
+                return False, "Не найдена папка миссии на FTP Nitrado."
+
+            # 1. Записываем cfgweather.xml в папку миссии
+            ftp.cwd("/")
+            ftp.cwd(mission_dir)
+            NitradoFTPMixin._atomic_ftp_write(ftp, "cfgweather.xml", weather_xml.encode("utf-8"))
+
+            # 2. Переключаем новогодние ивенты (ёлки и сани Санты) в events.xml
+            events_path = NitradoControlMixin._resolve_events_xml_path(ftp, mission_dir)
+            buf = BytesIO()
+            ftp.retrbinary(f"RETR {events_path}", buf.write)
+            events_xml = buf.getvalue().decode("utf-8", errors="ignore")
+
+            active_val = "1" if christmas_events_enabled else "0"
+            # Стандартные имена новогодних событий в DayZ Chernarus (ёлки с подарками и сани Санты)
+            xmas_names = (
+                "ChristmasTree",
+                "ChristmasTree_1",
+                "StaticSanta",
+                "SantaSleigh",
+                "Sleigh",
+            )
+
+            def _toggle_xmas_block(m: re.Match) -> str:
+                block = m.group(0)
+                if "<active>" in block:
+                    block = re.sub(r"<active>\d+</active>", f"<active>{active_val}</active>", block)
+                return block
+
+            pattern = r'<event\s+name="(?:' + "|".join(xmas_names) + r')"[^>]*>.*?</event>'
+            updated_events, changed_count = re.subn(
+                pattern,
+                _toggle_xmas_block,
+                events_xml,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+
+            if changed_count > 0:
+                NitradoFTPMixin._atomic_ftp_write(ftp, events_path, updated_events.encode("utf-8"))
+
+            xmas_note = (
+                f"Новогодние ивенты (ёлки/Санта): {'ВКЛ' if christmas_events_enabled else 'ВЫКЛ'} "
+                f"(обновлено блоков: {changed_count})."
+            )
+            return True, f"cfgweather.xml обновлён. {xmas_note}"
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def apply_season_settings(self, season_preset: dict[str, Any]) -> tuple[bool, str]:
+        """
+        Применяет настройки сезона на сервере Nitrado:
+        - serverTime, lightingConfig, serverNightTimeAcceleration через Settings API
+        - cfgweather.xml и новогодние ивенты в events.xml через FTP
+        """
+        server_date = str(season_preset.get("server_date", "2024/07/15"))
+        night_darkness = int(season_preset.get("night_darkness", 1))
+        night_accel = float(season_preset.get("night_accel", 4.0))
+        rain_chance = int(season_preset.get("rain_chance", 30))
+        fog_density = int(season_preset.get("fog_density", 20))
+        wind_max = float(season_preset.get("wind_max", 10.0))
+        temp_c = int(season_preset.get("temp_c", 18))
+        christmas_events = bool(season_preset.get("christmas_events", False))
+
+        # Базовая облачность подбирается с учётом температуры и частоты осадков
+        ov_min = 0.05 if temp_c >= 20 else (0.25 if temp_c >= 5 else 0.45)
+        ov_max = min(1.0, max(ov_min + 0.15, (rain_chance / 100.0) + 0.25))
+        fg_max = round(max(0.05, min(0.85, fog_density / 100.0)), 2)
+        fg_min = round(fg_max * 0.15, 2)
+
+        weather_xml = self._build_cfgweather_xml(
+            overcast_min=ov_min,
+            overcast_max=ov_max,
+            fog_min=fg_min,
+            fog_max=fg_max,
+            rain_chance=rain_chance,
+            wind_max=wind_max,
+        )
+
+        # 1. Обновляем параметры в Nitrado Settings API
+        await self.update_setting("config", "serverTime", f"{server_date} 08:00")
+        await self.update_setting("config", "lightingConfig", str(1 if night_darkness else 0))
+        await self.update_setting("config", "serverNightTimeAcceleration", str(night_accel))
+
+        # 2. Обновляем cfgweather.xml и events.xml по FTP
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return False, "Настройки времени применены, но не удалось получить FTP-реквизиты для cfgweather.xml."
+
+        try:
+            async with self._xml_lock, self._ftp_semaphore:
+                ok_ftp, ftp_msg = await asyncio.to_thread(
+                    self._apply_season_ftp_sync,
+                    *creds,
+                    weather_xml,
+                    christmas_events,
+                )
+            return ok_ftp, ftp_msg
+        except Exception as e:
+            logger.error("Ошибка при применении сезона по FTP: %s", e, exc_info=True)
+            return False, f"Ошибка FTP при обновлении погоды/ивентов: {e}"
+
 
