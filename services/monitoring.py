@@ -202,23 +202,30 @@ def format_server_info(
     players_online = query.get("player_current", 0)
     map_name = html.escape(str(query.get("map", "Chernarus")))
 
-    restart_line = format_restart_line(status_raw, next_restart_msk)
-    raid_block = format_raid_block(raid_cfg, now_msk)
-    wipe_block = format_wipe_block(wipe_cfg)
-    season_block = format_season_block(season_cfg, now_msk)
+    restart_line = format_restart_line(status_raw, next_restart_msk).strip()
+    raid_block = format_raid_block(raid_cfg, now_msk).strip()
+    season_block = format_season_block(season_cfg, now_msk).strip()
+    wipe_block = format_wipe_block(wipe_cfg).strip()
 
-    return (
-        f"🎮 <b>Мониторинг сервера DayZ (PlayStation)</b>\n\n"
-        f"📛 <b>Название:</b> {server_name}\n"
-        f"📊 <b>Статус:</b> {status_display}\n"
-        f"🗺️ <b>Карта:</b> {map_name}\n"
-        f"👥 <b>Игроки:</b> <code>{players_online}/{slots}</code>\n"
-        f"{restart_line}"
-        f"{raid_block}"
-        f"{wipe_block}"
-        f"{season_block}\n"
-        f"🔄 <i>Обновлено: {now_str} (каждые {interval_min} мин.)</i>"
-    )
+    sections: list[str] = [
+        "🎮 <b>МОНИТОРИНГ СЕРВЕРА DAYZ (PS)</b>",
+        (
+            f"📛 <b>Сервер:</b> {server_name}\n"
+            f"📊 <b>Статус:</b> {status_display}\n"
+            f"🗺️ <b>Карта:</b> {map_name}\n"
+            f"👥 <b>Онлайн:</b> <code>{players_online}/{slots}</code>\n"
+            f"{restart_line}"
+        ),
+        f"⚔️ <b>РЕЖИМ РЕЙДОВ</b>\n{raid_block}",
+        f"🌍 <b>СЕЗОН И ПОГОДА</b>\n{season_block}",
+    ]
+
+    if wipe_block:
+        sections.append(f"♻️ <b>РАСПИСАНИЕ ВАЙПОВ</b>\n{wipe_block}")
+
+    sections.append(f"🔄 <i>Обновлено: {now_str} (каждые {interval_min} мин.)</i>")
+
+    return "\n\n".join(sections)
 async def _process_post_restart_orders(
     bot: Bot,
     db: Database,
