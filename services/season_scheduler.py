@@ -1,5 +1,4 @@
 import asyncio
-import contextlib
 import copy
 import json
 import logging
@@ -14,6 +13,9 @@ from services.wipe_scheduler import format_ts_msk
 
 logger = logging.getLogger(__name__)
 MSK = timezone(timedelta(hours=3))
+
+# Единый лок для защиты чтения/записи конфига и смены сезона от гонки данных
+SEASON_CONFIG_LOCK = asyncio.Lock()
 
 SEASON_ORDER = ("spring", "summer", "autumn", "winter")
 
@@ -66,8 +68,6 @@ DEFAULT_SEASON_PRESETS: dict[str, dict[str, Any]] = {
         "christmas_events": True,
     },
 }
-
-
 def compute_next_monday_ts(now_msk: datetime | None = None, switch_hour: int = 6) -> int:
     """Вычисляет Unix timestamp ближайшего понедельника в заданный час по МСК."""
     current = now_msk or datetime.now(MSK)
@@ -138,8 +138,6 @@ def temp_to_server_date(season_key: str, temp_c: int) -> str:
         return "2024/07/18" if temp_c >= 22 else "2024/06/10"
     # autumn
     return "2024/11/10" if temp_c <= 3 else "2024/10/12"
-
-
 async def apply_season_and_notify(
     bot: Bot,
     db: Database,
@@ -150,6 +148,7 @@ async def apply_season_and_notify(
     public_chat_id: int | None,
     public_thread_id: int | None,
     advance_schedule: bool = True,
+    notify_admin_on_error: bool = True,
 ) -> tuple[bool, str]:
     """Применяет выбранный сезон на сервере, при необходимости делает рестарт и оповещает игроков."""
     meta = SEASON_META.get(target_season, SEASON_META["summer"])
@@ -170,13 +169,15 @@ async def apply_season_and_notify(
 
         restart_note = ""
         if cfg.get("restart_on_switch", True):
+            # Даём Nitrado 3 секунды зафиксировать записанные по FTP файлы перед рестартом
+            await asyncio.sleep(3)
             if await nitrado.restart_server():
                 restart_note = "\n🔄 Отправлена команда планового рестарта для применения погоды и событий."
             else:
                 restart_note = "\n⚠️ Конфиги записаны, но не удалось автоматически перезапустить сервер."
 
         if admin_chat_id:
-            with contextlib.suppress(Exception):
+            try:
                 await bot.send_message(
                     admin_chat_id,
                     f"{meta['emoji']} <b>Сезон изменён на: {meta['name']}</b>\n"
@@ -186,6 +187,8 @@ async def apply_season_and_notify(
                     f"• {details}{restart_note}",
                     parse_mode="HTML",
                 )
+            except Exception as err:
+                logger.warning("[SEASON] Не удалось отправить отчёт в admin_chat_id: %s", err)
 
         if cfg.get("announce_public", True) and public_chat_id:
             xmas_pub = (
@@ -205,21 +208,25 @@ async def apply_season_and_notify(
                 f"📅 <b>Следующий сезон ({next_meta['emoji']} {next_meta['name']}):</b> "
                 f"<code>{format_ts_msk(int(cfg['next_switch_ts']))}</code>"
             )
-            with contextlib.suppress(Exception):
+            try:
                 await bot.send_message(
                     chat_id=public_chat_id,
                     message_thread_id=public_thread_id,
                     text=pub_text,
                     parse_mode="HTML",
                 )
+            except Exception as err:
+                logger.warning("[SEASON] Не удалось отправить публичный анонс сезона: %s", err)
     else:
-        if admin_chat_id:
-            with contextlib.suppress(Exception):
+        if admin_chat_id and notify_admin_on_error:
+            try:
                 await bot.send_message(
                     admin_chat_id,
                     f"❌ <b>Ошибка при смене сезона на {meta['name']}:</b>\n{details}",
                     parse_mode="HTML",
                 )
+            except Exception as err:
+                logger.warning("[SEASON] Не удалось отправить ошибку в admin_chat_id: %s", err)
 
     return ok, details
 
@@ -234,26 +241,53 @@ async def start_season_scheduler(
 ) -> None:
     """Фоновая задача еженедельной смены сезонов по понедельникам."""
     logger.info("[SEASON] Планировщик смены сезонов запущен.")
+    fail_streak = 0
+    retry_after_ts = 0
+
     while True:
         try:
-            cfg = await load_season_config(db)
-            now_msk = datetime.now(MSK)
-            now_ts = int(now_msk.timestamp())
-            next_ts = int(cfg.get("next_switch_ts") or 0)
+            async with SEASON_CONFIG_LOCK:
+                cfg = await load_season_config(db)
+                now_ts = int(datetime.now(MSK).timestamp())
+                next_ts = int(cfg.get("next_switch_ts") or 0)
 
-            if cfg.get("auto_switch", True) and next_ts > 0 and now_ts >= next_ts:
-                next_season = get_next_season_key(str(cfg.get("current_season", "summer")))
-                await apply_season_and_notify(
-                    bot=bot,
-                    db=db,
-                    nitrado=nitrado,
-                    target_season=next_season,
-                    cfg=cfg,
-                    admin_chat_id=admin_chat_id,
-                    public_chat_id=public_chat_id,
-                    public_thread_id=public_thread_id,
-                    advance_schedule=True,
-                )
+                if (
+                    cfg.get("auto_switch", True)
+                    and next_ts > 0
+                    and now_ts >= next_ts
+                    and now_ts >= retry_after_ts
+                ):
+                    next_season = get_next_season_key(str(cfg.get("current_season", "summer")))
+                    # Уведомляем админа на 1-й ошибке и далее каждую 5-ю попытку, чтобы не спамить
+                    notify_err = fail_streak == 0 or (fail_streak + 1) % 5 == 0
+
+                    ok, _ = await apply_season_and_notify(
+                        bot=bot,
+                        db=db,
+                        nitrado=nitrado,
+                        target_season=next_season,
+                        cfg=cfg,
+                        admin_chat_id=admin_chat_id,
+                        public_chat_id=public_chat_id,
+                        public_thread_id=public_thread_id,
+                        advance_schedule=True,
+                        notify_admin_on_error=notify_err,
+                    )
+
+                    if ok:
+                        fail_streak = 0
+                        retry_after_ts = 0
+                    else:
+                        fail_streak += 1
+                        # Пауза перед повтором: 5, 10, 15... максимум 30 минут
+                        backoff_sec = min(300 * fail_streak, 1800)
+                        retry_after_ts = now_ts + backoff_sec
+                        logger.warning(
+                            "[SEASON] Попытка #%d провалилась, повтор через %d сек.",
+                            fail_streak,
+                            backoff_sec,
+                        )
+
         except asyncio.CancelledError:
             logger.info("[SEASON] Планировщик сезонов остановлен.")
             raise
