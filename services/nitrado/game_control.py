@@ -682,14 +682,13 @@ class NitradoControlMixin(NitradoFTPMixin):
             return True, f"cfgweather.xml обновлён. {xmas_note}"
         finally:
             NitradoFTPMixin._close_ftp(ftp)
-
     async def apply_season_settings(self, season_preset: dict[str, Any]) -> tuple[bool, str]:
         """
         Применяет настройки сезона на сервере Nitrado:
         - serverTime, lightingConfig, serverNightTimeAcceleration через Settings API
         - cfgweather.xml и новогодние ивенты в events.xml через FTP
         """
-        server_date = str(season_preset.get("server_date", "2024/07/15"))
+        server_date = str(season_preset.get("server_date", "2024/07/15")).strip()
         night_darkness = int(season_preset.get("night_darkness", 1))
         night_accel = float(season_preset.get("night_accel", 4.0))
         rain_chance = int(season_preset.get("rain_chance", 30))
@@ -713,15 +712,21 @@ class NitradoControlMixin(NitradoFTPMixin):
             wind_max=wind_max,
         )
 
-        # 1. Обновляем параметры в Nitrado Settings API
-        await self.update_setting("config", "serverTime", f"{server_date} 08:00")
-        await self.update_setting("config", "lightingConfig", str(1 if night_darkness else 0))
-        await self.update_setting("config", "serverNightTimeAcceleration", str(night_accel))
+        # 1. Обновляем параметры в Nitrado Settings API (строгий формат даты YYYY/MM/DD/HH/MM)
+        formatted_server_time = f"{server_date}/08/00"
+        time_ok = await self.update_setting("config", "serverTime", formatted_server_time)
+        light_ok = await self.update_setting("config", "lightingConfig", str(1 if night_darkness else 0))
+        accel_ok = await self.update_setting("config", "serverNightTimeAcceleration", str(night_accel))
+
+        api_status = "OK" if (time_ok and light_ok and accel_ok) else (
+            f"частично (дата={time_ok}, ночь={light_ok}, ускорение={accel_ok})"
+        )
+        api_note = f"Настройки времени/ночи Nitrado [{formatted_server_time}]: {api_status}."
 
         # 2. Обновляем cfgweather.xml и events.xml по FTP
         creds = await self._get_ftp_credentials()
         if not creds:
-            return False, "Настройки времени применены, но не удалось получить FTP-реквизиты для cfgweather.xml."
+            return False, f"{api_note} Не удалось получить FTP-реквизиты для cfgweather.xml."
 
         try:
             async with self._xml_lock, self._ftp_semaphore:
@@ -731,10 +736,8 @@ class NitradoControlMixin(NitradoFTPMixin):
                     weather_xml,
                     christmas_events,
                 )
-            return ok_ftp, ftp_msg
+            return ok_ftp, f"{ftp_msg} {api_note}"
         except Exception as e:
             logger.error("Ошибка при применении сезона по FTP: %s", e, exc_info=True)
-            return False, f"Ошибка FTP при обновлении погоды/ивентов: {e}"
-
-
+            return False, f"{api_note} Ошибка FTP при обновлении погоды/ивентов: {e}"
 
