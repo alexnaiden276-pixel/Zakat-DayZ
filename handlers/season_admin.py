@@ -11,6 +11,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from filters.admin import IsAdmin  # <-- При необходимости поправьте имя модуля с IsAdmin
 from keyboards.menus import MenuBtn
 from services.season_scheduler import (
+    SEASON_CONFIG_LOCK,
     SEASON_META,
     SEASON_ORDER,
     apply_season_and_notify,
@@ -100,6 +101,8 @@ async def _build_season_main_panel(db) -> tuple[str, InlineKeyboardMarkup]:
         ],
     ]
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 async def _build_season_detail_panel(db, season_key: str) -> tuple[str, InlineKeyboardMarkup]:
     cfg = await load_season_config(db)
     meta = SEASON_META[season_key]
@@ -170,8 +173,6 @@ async def _build_season_detail_panel(db, season_key: str) -> tuple[str, InlineKe
         ],
     ]
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 @router.message(F.text == MenuBtn.ADMIN_SEASONS)
 @router.callback_query(F.data == "season:panel")
 async def season_admin_panel(event: Message | CallbackQuery, db, state: FSMContext):
@@ -180,8 +181,9 @@ async def season_admin_panel(event: Message | CallbackQuery, db, state: FSMConte
     if isinstance(event, Message):
         await event.answer(text, reply_markup=markup, parse_mode="HTML")
     else:
-        with contextlib.suppress(TelegramBadRequest):
-            await event.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+        if event.message:
+            with contextlib.suppress(TelegramBadRequest):
+                await event.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
         await event.answer()
 
 
@@ -190,42 +192,56 @@ async def season_edit_menu(callback: CallbackQuery, db, state: FSMContext):
     await state.clear()
     season_key = callback.data.split(":", 2)[2]
     if season_key not in SEASON_ORDER:
+        await callback.answer("Неизвестный сезон", show_alert=True)
         return
     text, markup = await _build_season_detail_panel(db, season_key)
-    with contextlib.suppress(TelegramBadRequest):
-        await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    if callback.message:
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
     await callback.answer()
+
+
 @router.callback_query(F.data.startswith("season:toggle:"))
-async def season_toggle_global(callback: CallbackQuery, db):
+async def season_toggle_flag(callback: CallbackQuery, db):
     field = callback.data.split(":", 2)[2]
-    cfg = await load_season_config(db)
-    if field in ("auto_switch", "restart_on_switch", "announce_public"):
-        cfg[field] = not bool(cfg.get(field, True))
-        if field == "auto_switch" and cfg[field]:
-            cfg["next_switch_ts"] = compute_next_monday_ts(switch_hour=int(cfg.get("switch_hour", 6)))
-        await save_season_config(db, cfg)
-    text, markup = await _build_season_main_panel(db)
-    with contextlib.suppress(TelegramBadRequest):
-        await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    async with SEASON_CONFIG_LOCK:
+        cfg = await load_season_config(db)
+        if field in ("auto_switch", "restart_on_switch", "announce_public"):
+            cfg[field] = not bool(cfg.get(field, True))
+            if field == "auto_switch" and cfg[field]:
+                cfg["next_switch_ts"] = compute_next_monday_ts(
+                    switch_hour=int(cfg.get("switch_hour", 6))
+                )
+            await save_season_config(db, cfg)
+        text, markup = await _build_season_main_panel(db)
+
+    if callback.message:
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("season:flip:"))
 async def season_flip_preset_bool(callback: CallbackQuery, db):
     _, _, season_key, field = callback.data.split(":", 3)
-    cfg = await load_season_config(db)
-    preset = cfg["presets"][season_key]
-    if field == "night_darkness":
-        preset["night_darkness"] = 0 if int(preset.get("night_darkness", 1)) else 1
-    elif field == "christmas_events":
-        preset["christmas_events"] = not bool(preset.get("christmas_events", False))
-    await save_season_config(db, cfg)
-    text, markup = await _build_season_detail_panel(db, season_key)
-    with contextlib.suppress(TelegramBadRequest):
-        await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    if season_key not in SEASON_ORDER:
+        await callback.answer()
+        return
+
+    async with SEASON_CONFIG_LOCK:
+        cfg = await load_season_config(db)
+        preset = cfg["presets"][season_key]
+        if field == "night_darkness":
+            preset["night_darkness"] = 0 if int(preset.get("night_darkness", 1)) else 1
+        elif field == "christmas_events":
+            preset["christmas_events"] = not bool(preset.get("christmas_events", False))
+        await save_season_config(db, cfg)
+        text, markup = await _build_season_detail_panel(db, season_key)
+
+    if callback.message:
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
     await callback.answer()
-
-
 @router.callback_query(F.data == "season:ask:switch_hour")
 async def season_ask_switch_hour(callback: CallbackQuery, state: FSMContext):
     await state.set_state(SeasonStates.waiting_value)
@@ -233,11 +249,13 @@ async def season_ask_switch_hour(callback: CallbackQuery, state: FSMContext):
     markup = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="season:panel")]]
     )
-    await callback.message.edit_text(
-        "🕒 Введите <b>час по МСК (от 0 до 23)</b>, в который по понедельникам будет происходить смена сезона (например, <code>6</code>):",
-        reply_markup=markup,
-        parse_mode="HTML",
-    )
+    if callback.message:
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(
+                "🕒 Введите <b>час по МСК (от 0 до 23)</b>, в который по понедельникам будет происходить смена сезона (например, <code>6</code>):",
+                reply_markup=markup,
+                parse_mode="HTML",
+            )
     await callback.answer()
 
 
@@ -251,14 +269,18 @@ async def season_ask_param(callback: CallbackQuery, state: FSMContext):
         "wind_max": "💨 Введите <b>максимальную скорость ветра в м/с</b> (от <code>1</code> до <code>20</code>):",
         "night_accel": "⏩ Введите <b>множитель ускорения ночи</b> (от <code>1</code> до <code>12</code>, например <code>4</code>):",
     }
-    if param not in prompts:
+    if season_key not in SEASON_ORDER or param not in prompts:
+        await callback.answer()
         return
+
     await state.set_state(SeasonStates.waiting_value)
     await state.update_data(mode="preset_param", season_key=season_key, param=param)
     markup = InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data=f"season:edit:{season_key}")]]
     )
-    await callback.message.edit_text(prompts[param], reply_markup=markup, parse_mode="HTML")
+    if callback.message:
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(prompts[param], reply_markup=markup, parse_mode="HTML")
     await callback.answer()
 
 
@@ -266,7 +288,6 @@ async def season_ask_param(callback: CallbackQuery, state: FSMContext):
 async def season_save_value(message: Message, db, state: FSMContext):
     data = await state.get_data()
     raw = (message.text or "").strip().replace(",", ".")
-    cfg = await load_season_config(db)
 
     try:
         val = float(raw)
@@ -280,34 +301,45 @@ async def season_save_value(message: Message, db, state: FSMContext):
         if not (0 <= hour <= 23):
             await message.answer("⚠️ Час должен быть от 0 до 23:")
             return
-        cfg["switch_hour"] = hour
-        cfg["next_switch_ts"] = compute_next_monday_ts(switch_hour=hour)
-        await save_season_config(db, cfg)
+
+        async with SEASON_CONFIG_LOCK:
+            cfg = await load_season_config(db)
+            cfg["switch_hour"] = hour
+            cfg["next_switch_ts"] = compute_next_monday_ts(switch_hour=hour)
+            await save_season_config(db, cfg)
+            text, markup = await _build_season_main_panel(db)
+
         await state.clear()
-        text, markup = await _build_season_main_panel(db)
         await message.answer(text, reply_markup=markup, parse_mode="HTML")
         return
 
     season_key = str(data.get("season_key"))
     param = str(data.get("param"))
-    preset = cfg["presets"][season_key]
+    if season_key not in SEASON_ORDER:
+        await state.clear()
+        return
 
-    if param == "temp_c":
-        t_val = max(-30, min(40, int(round(val))))
-        preset["temp_c"] = t_val
-        preset["server_date"] = temp_to_server_date(season_key, t_val)
-    elif param == "rain_chance":
-        preset["rain_chance"] = max(0, min(100, int(round(val))))
-    elif param == "fog_density":
-        preset["fog_density"] = max(0, min(100, int(round(val))))
-    elif param == "wind_max":
-        preset["wind_max"] = round(max(1.0, min(20.0, val)), 1)
-    elif param == "night_accel":
-        preset["night_accel"] = round(max(1.0, min(12.0, val)), 1)
+    async with SEASON_CONFIG_LOCK:
+        cfg = await load_season_config(db)
+        preset = cfg["presets"][season_key]
 
-    await save_season_config(db, cfg)
+        if param == "temp_c":
+            t_val = max(-30, min(40, int(round(val))))
+            preset["temp_c"] = t_val
+            preset["server_date"] = temp_to_server_date(season_key, t_val)
+        elif param == "rain_chance":
+            preset["rain_chance"] = max(0, min(100, int(round(val))))
+        elif param == "fog_density":
+            preset["fog_density"] = max(0, min(100, int(round(val))))
+        elif param == "wind_max":
+            preset["wind_max"] = round(max(1.0, min(20.0, val)), 1)
+        elif param == "night_accel":
+            preset["night_accel"] = round(max(1.0, min(12.0, val)), 1)
+
+        await save_season_config(db, cfg)
+        text, markup = await _build_season_detail_panel(db, season_key)
+
     await state.clear()
-    text, markup = await _build_season_detail_panel(db, season_key)
     await message.answer(text, reply_markup=markup, parse_mode="HTML")
 
 
@@ -315,25 +347,42 @@ async def season_save_value(message: Message, db, state: FSMContext):
 async def season_apply_now(callback: CallbackQuery, db, settings, bot: Bot, nitrado_api):
     season_key = callback.data.split(":", 2)[2]
     if season_key not in SEASON_ORDER:
+        await callback.answer()
         return
+
+    if SEASON_CONFIG_LOCK.locked():
+        await callback.answer(
+            "⏳ Смена сезона уже выполняется, дождитесь завершения!",
+            show_alert=True,
+        )
+        return
+
     meta = SEASON_META[season_key]
     await callback.answer(f"⏳ Применяю сезон «{meta['name']}»...")
-    cfg = await load_season_config(db)
 
-    await callback.message.edit_text(
-        f"⏳ <b>Применяю настройки сезона {meta['emoji']} {meta['name']}...</b>\n"
-        "Обновляю конфигурацию Nitrado и файлы погоды/событий на FTP...",
-        parse_mode="HTML",
-    )
+    if callback.message:
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(
+                f"⏳ <b>Применяю настройки сезона {meta['emoji']} {meta['name']}...</b>\n"
+                "Обновляю конфигурацию Nitrado и файлы погоды/событий на FTP...",
+                parse_mode="HTML",
+            )
 
-    await apply_season_and_notify(
-        bot=bot,
-        db=db,
-        nitrado=nitrado_api,
-        target_season=season_key,
-        cfg=cfg,
-        admin_chat_id=callback.from_user.id,
-        public_chat_id=settings.raid_chat_id,
-        public_thread_id=settings.raid_thread_id,
-        advance_schedule=False,
-    )
+    async with SEASON_CONFIG_LOCK:
+        cfg = await load_season_config(db)
+        await apply_season_and_notify(
+            bot=bot,
+            db=db,
+            nitrado=nitrado_api,
+            target_season=season_key,
+            cfg=cfg,
+            admin_chat_id=callback.from_user.id,
+            public_chat_id=settings.raid_chat_id,
+            public_thread_id=settings.raid_thread_id,
+            advance_schedule=False,
+        )
+        text, markup = await _build_season_main_panel(db)
+
+    if callback.message:
+        with contextlib.suppress(TelegramBadRequest):
+            await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
