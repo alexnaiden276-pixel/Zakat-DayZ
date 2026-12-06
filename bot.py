@@ -104,36 +104,35 @@ async def _safe_close(resource: object, name: str) -> None:
                 close_method()
         except Exception as err:
             logger.warning("Ошибка при закрытии %s: %s", name, err)
+
+
 async def main() -> None:
     db: Database | None = None
     bot: Bot | None = None
     nitrado_api: NitradoAPI | None = None
     background_tasks: list[asyncio.Task] = []
-
     try:
         logger.info("Шаг 1: Загружаем настройки...")
         settings = load_settings()
-
         logger.info("Шаг 2: Инициализируем базу данных...")
         db = Database(settings.db_path)
         await db.init()
-
         logger.info("Шаг 3: База готова. Создаем бота, сервисы и API-клиенты...")
         bot = Bot(token=settings.bot_token)
         dp = Dispatcher(storage=MemoryStorage())
-
         nitrado_api = NitradoAPI(
             token=settings.nitrado_token,
             server_id=settings.nitrado_server_id,
-            ftp_host=getattr(settings, "nitrado_ftp_host", None) or os.getenv("NITRADO_FTP_HOST"),
-            ftp_user=getattr(settings, "nitrado_ftp_user", None) or os.getenv("NITRADO_FTP_USER"),
-            ftp_pass=getattr(settings, "nitrado_ftp_pass", None) or os.getenv("NITRADO_FTP_PASS"),
+            ftp_host=getattr(settings, "nitrado_ftp_host", None)
+            or os.getenv("NITRADO_FTP_HOST"),
+            ftp_user=getattr(settings, "nitrado_ftp_user", None)
+            or os.getenv("NITRADO_FTP_USER"),
+            ftp_pass=getattr(settings, "nitrado_ftp_pass", None)
+            or os.getenv("NITRADO_FTP_PASS"),
         )
-
         hotzone_service = HotzoneService(db)
         terrain_map = TerrainHeightMap()
         await asyncio.to_thread(terrain_map.load)
-
         dp.workflow_data.update(
             {
                 "db": db,
@@ -151,8 +150,10 @@ async def main() -> None:
         )
         root_router.message.filter(allowed_chat_filter)
         root_router.callback_query.filter(
-            F.message & (
-                (F.message.chat.type == "private") | (F.message.chat.id == settings.admin_chat_id)
+            F.message
+            & (
+                (F.message.chat.type == "private")
+                | (F.message.chat.id == settings.admin_chat_id)
             )
         )
 
@@ -202,7 +203,6 @@ async def main() -> None:
             logger.exception(
                 "Не удалось восстановить бэкап событий Nitrado при старте, продолжаем запуск..."
             )
-
         for attempt in range(1, 4):
             try:
                 await bot.delete_webhook(drop_pending_updates=False)
@@ -285,8 +285,8 @@ async def main() -> None:
                     db=db,
                     nitrado=nitrado_api,
                     admin_chat_id=settings.admin_chat_id,
-                    public_chat_id=settings.target_chat_id,
-                    public_thread_id=settings.target_thread_id,
+                    public_chat_id=settings.raid_chat_id,
+                    public_thread_id=settings.raid_thread_id,
                 ),
             ),
             (
