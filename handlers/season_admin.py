@@ -195,8 +195,6 @@ async def season_edit_menu(callback: CallbackQuery, db, state: FSMContext):
     with contextlib.suppress(TelegramBadRequest):
         await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
     await callback.answer()
-
-
 @router.callback_query(F.data.startswith("season:toggle:"))
 async def season_toggle_global(callback: CallbackQuery, db):
     field = callback.data.split(":", 2)[2]
@@ -226,6 +224,8 @@ async def season_flip_preset_bool(callback: CallbackQuery, db):
     with contextlib.suppress(TelegramBadRequest):
         await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
     await callback.answer()
+
+
 @router.callback_query(F.data == "season:ask:switch_hour")
 async def season_ask_switch_hour(callback: CallbackQuery, state: FSMContext):
     await state.set_state(SeasonStates.waiting_value)
@@ -333,8 +333,7 @@ async def season_apply_now(callback: CallbackQuery, db, settings, bot: Bot, nitr
         target_season=season_key,
         cfg=cfg,
         admin_chat_id=callback.from_user.id,
-        public_chat_id=settings.target_chat_id,
-        public_thread_id=settings.target_thread_id,
+        public_chat_id=settings.raid_chat_id,
+        public_thread_id=settings.raid_thread_id,
         advance_schedule=False,
     )
-
