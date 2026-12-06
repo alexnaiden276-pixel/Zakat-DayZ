@@ -552,6 +552,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         if not ok_clean:
             return False, msg
         return True, f"Полный вайп завершён. {msg} Сервер запускается."
+
     # ==================== УПРАВЛЕНИЕ СЕЗОНАМИ И ПОГОДОЙ ====================
 
     @staticmethod
@@ -585,23 +586,23 @@ class NitradoControlMixin(NitradoFTPMixin):
             '        <changelimits min="0.0" max="0.8" />\n'
             "    </overcast>\n"
             "    <fog>\n"
-            f'        <current actual="{fg_min}" time="120" duration="240" />\n'
+            f'        <current actual="{round((fg_min + fg_max) / 2, 2)}" time="120" duration="240" />\n'
             f'        <limits min="{fg_min}" max="{fg_max}" />\n'
-            '        <timelimits min="1800" max="1800" />\n'
-            '        <changelimits min="0.0" max="0.5" />\n'
+            '        <timelimits min="900" max="1500" />\n'
+            '        <changelimits min="0.0" max="0.8" />\n'
             "    </fog>\n"
             "    <rain>\n"
-            '        <current actual="0.0" time="60" duration="120" />\n'
+            f'        <current actual="{round(r_max * 0.3, 2)}" time="120" duration="240" />\n'
             f'        <limits min="0.0" max="{r_max}" />\n'
-            '        <timelimits min="60" max="120" />\n'
-            '        <changelimits min="0.0" max="0.8" />\n'
-            f'        <thresholds min="{rain_threshold}" max="1.0" end="60" />\n'
+            '        <timelimits min="300" max="900" />\n'
+            '        <changelimits min="0.0" max="1.0" />\n'
+            f'        <thresholds min="{rain_threshold}" max="1.0" end="120" />\n'
             "    </rain>\n"
             "    <windMagnitude>\n"
-            f'        <current actual="{w_min}" time="120" duration="240" />\n'
+            f'        <current actual="{round((w_min + w_max) / 2, 1)}" time="120" duration="240" />\n'
             f'        <limits min="{w_min}" max="{w_max}" />\n'
             '        <timelimits min="120" max="240" />\n'
-            f'        <changelimits min="0.0" max="{w_max}" />\n'
+            '        <changelimits min="0.0" max="5.0" />\n'
             "    </windMagnitude>\n"
             "    <windDirection>\n"
             '        <current actual="0.0" time="120" duration="240" />\n'
@@ -621,6 +622,39 @@ class NitradoControlMixin(NitradoFTPMixin):
         )
 
     @staticmethod
+    def _update_gameplay_cfg_in_ftp(ftp: FTP, temp_c: int, night_darkness: int) -> bool:
+        """Обновляет температуру (все 12 месяцев) и lightingConfig в cfggameplay.json (DayZ 1.30)."""
+        buf = BytesIO()
+        try:
+            ftp.retrbinary("RETR cfggameplay.json", buf.write)
+        except Exception as err:
+            logger.warning("Не удалось скачать cfggameplay.json: %s", err)
+            return False
+
+        raw_json = buf.getvalue().decode("utf-8", errors="ignore")
+        try:
+            data = json.loads(raw_json)
+        except Exception as err:
+            logger.warning("Ошибка парсинга cfggameplay.json: %s", err)
+            return False
+
+        worlds_data = data.get("WorldsData")
+        if not isinstance(worlds_data, dict):
+            logger.warning("В cfggameplay.json отсутствует блок WorldsData")
+            return False
+
+        max_temp = float(temp_c)
+        min_temp = float(round(temp_c - 10.0, 1))
+
+        # Заполняем все 12 месяцев, чтобы работало при включённом «Системном времени»
+        worlds_data["environmentMinTemps"] = [min_temp] * 12
+        worlds_data["environmentMaxTemps"] = [max_temp] * 12
+        worlds_data["lightingConfig"] = 1 if night_darkness else 0
+
+        updated_json = json.dumps(data, ensure_ascii=False, indent=4)
+        NitradoFTPMixin._atomic_ftp_write(ftp, "cfggameplay.json", updated_json.encode("utf-8"))
+        return True
+    @staticmethod
     def _apply_season_ftp_sync(
         host: str,
         port: int,
@@ -628,6 +662,8 @@ class NitradoControlMixin(NitradoFTPMixin):
         password: str,
         weather_xml: str,
         christmas_events_enabled: bool,
+        temp_c: int,
+        night_darkness: int,
     ) -> tuple[bool, str]:
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=20)
         try:
@@ -635,10 +671,11 @@ class NitradoControlMixin(NitradoFTPMixin):
             if not mission_dir:
                 return False, "Не найдена папка миссии на FTP Nitrado."
 
-            # 1. Записываем cfgweather.xml в папку миссии
+            # 1. Записываем cfgweather.xml и обновляем температуру/ночь в cfggameplay.json
             ftp.cwd("/")
             ftp.cwd(mission_dir)
             NitradoFTPMixin._atomic_ftp_write(ftp, "cfgweather.xml", weather_xml.encode("utf-8"))
+            gameplay_ok = NitradoControlMixin._update_gameplay_cfg_in_ftp(ftp, temp_c, night_darkness)
 
             # 2. Переключаем новогодние ивенты (ёлки и сани Санты) в events.xml
             events_path = NitradoControlMixin._resolve_events_xml_path(ftp, mission_dir)
@@ -647,7 +684,6 @@ class NitradoControlMixin(NitradoFTPMixin):
             events_xml = buf.getvalue().decode("utf-8", errors="ignore")
 
             active_val = "1" if christmas_events_enabled else "0"
-            # Точные имена новогодних событий в DayZ PS4/PS5 (events.xml)
             xmas_names = (
                 "StaticChristmasTree",
                 "StaticSantaCrash",
@@ -675,20 +711,21 @@ class NitradoControlMixin(NitradoFTPMixin):
             if changed_count > 0:
                 NitradoFTPMixin._atomic_ftp_write(ftp, events_path, updated_events.encode("utf-8"))
 
+            gp_note = f"cfggameplay.json ({temp_c:+d}°C): {'OK' if gameplay_ok else 'ошибка'}."
             xmas_note = (
                 f"Новогодние ивенты (ёлки/Санта): {'ВКЛ' if christmas_events_enabled else 'ВЫКЛ'} "
                 f"(обновлено блоков: {changed_count})."
             )
-            return True, f"cfgweather.xml обновлён. {xmas_note}"
+            return True, f"cfgweather.xml обновлён. {gp_note} {xmas_note}"
         finally:
             NitradoFTPMixin._close_ftp(ftp)
+
     async def apply_season_settings(self, season_preset: dict[str, Any]) -> tuple[bool, str]:
         """
         Применяет настройки сезона на сервере Nitrado:
-        - serverTime, lightingConfig, serverNightTimeAcceleration через Settings API
-        - cfgweather.xml и новогодние ивенты в events.xml через FTP
+        - lightingConfig, serverNightTimeAcceleration через Settings API (без перезаписи системного времени)
+        - cfggameplay.json (температура + ночь), cfgweather.xml и events.xml через FTP
         """
-        server_date = str(season_preset.get("server_date", "2024/07/15")).strip()
         night_darkness = int(season_preset.get("night_darkness", 1))
         night_accel = float(season_preset.get("night_accel", 4.0))
         rain_chance = int(season_preset.get("rain_chance", 30))
@@ -697,7 +734,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         temp_c = int(season_preset.get("temp_c", 18))
         christmas_events = bool(season_preset.get("christmas_events", False))
 
-        # Базовая облачность подбирается с учётом температуры и частоты осадков
         ov_min = 0.05 if temp_c >= 20 else (0.25 if temp_c >= 5 else 0.45)
         ov_max = min(1.0, max(ov_min + 0.15, (rain_chance / 100.0) + 0.25))
         fg_max = round(max(0.05, min(0.85, fog_density / 100.0)), 2)
@@ -712,21 +748,19 @@ class NitradoControlMixin(NitradoFTPMixin):
             wind_max=wind_max,
         )
 
-        # 1. Обновляем параметры в Nitrado Settings API (строгий формат даты YYYY/MM/DD/HH/MM)
-        formatted_server_time = f"{server_date}/08/00"
-        time_ok = await self.update_setting("config", "serverTime", formatted_server_time)
+        # 1. Обновляем параметры ночи в Nitrado Settings API (системное время не трогаем)
         light_ok = await self.update_setting("config", "lightingConfig", str(1 if night_darkness else 0))
         accel_ok = await self.update_setting("config", "serverNightTimeAcceleration", str(night_accel))
 
-        api_status = "OK" if (time_ok and light_ok and accel_ok) else (
-            f"частично (дата={time_ok}, ночь={light_ok}, ускорение={accel_ok})"
+        api_status = "OK" if (light_ok and accel_ok) else (
+            f"частично (ночь={light_ok}, ускорение={accel_ok})"
         )
-        api_note = f"Настройки времени/ночи Nitrado [{formatted_server_time}]: {api_status}."
+        api_note = f"Настройки ночи Nitrado: {api_status}."
 
-        # 2. Обновляем cfgweather.xml и events.xml по FTP
+        # 2. Обновляем cfggameplay.json, cfgweather.xml и events.xml по FTP
         creds = await self._get_ftp_credentials()
         if not creds:
-            return False, f"{api_note} Не удалось получить FTP-реквизиты для cfgweather.xml."
+            return False, f"{api_note} Не удалось получить FTP-реквизиты."
 
         try:
             async with self._xml_lock, self._ftp_semaphore:
@@ -735,9 +769,11 @@ class NitradoControlMixin(NitradoFTPMixin):
                     *creds,
                     weather_xml,
                     christmas_events,
+                    temp_c,
+                    night_darkness,
                 )
             return ok_ftp, f"{ftp_msg} {api_note}"
         except Exception as e:
             logger.error("Ошибка при применении сезона по FTP: %s", e, exc_info=True)
-            return False, f"{api_note} Ошибка FTP при обновлении погоды/ивентов: {e}"
+            return False, f"{api_note} Ошибка FTP при обновлении сезона: {e}"
 
