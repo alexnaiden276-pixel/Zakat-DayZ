@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
     """Единый клиент для работы с REST API и FTP игрового сервера Nitrado."""
 
-    BASE_URL = "https://api.nitrado.net"
+    BASE_URL = "https://nitrado.net"
 
     def __init__(
         self,
@@ -104,11 +104,12 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
             logger.debug("Ошибка запроса списка игроков из Nitrado Player API: %r", e)
             return []
 
-    async def restart_server(self) -> bool:
+    async def restart_server(self, message: str | None = None) -> bool:
         url = f"{self.BASE_URL}/services/{self.service_id}/gameservers/restart"
         session = await self._get_session()
+        payload = {"message": message or "Server restart requested by Telegram Bot"}
         try:
-            async with session.post(url, json={"message": "Server restart requested by Telegram Bot"}) as resp:
+            async with session.post(url, json=payload) as resp:
                 if resp.status in (200, 201, 202):
                     return True
                 text = await resp.text()
@@ -138,7 +139,6 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
         except Exception as e:
             logger.error("Исключение при остановке Nitrado: %r", e)
             return False
-
     async def start_server(self) -> bool:
         """Запускает остановленный игровой сервер через Nitrado API с проверкой выхода из stopped."""
         ok = await self.restart_server()
@@ -149,6 +149,7 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
         if gs and str(gs.get("status", "")).lower() == "stopped":
             return await self.restart_server()
         return True
+
     async def get_settings(self) -> dict[str, Any] | None:
         """Возвращает словарь настроек Nitrado (category -> key -> value)."""
         gs = await self.get_server_status()
@@ -176,7 +177,7 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
 
     async def get_restart_deadline_minutes(self, cache_ttl: int = 1800) -> int | None:
         """
-        Читает <deadline> из messages.xml на сервере Nitrado (в минутах) через встроенный FTP-клиент.
+        Читает <delay> у сообщения с <shutdown> из messages.xml на сервере Nitrado (в минутах) через FTP.
         Кеширует результат на cache_ttl секунд (по умолчанию 30 минут).
         """
         now = time.monotonic()
@@ -193,14 +194,11 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
                 "/dayzps/mpmissions/dayzOffline.chernarusplus/db/messages.xml",
                 "/dayzps/mpmissions/dayzOffline.enoch/db/messages.xml",
                 "/dayzps/mpmissions/dayzOffline.sakhal/db/messages.xml",
-                "/dayzxb/mpmissions/dayzOffline.chernarusplus/db/messages.xml",
-                "/dayzxb/mpmissions/dayzOffline.enoch/db/messages.xml",
-                "/dayzxb/mpmissions/dayzOffline.sakhal/db/messages.xml",
             )
             try:
                 for remote_path in candidate_paths:
-                    buf = BytesIO()
                     try:
+                        buf = BytesIO()
                         ftp.retrbinary(f"RETR {remote_path}", buf.write)
                         return buf.getvalue().decode("utf-8", errors="ignore")
                     except Exception:
@@ -225,14 +223,15 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
 
         found_minutes: int | None = None
         for msg_block in messages:
-            m = re.search(r"<deadline>\s*(\d+)\s*</deadline>", msg_block, flags=re.IGNORECASE)
+            if "shutdown" not in msg_block.lower():
+                continue
+            m = re.search(r"<delay>\s*(\d+)\s*</delay>", msg_block, flags=re.IGNORECASE)
             if not m:
                 continue
             val = int(m.group(1))
             if val > 0:
                 found_minutes = val
-                if "shutdown" in msg_block.lower():
-                    break
+                break
 
         if found_minutes:
             if self._cached_deadline_minutes != found_minutes:
