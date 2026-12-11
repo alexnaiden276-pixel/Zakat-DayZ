@@ -134,7 +134,6 @@ CREATE TABLE IF NOT EXISTS shop_items (
     price INTEGER NOT NULL CHECK(price >= 0),
     photo_file_id TEXT
 );
-
 CREATE TABLE IF NOT EXISTS shop_orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -189,6 +188,16 @@ CREATE TABLE IF NOT EXISTS autoban_zones (
     z REAL NOT NULL,
     radius REAL NOT NULL CHECK(radius > 0),
     reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS autoban_logout_warnings (
+    game_nick TEXT PRIMARY KEY COLLATE NOCASE,
+    zone_name TEXT NOT NULL,
+    x REAL NOT NULL,
+    z REAL NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    expires_at TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -385,29 +394,26 @@ class Database:
         return cfg
 
     async def update_economy_setting(self, key: str, value: int) -> None:
-        if key not in DEFAULT_ECONOMY_CONFIG:
-            raise ValueError(f"Неизвестный параметр экономики: {key}")
         await self.set_setting(key, str(int(value)))
 
     async def get_hotzone_hours(self) -> list[int]:
         raw = await self.get_setting("hotzone_prime_hours")
         if not raw:
-            return [16, 19, 22]
-        hours = []
+            return [19]
+        hours: list[int] = []
         for part in raw.split(","):
             part = part.strip()
             if part.isdigit():
-                h = int(part)
-                if 0 <= h <= 23 and h not in hours:
-                    hours.append(h)
-        return sorted(hours) if hours else [16, 19, 22]
+                val = int(part)
+                if 0 <= val <= 23:
+                    hours.append(val)
+        return sorted(set(hours)) or [19]
 
     async def set_hotzone_hours(self, hours: list[int]) -> None:
         clean = sorted({int(h) for h in hours if 0 <= int(h) <= 23})
         if not clean:
             clean = [19]
         await self.set_setting("hotzone_prime_hours", ",".join(str(h) for h in clean))
-
     # ==================== ПОЛЬЗОВАТЕЛИ И КЭШ РЕГИСТРАЦИИ ====================
 
     async def get_user(self, telegram_id: int) -> aiosqlite.Row | None:
@@ -456,6 +462,7 @@ class Database:
             """,
             (short_id, full_id.strip(), game_nick.strip()),
         )
+
     async def cache_known_players_batch(self, players: list[tuple[str, str]]) -> None:
         """Пакетно сохраняет/обновляет игроков из логов в локальный кэш."""
         rows_to_insert = []
@@ -542,12 +549,12 @@ class Database:
                 )
                 affected = cur.rowcount or 0
                 await db.execute("DELETE FROM pvp_kills")
+                await db.execute("DELETE FROM autoban_logout_warnings")
                 await db.commit()
                 return affected, start_bonus
             except Exception:
                 await db.rollback()
                 raise
-
     # ==================== ЭКОНОМИКА И ТРАНЗАКЦИИ ====================
 
     async def claim_daily_bonus(self, telegram_id: int) -> tuple[bool, str]:
@@ -626,6 +633,7 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
     async def reward_online_players_map(self, rewards_map: dict[str, int]) -> int:
         """Индивидуально начисляет зарплату за онлайн (с учётом буста x3 в Опасной зоне)."""
         if not rewards_map:
@@ -658,7 +666,6 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
-
     # ==================== PVP-ЭКОНОМИКА И СТАТИСТИКА ====================
 
     async def get_player_rank_and_streak(self, game_nick: str) -> tuple[int | None, int]:
@@ -785,17 +792,61 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
-    # ==================== МАГАЗИН, КАТЕГОРИИ, ПОДКАТЕГОРИИ И ЗАКАЗЫ ====================
+
+    async def record_pvp_kill(
+        self,
+        killer_nick: str,
+        victim_nick: str,
+        weapon: str = "",
+        distance: float = 0.0,
+        is_headshot: bool = False,
+    ) -> None:
+        """Записывает PvP-убийство в историю и обновляет статистику игроков."""
+        clean_killer = killer_nick.strip()
+        clean_victim = victim_nick.strip()
+        hs_val = 1 if is_headshot else 0
+        dist_val = float(distance or 0.0)
+
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                await db.execute(
+                    """INSERT INTO pvp_kills (killer_nick, victim_nick, weapon, distance, is_headshot)
+                       VALUES (?, ?, ?, ?, ?)""",
+                    (clean_killer, clean_victim, weapon.strip(), dist_val, hs_val),
+                )
+                await db.execute(
+                    """UPDATE users
+                       SET kills = kills + 1,
+                           headshots = headshots + ?,
+                           max_kill_distance = CASE WHEN ? > max_kill_distance THEN ? ELSE max_kill_distance END
+                       WHERE game_nick = ? COLLATE NOCASE""",
+                    (hs_val, dist_val, dist_val, clean_killer),
+                )
+                await db.execute(
+                    """UPDATE users
+                       SET deaths = deaths + 1,
+                           killstreak = 0
+                       WHERE game_nick = ? COLLATE NOCASE""",
+                    (clean_victim,),
+                )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def record_pve_death(self, victim_nick: str) -> None:
+        """Увеличивает счётчик смертей и сбрасывает серию киллов при PvE-смерти."""
+        await self.execute(
+            "UPDATE users SET deaths = deaths + 1, killstreak = 0 WHERE game_nick = ? COLLATE NOCASE",
+            (victim_nick.strip(),),
+        )
+
+    # ==================== МАГАЗИН, КАТЕГОРИИ И ЗАКАЗЫ ====================
 
     async def get_shop_categories(self) -> list[aiosqlite.Row]:
         return await self.fetchall(
             "SELECT * FROM shop_categories ORDER BY sort_order ASC, id ASC"
-        )
-
-    async def get_shop_category_by_slug(self, slug: str) -> aiosqlite.Row | None:
-        return await self.fetchone(
-            "SELECT * FROM shop_categories WHERE slug = ? COLLATE NOCASE",
-            (slug.strip(),),
         )
 
     async def get_shop_category_by_id(self, cat_id: int) -> aiosqlite.Row | None:
@@ -900,6 +951,7 @@ class Database:
     async def delete_subcategory(self, sub_id: int) -> None:
         """Удаляет подкатегорию; товары из неё остаются в корне категории (subcategory_id = NULL)."""
         await self.execute("DELETE FROM shop_subcategories WHERE id = ?", (sub_id,))
+
     async def get_shop_items(self, category: str, subcategory_id: int | None = None) -> list[aiosqlite.Row]:
         if subcategory_id is None:
             return await self.fetchall(
@@ -999,6 +1051,46 @@ class Database:
                 await db.rollback()
                 raise
 
+    # ==================== ПОДДЕРЖКА (ТИКЕТЫ) ====================
+
+    async def create_ticket(self, user_id: int, body: str) -> int:
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await db.execute(
+                    "INSERT INTO tickets (user_id, status) VALUES (?, 'open')",
+                    (user_id,),
+                )
+                ticket_id = int(cur.lastrowid or 0)
+                await db.execute(
+                    "INSERT INTO ticket_messages (ticket_id, sender_id, body) VALUES (?, ?, ?)",
+                    (ticket_id, user_id, body),
+                )
+                await db.commit()
+                return ticket_id
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def add_ticket_message(
+        self,
+        ticket_id: int,
+        sender_id: int,
+        body: str,
+        admin_message_id: int | None = None,
+    ) -> int:
+        return await self.execute(
+            """INSERT INTO ticket_messages (ticket_id, sender_id, body, admin_message_id)
+               VALUES (?, ?, ?, ?)""",
+            (ticket_id, sender_id, body, admin_message_id),
+        )
+
+    async def get_ticket(self, ticket_id: int) -> aiosqlite.Row | None:
+        return await self.fetchone("SELECT * FROM tickets WHERE id = ?", (ticket_id,))
+
+    async def close_ticket(self, ticket_id: int) -> None:
+        await self.execute("UPDATE tickets SET status = 'closed' WHERE id = ?", (ticket_id,))
+
     # ==================== ГРУППИРОВКИ, ФЛАГИ И СИГНАЛИЗАЦИЯ ====================
 
     async def get_group_members(self, group_id: int) -> list[aiosqlite.Row]:
@@ -1028,6 +1120,7 @@ class Database:
             (flag_name.strip(),),
         )
         return str(row["photo_file_id"]) if row and row["photo_file_id"] else None
+
     async def add_group_flag(self, name: str, photo_file_id: str | None = None) -> int:
         return await self.execute(
             "INSERT INTO group_flags (name, photo_file_id) VALUES (?, ?)",
@@ -1371,15 +1464,16 @@ class Database:
 
     async def delete_group_alarm(self, group_id: int) -> None:
         await self.execute("DELETE FROM group_alarms WHERE group_id = ?", (group_id,))
+
     # ==================== ЗОНЫ ГЕО-АВТОБАНА ====================
 
     async def get_autoban_zones(self, kind: str | None = None) -> list[aiosqlite.Row]:
         if kind:
             return await self.fetchall(
-                "SELECT * FROM autoban_zones WHERE kind = ? ORDER BY id ASC",
-                (kind,),
+                "SELECT * FROM autoban_zones WHERE kind = ? COLLATE NOCASE ORDER BY id ASC",
+                (kind.strip(),),
             )
-        return await self.fetchall("SELECT * FROM autoban_zones ORDER BY kind ASC, id ASC")
+        return await self.fetchall("SELECT * FROM autoban_zones ORDER BY id ASC")
 
     async def add_autoban_zone(
         self,
@@ -1391,12 +1485,49 @@ class Database:
         reason: str = "",
     ) -> int:
         return await self.execute(
-            "INSERT INTO autoban_zones (kind, name, x, z, radius, reason) VALUES (?, ?, ?, ?, ?, ?)",
-            (kind, name.strip(), float(x), float(z), float(radius), reason.strip()),
+            """INSERT INTO autoban_zones (kind, name, x, z, radius, reason)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (kind.strip(), name.strip(), float(x), float(z), float(radius), reason.strip()),
         )
 
     async def delete_autoban_zone(self, zone_id: int) -> None:
         await self.execute("DELETE FROM autoban_zones WHERE id = ?", (zone_id,))
+
+    # ==================== ПРЕДУПРЕЖДЕНИЯ ЗА ВЫХОД В ЗАПРЕТНОЙ ЗОНЕ ====================
+
+    async def upsert_logout_warning(
+        self,
+        game_nick: str,
+        zone_name: str,
+        x: float,
+        z: float,
+        reason: str,
+        expires_at: str,
+    ) -> None:
+        await self.execute(
+            """INSERT INTO autoban_logout_warnings (game_nick, zone_name, x, z, reason, expires_at, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(game_nick) DO UPDATE SET
+                   zone_name = excluded.zone_name,
+                   x = excluded.x,
+                   z = excluded.z,
+                   reason = excluded.reason,
+                   expires_at = excluded.expires_at,
+                   created_at = CURRENT_TIMESTAMP""",
+            (game_nick.strip(), zone_name.strip(), float(x), float(z), reason.strip(), expires_at),
+        )
+
+    async def get_all_logout_warnings(self) -> list[aiosqlite.Row]:
+        return await self.fetchall("SELECT * FROM autoban_logout_warnings ORDER BY expires_at ASC")
+
+    async def remove_logout_warning(self, game_nick: str) -> bool:
+        async with self.connect() as db:
+            cur = await db.execute(
+                "DELETE FROM autoban_logout_warnings WHERE game_nick = ? COLLATE NOCASE",
+                (game_nick.strip(),),
+            )
+            await db.commit()
+            return (cur.rowcount or 0) > 0
 
     # ==================== ОПАСНЫЕ ЗОНЫ (КРОВАВЫЙ ЧАС) ====================
 
@@ -1485,3 +1616,4 @@ class Database:
         await self.execute(
             "UPDATE hotzone_events SET status = 'finished' WHERE status IN ('announced', 'active')"
         )
+
