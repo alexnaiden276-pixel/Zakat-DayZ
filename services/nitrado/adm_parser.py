@@ -16,6 +16,14 @@ DISCONNECT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Паттерн отключения игрока с координатами для гео-автобана за выход из игры в запретной зоне
+DISCONNECT_POS_PATTERN = re.compile(
+    r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<nick>[^"]+)"'
+    r'\s*\(id=(?P<id>[^,\s)]+)\s*,?\s*pos=<(?P<x>-?\d+(?:\.\d+)?)\s*,\s*(?P<z>-?\d+(?:\.\d+)?)\s*,\s*(?P<y>-?\d+(?:\.\d+)?)>\)'
+    r'\s+has\s+been\s+disconnected\b',
+    re.IGNORECASE,
+)
+
 # Паттерн координат игрока в .ADM (формат DayZ PS4: (id=XXXX= pos=<X, Z_север_юг, Y_высота>))
 PLAYER_POS_PATTERN = re.compile(
     r'Player\s+"(?P<nick>[^"]+)"\s*\(id=(?P<id>[^,\s)]+)'
@@ -57,6 +65,8 @@ BUILD_ACTION_PATTERN = re.compile(
     r'\s*:?\s*(?:placed|built|deployed)\s+(?P<item>.+?)\s*$',
     re.IGNORECASE,
 )
+
+
 def line_hash(line: str) -> str:
     return hashlib.sha1(line.strip().encode("utf-8", errors="ignore")).hexdigest()
 
@@ -202,12 +212,14 @@ def parse_adm_kills_and_deaths(
             })
 
     return events, newest_hash
+
+
 def parse_adm_autoban_events(
     file_name: str,
     content: str,
     stop_at_hash: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Парсит события постройки объектов и PvP-убийств с 2D-координатами (X, Z) для гео-автобана."""
+    """Парсит события постройки объектов, PvP-убийств и выхода из игры с 2D-координатами (X, Z) для гео-автобана."""
     lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
     if not lines:
         return [], None
@@ -253,5 +265,20 @@ def parse_adm_autoban_events(
                     "vy": float(d["vy"]) if d.get("vy") is not None else None,
                     "vz": float(d["vz"]) if d.get("vz") is not None else None,
                 })
+            continue
+
+        disc_m = DISCONNECT_POS_PATTERN.match(line)
+        if disc_m:
+            d = disc_m.groupdict()
+            events.append({
+                "type": "logout",
+                "file": file_name,
+                "time": d["time"],
+                "nick": d["nick"],
+                "player_id": d["id"],
+                "x": float(d["x"]),
+                "y": float(d["y"]),
+                "z": float(d["z"]),
+            })
 
     return events, newest_hash
