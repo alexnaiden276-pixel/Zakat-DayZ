@@ -40,6 +40,9 @@ def _main_ban_markup() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(text="⚔️ Автобан: Убийство", callback_data="aban:list:kill"),
         ],
+        [
+            InlineKeyboardButton(text="🚪 Автобан: Выход из игры", callback_data="aban:list:logout"),
+        ],
     ])
 
 
@@ -81,6 +84,8 @@ async def _notify_ban_everywhere(
                 text=pm_text,
                 parse_mode="HTML",
             )
+
+
 @router.message(F.text == MenuBtn.ADMIN_BANS)
 @router.callback_query(F.data == "ban:menu")
 async def ban_admin_menu(event: Message | CallbackQuery, settings, state: FSMContext):
@@ -92,7 +97,8 @@ async def ban_admin_menu(event: Message | CallbackQuery, settings, state: FSMCon
         "🔨 <b>Управление банами и гео-автобаном</b>\n\n"
         "• <b>Ручной бан / разбан</b> — синхронизируется напрямую с панелью Nitrado.\n"
         "• <b>Автобан за стройку</b> — банит игроков (кроме админов) за установку построек в указанном радиусе.\n"
-        "• <b>Автобан за убийство</b> — банит за PvP-убийство внутри запретной зоны."
+        "• <b>Автобан за убийство</b> — банит за PvP-убийство внутри запретной зоны.\n"
+        "• <b>Автобан за выход из игры</b> — банит игроков (кроме админов) за логаут внутри указанной зоны."
     )
     markup = _main_ban_markup()
 
@@ -115,8 +121,6 @@ async def ban_add_prompt(callback: CallbackQuery, settings, state: FSMContext):
         parse_mode="HTML",
     )
     await callback.answer()
-
-
 @router.message(BanAdminStates.wait_ban_nick)
 async def ban_add_process(message: Message, db, settings, state: FSMContext, nitrado_api):
     if not _is_admin(message.from_user.id, settings):
@@ -182,6 +186,8 @@ async def ban_add_process(message: Message, db, settings, state: FSMContext, nit
             "❌ Не удалось добавить игрока в бан-лист Nitrado. Проверьте токен или статус сервера.",
             reply_markup=_main_ban_markup(),
         )
+
+
 @router.callback_query(F.data.startswith("ban:force:"))
 async def ban_force_process(callback: CallbackQuery, db, settings, nitrado_api):
     if not _is_admin(callback.from_user.id, settings):
@@ -279,10 +285,22 @@ async def ban_unban_direct(callback: CallbackQuery, settings, nitrado_api):
             )
     else:
         await callback.answer("❌ Ошибка при снятии бана в Nitrado.", show_alert=True)
-# ==================== ГЕО-АВТОБАНЫ (СТРОЙКА И УБИЙСТВА) ====================
+# ==================== ГЕО-АВТОБАНЫ (СТРОЙКА, УБИЙСТВА, ВЫХОД ИЗ ИГРЫ) ====================
 
 def _kind_title(kind: str) -> str:
-    return "🏗 Стройка" if kind == "build" else "⚔️ Убийство"
+    if kind == "build":
+        return "🏗 Стройка"
+    if kind == "kill":
+        return "⚔️ Убийство"
+    return "🚪 Выход из игры"
+
+
+def _default_zone_reason(kind: str) -> str:
+    if kind == "build":
+        return "Запрещённая постройка в недопустимой зоне"
+    if kind == "kill":
+        return "PvP-убийство в запретной зоне"
+    return "Выход из игры в запретной зоне"
 
 
 async def _render_zones_list(callback: CallbackQuery, db, kind: str) -> None:
@@ -381,6 +399,8 @@ async def aban_process_name(message: Message, settings, state: FSMContext):
         "<i>(Высота Y не нужна, только X и Z с iZurvive)</i>:",
         parse_mode="HTML",
     )
+
+
 @router.message(BanAdminStates.wait_zone_coords)
 async def aban_process_coords(message: Message, settings, state: FSMContext):
     if not _is_admin(message.from_user.id, settings):
@@ -446,11 +466,7 @@ async def aban_process_radius(message: Message, settings, state: FSMContext):
     await state.update_data(zone_radius=radius)
     await state.set_state(BanAdminStates.wait_zone_reason)
 
-    default_reason = (
-        "Запрещённая постройка в недопустимой зоне"
-        if kind == "build"
-        else "PvP-убийство в запретной зоне"
-    )
+    default_reason = _default_zone_reason(kind)
     await message.answer(
         f"✅ Радиус принят: <code>{radius:.0f} м</code>\n\n"
         f"Шаг 4/4: Введите <b>причину бана</b>, которая будет опубликована в группе и отправлена игроку\n"
@@ -479,11 +495,7 @@ async def aban_process_reason(message: Message, db, settings, state: FSMContext)
     radius = data["zone_radius"]
 
     if raw_reason in ("-", ""):
-        reason = (
-            "Запрещённая постройка в недопустимой зоне"
-            if kind == "build"
-            else "PvP-убийство в запретной зоне"
-        )
+        reason = _default_zone_reason(kind)
     else:
         reason = raw_reason[:200]
 
