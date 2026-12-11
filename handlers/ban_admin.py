@@ -98,7 +98,7 @@ async def ban_admin_menu(event: Message | CallbackQuery, settings, state: FSMCon
         "• <b>Ручной бан / разбан</b> — синхронизируется напрямую с панелью Nitrado.\n"
         "• <b>Автобан за стройку</b> — банит игроков (кроме админов) за установку построек в указанном радиусе.\n"
         "• <b>Автобан за убийство</b> — банит за PvP-убийство внутри запретной зоны.\n"
-        "• <b>Автобан за выход из игры</b> — банит игроков (кроме админов) за логаут внутри указанной зоны."
+        "• <b>Автобан за выход из игры</b> — отправляет игроку предупреждение в ЛС; если он не вернётся на сервер за <b>15 минут</b>, аккаунт блокируется."
     )
     markup = _main_ban_markup()
 
@@ -108,8 +108,6 @@ async def ban_admin_menu(event: Message | CallbackQuery, settings, state: FSMCon
         with contextlib.suppress(TelegramBadRequest):
             await event.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
         await event.answer()
-
-
 @router.callback_query(F.data == "ban:add_prompt")
 async def ban_add_prompt(callback: CallbackQuery, settings, state: FSMContext):
     if not _is_admin(callback.from_user.id, settings):
@@ -121,6 +119,8 @@ async def ban_add_prompt(callback: CallbackQuery, settings, state: FSMContext):
         parse_mode="HTML",
     )
     await callback.answer()
+
+
 @router.message(BanAdminStates.wait_ban_nick)
 async def ban_add_process(message: Message, db, settings, state: FSMContext, nitrado_api):
     if not _is_admin(message.from_user.id, settings):
@@ -215,8 +215,6 @@ async def ban_force_process(callback: CallbackQuery, db, settings, nitrado_api):
             "❌ Не удалось добавить игрока в бан-лист Nitrado.",
             reply_markup=_main_ban_markup(),
         )
-
-
 @router.callback_query(F.data == "ban:list")
 async def ban_list_view(callback: CallbackQuery, settings, nitrado_api):
     if not _is_admin(callback.from_user.id, settings):
@@ -285,6 +283,8 @@ async def ban_unban_direct(callback: CallbackQuery, settings, nitrado_api):
             )
     else:
         await callback.answer("❌ Ошибка при снятии бана в Nitrado.", show_alert=True)
+
+
 # ==================== ГЕО-АВТОБАНЫ (СТРОЙКА, УБИЙСТВА, ВЫХОД ИЗ ИГРЫ) ====================
 
 def _kind_title(kind: str) -> str:
@@ -300,7 +300,7 @@ def _default_zone_reason(kind: str) -> str:
         return "Запрещённая постройка в недопустимой зоне"
     if kind == "kill":
         return "PvP-убийство в запретной зоне"
-    return "Выход из игры в запретной зоне"
+    return "Выход из игры в запретной зоне (не вернулся за 15 мин.)"
 
 
 async def _render_zones_list(callback: CallbackQuery, db, kind: str) -> None:
@@ -336,8 +336,6 @@ async def _render_zones_list(callback: CallbackQuery, db, kind: str) -> None:
             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
             parse_mode="HTML",
         )
-
-
 @router.callback_query(F.data.startswith("aban:list:"))
 async def aban_list_view(callback: CallbackQuery, db, settings, state: FSMContext):
     if not _is_admin(callback.from_user.id, settings):
