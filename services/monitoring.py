@@ -49,6 +49,8 @@ def calculate_next_restart_msk(
         return current + timedelta(minutes=1)
 
     return restart_msk_dt
+
+
 def format_restart_line(status_raw: str, next_restart_msk: datetime | None) -> str:
     """Формирует строку с обратным отсчётом и точным временем рестарта по МСК."""
     if status_raw == "restarting":
@@ -108,8 +110,6 @@ def format_raid_block(raid_cfg: dict | None, now_msk: datetime | None = None) ->
         schedule_line = "📅 <b>Расписание рейдов:</b> <i>ручной режим администрации</i>"
 
     return f"{status_line}\n{schedule_line}\n"
-
-
 def format_wipe_block(wipe_cfg: dict | None) -> str:
     """Формирует блок со временем следующего вайпа сервера и транспорта."""
     cfg = wipe_cfg or {}
@@ -197,7 +197,6 @@ def format_server_info(
 
     status_raw = str(server_data.get("status", "unknown")).lower()
     status_display = STATUS_MAP.get(status_raw, f"⚪ Неизвестно ({html.escape(status_raw)})")
-
     slots = server_data.get("slots") or query.get("player_max", 0)
     players_online = query.get("player_current", 0)
     map_name = html.escape(str(query.get("map", "Chernarus")))
@@ -226,6 +225,7 @@ def format_server_info(
     sections.append(f"🔄 <i>Обновлено: {now_str} (каждые {interval_min} мин.)</i>")
 
     return "\n\n".join(sections)
+
 async def _process_post_restart_orders(
     bot: Bot,
     db: Database,
@@ -333,6 +333,7 @@ async def start_server_monitoring(
     if await db.get_setting("monitor_pending_xml_cleanup") == "1":
         logger.info("[MONITOR] Обнаружена незавершённая очистка JSON после перезапуска бота — возобновляем...")
         _schedule_xml_cleanup(tag="recovery", delay=120)
+
     try:
         while True:
             try:
@@ -350,6 +351,14 @@ async def start_server_monitoring(
 
                 if server_data:
                     current_status = str(server_data.get("status", "")).lower()
+
+                    # Блокируем приём новых заказов с первой секунды ухода сервера на рестарт
+                    if current_status in {"restarting", "stopping", "stopped"} and last_status == "started":
+                        await db.set_setting("monitor_pending_xml_cleanup", "1")
+                        logger.info(
+                            "[MONITOR] Сервер перешёл в '%s', приём новых заказов в терминале заблокирован до очистки после рестарта.",
+                            current_status,
+                        )
 
                     # 1. Фиксируем точный момент перехода из рестарта/остановки в активную работу
                     if current_status == "started" and last_status in {"restarting", "stopping", "stopped"}:
@@ -374,6 +383,9 @@ async def start_server_monitoring(
                                 )
                                 await db.set_setting("monitor_pending_xml_cleanup", "1")
                                 _schedule_xml_cleanup(tag="restart", delay=POST_RESTART_CLEANUP_DELAY_SECONDS)
+                            elif not server_started_ts:
+                                server_started_ts = now_utc.timestamp()
+                                await db.set_setting("monitor_server_started_ts", str(server_started_ts))
 
                             last_adm_file = current_adm_file
                             await db.set_setting("monitor_last_adm_file", last_adm_file)
