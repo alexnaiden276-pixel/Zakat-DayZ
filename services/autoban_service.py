@@ -145,6 +145,10 @@ async def start_autoban_service(
                 z for z in zones
                 if str(z["kind"]).lower() in ("kill", "pvp", "all", "both")
             ]
+            logout_zones = [
+                z for z in zones
+                if str(z["kind"]).lower() in ("logout", "disconnect", "all")
+            ]
 
             events, updated_file, updated_hash = await nitrado.get_new_autoban_events(
                 last_file_name=last_file,
@@ -311,6 +315,73 @@ async def start_autoban_service(
                                         f"⚰️ <b>Жертва:</b> <code>{html.escape(victim)}</code>\n"
                                         f"📍 <b>Зона:</b> {html.escape(matched['name'])} "
                                         f"(<code>X: {disp_x:.1f} | Z: {disp_z:.1f}</code>)\n"
+                                        f"📋 <b>Причина:</b> {html.escape(reason_text)}\n"
+                                        f"📊 <b>Статус:</b> {status_str}{hint}"
+                                    ),
+                                    markup=markup,
+                                )
+                elif ev["type"] == "logout":
+                    nick = str(ev["nick"]).strip()
+                    if ev.get("x") is None or ev.get("z") is None:
+                        continue
+                    px, pz = float(ev["x"]), float(ev["z"])
+
+                    if not logout_zones:
+                        continue
+                    matched = next((z for z in logout_zones if _in_zone(px, pz, z)), None)
+                    if matched:
+                        if await _is_exempt_admin(db, settings, nick):
+                            logger.info(
+                                "[AUTOBAN] Админ %s вышел в зоне '%s' — пропущено.",
+                                nick,
+                                matched["name"],
+                            )
+                        elif nick.lower() not in banned_in_batch:
+                            banned_in_batch.add(nick.lower())
+                            ok = await nitrado.ban_player(nick)
+                            reason_text = _extract_zone_reason(
+                                matched,
+                                "Выход из игры в запретной зоне",
+                            )
+                            logger.warning(
+                                "[AUTOBAN] Автобан за выход из игры: игрок=%s, зона=%s, X=%.1f Z=%.1f, причина=%s, успех=%s",
+                                nick,
+                                matched["name"],
+                                px,
+                                pz,
+                                reason_text,
+                                ok,
+                            )
+                            if ok:
+                                await _notify_public_and_player(
+                                    bot=bot,
+                                    db=db,
+                                    settings=settings,
+                                    nick=nick,
+                                    zone_name=str(matched["name"]),
+                                    reason_text=reason_text,
+                                )
+
+                            if settings.admin_chat_id:
+                                markup = _build_unban_markup(nick)
+                                status_str = (
+                                    "⛔ Забанен в Nitrado"
+                                    if ok
+                                    else "⚠️ Ошибка выдачи бана через API"
+                                )
+                                hint = (
+                                    ""
+                                    if markup
+                                    else "\nℹ️ <i>Ник слишком длинный для кнопки — разбаньте через меню банов.</i>"
+                                )
+                                await _send_safe(
+                                    bot=bot,
+                                    chat_id=settings.admin_chat_id,
+                                    text=(
+                                        f"🚨 <b>АВТОБАН: Выход из игры в запретной зоне</b>\n\n"
+                                        f"👤 <b>Игрок:</b> <code>{html.escape(nick)}</code>\n"
+                                        f"📍 <b>Зона:</b> {html.escape(matched['name'])} "
+                                        f"(<code>X: {px:.1f} | Z: {pz:.1f}</code>)\n"
                                         f"📋 <b>Причина:</b> {html.escape(reason_text)}\n"
                                         f"📊 <b>Статус:</b> {status_str}{hint}"
                                     ),
