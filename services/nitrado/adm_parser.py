@@ -65,8 +65,6 @@ BUILD_ACTION_PATTERN = re.compile(
     r'\s*:?\s*(?:placed|built|deployed)\s+(?P<item>.+?)\s*$',
     re.IGNORECASE,
 )
-
-
 def line_hash(line: str) -> str:
     return hashlib.sha1(line.strip().encode("utf-8", errors="ignore")).hexdigest()
 
@@ -127,6 +125,8 @@ def extract_new_lines(lines: list[str], stop_at_hash: str | None) -> list[str]:
         if line_hash(lines[idx]) == stop_at_hash:
             return lines[idx + 1:]
     return lines
+
+
 def parse_adm_kills_and_deaths(
     file_name: str,
     content: str,
@@ -212,14 +212,12 @@ def parse_adm_kills_and_deaths(
             })
 
     return events, newest_hash
-
-
 def parse_adm_autoban_events(
     file_name: str,
     content: str,
     stop_at_hash: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Парсит события постройки объектов, PvP-убийств и выхода из игры с 2D-координатами (X, Z) для гео-автобана."""
+    """Парсит события постройки, PvP-убийств, выхода из игры и входа/онлайна игроков для гео-автобана."""
     lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
     if not lines:
         return [], None
@@ -280,5 +278,26 @@ def parse_adm_autoban_events(
                 "y": float(d["y"]),
                 "z": float(d["z"]),
             })
+            continue
+
+        if "disconnected" not in line.lower():
+            pos_m = PLAYER_POS_PATTERN.search(line)
+            if pos_m:
+                events.append({
+                    "type": "login",
+                    "file": file_name,
+                    "nick": pos_m.group("nick"),
+                })
+                continue
+
+            for pat in CONNECT_PATTERNS:
+                conn_m = pat.search(line)
+                if conn_m:
+                    events.append({
+                        "type": "login",
+                        "file": file_name,
+                        "nick": conn_m.group("nick"),
+                    })
+                    break
 
     return events, newest_hash
