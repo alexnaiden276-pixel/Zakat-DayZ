@@ -2,6 +2,7 @@ import asyncio
 import html
 import logging
 import math
+from datetime import datetime, timedelta, timezone
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
@@ -13,6 +14,7 @@ from services.alarm_service import check_group_alarms
 from services.nitrado_api import NitradoAPI
 
 logger = logging.getLogger(__name__)
+LOGOUT_RETURN_MINUTES = 15
 
 
 def _in_zone(x: float, z: float, zone) -> bool:
@@ -80,8 +82,6 @@ def _extract_zone_reason(zone, fallback: str) -> str:
         return raw if raw else fallback
     except Exception:
         return fallback
-
-
 async def _notify_public_and_player(
     bot: Bot,
     db: Database,
@@ -115,6 +115,67 @@ async def _notify_public_and_player(
             f"📍 <b>Локация:</b> {html.escape(zone_name)}\n"
             f"📋 <b>Причина:</b> {html.escape(reason_text)}\n\n"
             f"<i>Если вы считаете блокировку ошибочной — напишите в поддержку через меню бота.</i>"
+        )
+        await _send_safe(
+            bot=bot,
+            chat_id=int(user["telegram_id"]),
+            text=pm_text,
+        )
+
+
+async def _notify_logout_warning(
+    bot: Bot,
+    db: Database,
+    settings: Settings,
+    nick: str,
+    zone_name: str,
+    px: float,
+    pz: float,
+) -> None:
+    """Отправляет игроку в ЛС предупреждение о необходимости вернуться в игру в течение 15 минут."""
+    user = await db.get_user_by_nick(nick)
+    if user and user["telegram_id"]:
+        pm_text = (
+            f"⚠️ <b>ВНИМАНИЕ! Выход из игры в запретной зоне!</b>\n\n"
+            f"👤 <b>Игровой ник:</b> <code>{html.escape(nick)}</code>\n"
+            f"📍 <b>Локация:</b> {html.escape(zone_name)}\n\n"
+            f"⏳ Вы вышли из игры в запретной зоне. Необходимо <b>вернуться в игру в течение {LOGOUT_RETURN_MINUTES} минут</b>, "
+            f"в противном случае ваш аккаунт будет автоматически заблокирован!"
+        )
+        await _send_safe(
+            bot=bot,
+            chat_id=int(user["telegram_id"]),
+            text=pm_text,
+        )
+
+    if settings.admin_chat_id:
+        await _send_safe(
+            bot=bot,
+            chat_id=settings.admin_chat_id,
+            text=(
+                f"⏳ <b>Предупреждение за выход в запретной зоне</b>\n\n"
+                f"👤 <b>Игрок:</b> <code>{html.escape(nick)}</code>\n"
+                f"📍 <b>Зона:</b> {html.escape(zone_name)} "
+                f"(<code>X: {px:.1f} | Z: {pz:.1f}</code>)\n"
+                f"⏱ <b>Таймер:</b> {LOGOUT_RETURN_MINUTES} мин. на возвращение в игру."
+            ),
+        )
+
+
+async def _notify_logout_cancelled(
+    bot: Bot,
+    db: Database,
+    nick: str,
+    zone_name: str,
+) -> None:
+    """Уведомляет игрока, что его возврат в игру зафиксирован и автобан отменён."""
+    user = await db.get_user_by_nick(nick)
+    if user and user["telegram_id"]:
+        pm_text = (
+            f"✅ <b>Возврат в игру зафиксирован!</b>\n\n"
+            f"👤 <b>Игровой ник:</b> <code>{html.escape(nick)}</code>\n"
+            f"📍 <b>Локация:</b> {html.escape(zone_name)}\n\n"
+            f"Вы вернулись на сервер вовремя — автоматическая блокировка отменена."
         )
         await _send_safe(
             bot=bot,
@@ -161,6 +222,9 @@ async def start_autoban_service(
             for ev in events:
                 if ev["type"] == "build":
                     nick = str(ev["nick"]).strip()
+                    if nick:
+                        await db.remove_logout_warning(nick)
+
                     if ev.get("x") is None or ev.get("z") is None:
                         continue
                     px, pz = float(ev["x"]), float(ev["z"])
@@ -232,6 +296,11 @@ async def start_autoban_service(
                 elif ev["type"] == "kill":
                     killer = str(ev["killer"]).strip()
                     victim = str(ev["victim"]).strip()
+                    if killer:
+                        await db.remove_logout_warning(killer)
+                    if victim:
+                        await db.remove_logout_warning(victim)
+
                     if killer.lower() == victim.lower():
                         continue
 
@@ -320,6 +389,28 @@ async def start_autoban_service(
                                     ),
                                     markup=markup,
                                 )
+
+                elif ev["type"] == "login":
+                    nick = str(ev["nick"]).strip()
+                    if nick:
+                        warnings = await db.get_all_logout_warnings()
+                        matched_w = next(
+                            (w for w in warnings if str(w["game_nick"]).strip().lower() == nick.lower()),
+                            None,
+                        )
+                        if matched_w:
+                            await db.remove_logout_warning(nick)
+                            logger.info(
+                                "[AUTOBAN] Игрок %s вернулся в игру (зона '%s') — автобан отменён.",
+                                nick,
+                                matched_w["zone_name"],
+                            )
+                            await _notify_logout_cancelled(
+                                bot=bot,
+                                db=db,
+                                nick=nick,
+                                zone_name=str(matched_w["zone_name"]),
+                            )
                 elif ev["type"] == "logout":
                     nick = str(ev["nick"]).strip()
                     if ev.get("x") is None or ev.get("z") is None:
@@ -336,57 +427,128 @@ async def start_autoban_service(
                                 nick,
                                 matched["name"],
                             )
-                        elif nick.lower() not in banned_in_batch:
-                            banned_in_batch.add(nick.lower())
-                            ok = await nitrado.ban_player(nick)
+                        else:
                             reason_text = _extract_zone_reason(
                                 matched,
-                                "Выход из игры в запретной зоне",
+                                f"Выход из игры в запретной зоне (не вернулся за {LOGOUT_RETURN_MINUTES} мин.)",
+                            )
+                            expires_at = (
+                                datetime.now(timezone.utc) + timedelta(minutes=LOGOUT_RETURN_MINUTES)
+                            ).isoformat()
+                            await db.upsert_logout_warning(
+                                game_nick=nick,
+                                zone_name=str(matched["name"]),
+                                x=px,
+                                z=pz,
+                                reason=reason_text,
+                                expires_at=expires_at,
                             )
                             logger.warning(
-                                "[AUTOBAN] Автобан за выход из игры: игрок=%s, зона=%s, X=%.1f Z=%.1f, причина=%s, успех=%s",
-                                nick,
+                                "[AUTOBAN] Предупреждение за выход в зоне '%s': игрок=%s, X=%.1f Z=%.1f, дедлайн=%s",
                                 matched["name"],
+                                nick,
                                 px,
                                 pz,
-                                reason_text,
-                                ok,
+                                expires_at,
                             )
-                            if ok:
-                                await _notify_public_and_player(
-                                    bot=bot,
-                                    db=db,
-                                    settings=settings,
-                                    nick=nick,
-                                    zone_name=str(matched["name"]),
-                                    reason_text=reason_text,
-                                )
+                            await _notify_logout_warning(
+                                bot=bot,
+                                db=db,
+                                settings=settings,
+                                nick=nick,
+                                zone_name=str(matched["name"]),
+                                px=px,
+                                pz=pz,
+                            )
 
-                            if settings.admin_chat_id:
-                                markup = _build_unban_markup(nick)
-                                status_str = (
-                                    "⛔ Забанен в Nitrado"
-                                    if ok
-                                    else "⚠️ Ошибка выдачи бана через API"
-                                )
-                                hint = (
-                                    ""
-                                    if markup
-                                    else "\nℹ️ <i>Ник слишком длинный для кнопки — разбаньте через меню банов.</i>"
-                                )
-                                await _send_safe(
-                                    bot=bot,
-                                    chat_id=settings.admin_chat_id,
-                                    text=(
-                                        f"🚨 <b>АВТОБАН: Выход из игры в запретной зоне</b>\n\n"
-                                        f"👤 <b>Игрок:</b> <code>{html.escape(nick)}</code>\n"
-                                        f"📍 <b>Зона:</b> {html.escape(matched['name'])} "
-                                        f"(<code>X: {px:.1f} | Z: {pz:.1f}</code>)\n"
-                                        f"📋 <b>Причина:</b> {html.escape(reason_text)}\n"
-                                        f"📊 <b>Статус:</b> {status_str}{hint}"
-                                    ),
-                                    markup=markup,
-                                )
+            # Проверяем активные 15-минутные предупреждения на возврат в игру
+            active_warnings = await db.get_all_logout_warnings()
+            if active_warnings:
+                _, online_nicks = await nitrado.get_online_players()
+                online_lower = {n.strip().lower() for n in online_nicks}
+                now_utc = datetime.now(timezone.utc)
+
+                for w in active_warnings:
+                    w_nick = str(w["game_nick"]).strip()
+                    w_zone = str(w["zone_name"])
+                    if w_nick.lower() in online_lower:
+                        await db.remove_logout_warning(w_nick)
+                        logger.info(
+                            "[AUTOBAN] Игрок %s обнаружен онлайн (зона '%s') — автобан отменён.",
+                            w_nick,
+                            w_zone,
+                        )
+                        await _notify_logout_cancelled(
+                            bot=bot,
+                            db=db,
+                            nick=w_nick,
+                            zone_name=w_zone,
+                        )
+                        continue
+
+                    try:
+                        exp_dt = datetime.fromisoformat(str(w["expires_at"]))
+                        if exp_dt.tzinfo is None:
+                            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                    except ValueError:
+                        exp_dt = now_utc
+
+                    if now_utc >= exp_dt:
+                        await db.remove_logout_warning(w_nick)
+                        if w_nick.lower() in banned_in_batch:
+                            continue
+                        banned_in_batch.add(w_nick.lower())
+
+                        ok = await nitrado.ban_player(w_nick)
+                        px, pz = float(w["x"]), float(w["z"])
+                        reason_text = str(w["reason"] or "").strip() or (
+                            f"Выход из игры в запретной зоне (не вернулся за {LOGOUT_RETURN_MINUTES} мин.)"
+                        )
+                        logger.warning(
+                            "[AUTOBAN] Автобан за невозврат в игру (%d мин.): игрок=%s, зона=%s, X=%.1f Z=%.1f, успех=%s",
+                            LOGOUT_RETURN_MINUTES,
+                            w_nick,
+                            w_zone,
+                            px,
+                            pz,
+                            ok,
+                        )
+                        if ok:
+                            await _notify_public_and_player(
+                                bot=bot,
+                                db=db,
+                                settings=settings,
+                                nick=w_nick,
+                                zone_name=w_zone,
+                                reason_text=reason_text,
+                            )
+
+                        if settings.admin_chat_id:
+                            markup = _build_unban_markup(w_nick)
+                            status_str = (
+                                "⛔ Забанен в Nitrado"
+                                if ok
+                                else "⚠️ Ошибка выдачи бана через API"
+                            )
+                            hint = (
+                                ""
+                                if markup
+                                else "\nℹ️ <i>Ник слишком длинный для кнопки — разбаньте через меню банов.</i>"
+                            )
+                            await _send_safe(
+                                bot=bot,
+                                chat_id=settings.admin_chat_id,
+                                text=(
+                                    f"🚨 <b>АВТОБАН: Выход из игры в запретной зоне</b>\n\n"
+                                    f"👤 <b>Игрок:</b> <code>{html.escape(w_nick)}</code>\n"
+                                    f"📍 <b>Зона:</b> {html.escape(w_zone)} "
+                                    f"(<code>X: {px:.1f} | Z: {pz:.1f}</code>)\n"
+                                    f"⏱ <b>Статус возврата:</b> Не вернулся в игру за {LOGOUT_RETURN_MINUTES} мин.\n"
+                                    f"📋 <b>Причина:</b> {html.escape(reason_text)}\n"
+                                    f"📊 <b>Статус:</b> {status_str}{hint}"
+                                ),
+                                markup=markup,
+                            )
 
             if event_coords:
                 try:
