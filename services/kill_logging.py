@@ -93,6 +93,8 @@ async def _send_telegram_safe(
             logger.error("[KILL_LOG] Непредвиденная ошибка при отправке килл-лога: %s", err)
             return False
     return False
+
+
 def _calculate_kill_reward(
     victim_rank: int | None,
     victim_streak: int,
@@ -186,25 +188,23 @@ async def _record_battle_stats(
         except Exception:
             await conn.rollback()
             raise
-
-
 async def _process_pending_registrations(
     bot: Bot,
     db: Database,
     nitrado: NitradoAPI,
     admin_ids: set[int],
 ) -> None:
-    """Проверяет очередь ожидания регистрации и завершает её при появлении игрока в логах."""
+    """Постоянно кэширует игроков из логов в БД и завершает ожидающие регистрации."""
+    # 1. Всегда обновляем локальный кэш known_players, даже если очередь ожидания пуста
+    recent_players = await nitrado.collect_recent_players_from_adm(limit=2)
+    if recent_players:
+        await db.cache_known_players_batch(recent_players)
+
+    # 2. Проверяем очередь игроков, которые ждут появления своего ID в логах
     await db.cleanup_expired_pending_registrations(hours=24)
     pending_rows = await db.get_all_pending_registrations()
-    if not pending_rows:
-        return  # Очередь пуста — лишних FTP-запросов не делаем
-
-    recent_players = await nitrado.collect_recent_players_from_adm(limit=2)
-    if not recent_players:
+    if not pending_rows or not recent_players:
         return
-
-    await db.cache_known_players_batch(recent_players)
 
     by_short_id = {
         full_id[-8:].lower(): (full_id, nick)
@@ -257,6 +257,8 @@ async def _process_pending_registrations(
                 reply_markup=main_menu(role == "admin"),
                 parse_mode="HTML",
             )
+
+
 async def start_kill_logging(
     bot: Bot,
     db: Database,
@@ -275,6 +277,15 @@ async def start_kill_logging(
 
     settings = load_settings()
     admin_ids = set(settings.admin_ids)
+
+    # Разовый прогрев кэша игроков по последним 5 логам при старте бота
+    try:
+        initial_players = await nitrado.collect_recent_players_from_adm(limit=5)
+        if initial_players:
+            await db.cache_known_players_batch(initial_players)
+            logger.info("[KILL_LOG] Предварительно закешировано игроков при старте: %d", len(initial_players))
+    except Exception as init_err:
+        logger.warning("[KILL_LOG] Не удалось выполнить стартовый прогрев кэша игроков: %s", init_err)
 
     last_file_name = (await db.get_setting("last_kill_log_file")) or None
     last_line_hash = (await db.get_setting("last_kill_log_hash")) or None
@@ -394,9 +405,10 @@ async def start_kill_logging(
                             victim_raw,
                             hours=cooldown_hrs,
                         )
+
                         if is_farm_abuse:
                             reward_amount = 0
-                            tier_title = f"Кулдаун {cooldown_hrs}ч"
+                            tier_title = f"Кулдаун фарма ({cooldown_hrs} ч.)"
                             is_top_target = False
                         else:
                             reward_amount, tier_title, is_top_target = _calculate_kill_reward(
@@ -458,6 +470,7 @@ async def start_kill_logging(
                         f"🕒 <i>{msk_date} {msk_time} (МСК)</i>"
                     )
                     messages_to_send.append(card)
+
             # Отправляем карточки убийств в группу киллфида
             for msg_text in messages_to_send:
                 sent = await _send_telegram_safe(
@@ -489,7 +502,7 @@ async def start_kill_logging(
                 )
                 await asyncio.sleep(0.05)
 
-            # Проверяем очередь ожидающих регистраций (если кто-то ждёт обновления логов)
+            # Постоянно индексируем игроков в known_players и закрываем ожидающие регистрации
             await _process_pending_registrations(
                 bot=bot,
                 db=db,
