@@ -16,22 +16,50 @@ router = Router(name="economy")
 logger = logging.getLogger(__name__)
 
 COORDS_INPUT_RE = re.compile(r"^\s*(-?\d+(?:[.,]\d+)?)\s*[,;/\s]+\s*(-?\d+(?:[.,]\d+)?)\s*$")
-POSITION_MAX_AGE_SECONDS = 90
-MAX_CONFIRM_DRIFT_METERS = 10.0
-MAX_CART_ITEM_QTY = 50
+MAX_CART_ITEM_QTY = 20
 
 _checkout_locks: dict[int, asyncio.Lock] = {}
 
 
 class CheckoutOrder(StatesGroup):
-    confirm_position = State()
     enter_manual_coords = State()
+    confirm_position = State()
 
 
 class Transfer(StatesGroup):
     nick = State()
     amount = State()
     confirm = State()
+
+
+async def _check_shop_orders_allowed(db, nitrado_api) -> tuple[bool, str]:
+    """
+    Проверяет, можно ли сейчас оформлять заказы в терминале.
+    Блокирует заказы во время рестарта и до полной очистки файла заказов после рестарта.
+    """
+    pending_cleanup = await db.get_setting("monitor_pending_xml_cleanup")
+    if str(pending_cleanup or "0").strip() == "1":
+        return (
+            False,
+            "⏳ Приём заказов временно закрыт: после рестарта сервера прогружаются предыдущие "
+            "посылки и очищается файл заказов.\n\nПопробуйте оформить заказ через пару минут.",
+        )
+
+    try:
+        server_data = await nitrado_api.get_server_status()
+    except Exception:
+        server_data = None
+
+    if server_data:
+        status_raw = str(server_data.get("status", "")).lower()
+        if status_raw and status_raw != "started":
+            return (
+                False,
+                "⏳ Сервер сейчас перезагружается или остановлен.\n"
+                "Новые заказы станут доступны после запуска сервера и очистки старых заказов.",
+            )
+
+    return True, ""
 # ==========================================
 # 1. ТЕРМИНАЛ, ПОДКАТЕГОРИИ И КОРЗИНА ПОКУПАТЕЛЯ
 # ==========================================
@@ -92,6 +120,8 @@ async def _build_category_view(
         text = f"{header}\n\n<i>В этом разделе пока пусто.</i>"
 
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @router.callback_query(F.data == "terminal")
 async def terminal(callback: CallbackQuery, db, state: FSMContext | None = None):
     total_count = 0
@@ -118,8 +148,6 @@ async def terminal(callback: CallbackQuery, db, state: FSMContext | None = None)
     else:
         await safe_render_menu(callback, text, markup)
         await callback.answer()
-
-
 @router.callback_query(F.data.startswith("cat:"))
 async def open_category(callback: CallbackQuery, db, state: FSMContext):
     _, key = callback.data.split(":", 1)
@@ -158,19 +186,25 @@ async def view_shop_item(callback: CallbackQuery, db, state: FSMContext):
     data = await state.get_data()
     cart = data.get("cart", {})
     qty = int(cart.get(str(item_id), 0))
+    subtotal = int(item["price"]) * qty
 
     text = (
         f"📦 <b>{html.escape(str(item['display_name']))}</b>\n\n"
         f"💰 Цена за 1 шт.: <b>{item['price']} 🪙</b>\n"
-        f"🛒 В вашей корзине: <b>{qty} шт.</b>"
+        f"🛒 В вашей корзине: <b>{qty} / {MAX_CART_ITEM_QTY} шт.</b> ({subtotal} 🪙)"
     )
 
     back_cb = f"subcat:{key}:{sub_suffix}" if sub_suffix != "0" else f"cat:{key}"
     rows = [
         [
+            InlineKeyboardButton(text="➕ 1", callback_data=f"cart:add:1:{item_id}:{key}:{sub_suffix}"),
+            InlineKeyboardButton(text="➕ 2", callback_data=f"cart:add:2:{item_id}:{key}:{sub_suffix}"),
+            InlineKeyboardButton(text="➕ 5", callback_data=f"cart:add:5:{item_id}:{key}:{sub_suffix}"),
+        ],
+        [
             InlineKeyboardButton(text="➖ 1", callback_data=f"cart:dec:{item_id}:{key}:{sub_suffix}"),
             InlineKeyboardButton(text=f"{qty} шт.", callback_data="cart:noop"),
-            InlineKeyboardButton(text="➕ 1", callback_data=f"cart:inc:{item_id}:{key}:{sub_suffix}"),
+            InlineKeyboardButton(text="🗑 Убрать", callback_data=f"cart:rem:{item_id}:{key}:{sub_suffix}"),
         ],
         [InlineKeyboardButton(text="🛒 Перейти в корзину", callback_data="cart:view")],
         [InlineKeyboardButton(text="⬅️ Назад к списку", callback_data=back_cb)],
@@ -194,12 +228,43 @@ async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
     data = await state.get_data()
     cart: dict[str, int] = dict(data.get("cart", {}))
 
-    if action in ("inc", "dec"):
+    if action == "add":
+        delta = int(parts[2])
+        item_id_str, key, sub_suffix = parts[3], parts[4], parts[5]
+        cur_qty = int(cart.get(item_id_str, 0))
+
+        if cur_qty >= MAX_CART_ITEM_QTY:
+            await callback.answer(
+                f"Максимум {MAX_CART_ITEM_QTY} шт. одного товара за заказ",
+                show_alert=True,
+            )
+            return
+
+        item_exists = await db.get_shop_item(int(item_id_str))
+        if not item_exists:
+            cart.pop(item_id_str, None)
+            await state.update_data(cart=cart)
+            await callback.answer("Этот товар больше не продаётся", show_alert=True)
+            return
+
+        new_qty = min(MAX_CART_ITEM_QTY, cur_qty + delta)
+        cart[item_id_str] = new_qty
+        await state.update_data(cart=cart)
+
+        fake_cb = callback.model_copy(update={"data": f"item_view:{item_id_str}:{key}:{sub_suffix}"})
+        await view_shop_item(fake_cb, db, state)
+        return
+
+    if action in ("inc", "dec", "rem"):
         item_id_str, key, sub_suffix = parts[2], parts[3], parts[4]
         cur_qty = int(cart.get(item_id_str, 0))
+
         if action == "inc":
             if cur_qty >= MAX_CART_ITEM_QTY:
-                await callback.answer(f"Максимум {MAX_CART_ITEM_QTY} шт. одного товара за заказ", show_alert=True)
+                await callback.answer(
+                    f"Максимум {MAX_CART_ITEM_QTY} шт. одного товара за заказ",
+                    show_alert=True,
+                )
                 return
             item_exists = await db.get_shop_item(int(item_id_str))
             if not item_exists:
@@ -208,7 +273,7 @@ async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
                 await callback.answer("Этот товар больше не продаётся", show_alert=True)
                 return
             cart[item_id_str] = cur_qty + 1
-        elif cur_qty > 1:
+        elif action == "dec" and cur_qty > 1:
             cart[item_id_str] = cur_qty - 1
         else:
             cart.pop(item_id_str, None)
@@ -242,7 +307,9 @@ async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
             item = await db.get_shop_item(int(str_id))
             if not item:
                 continue
-            q = int(qty)
+            q = min(MAX_CART_ITEM_QTY, int(qty))
+            if q <= 0:
+                continue
             subtotal = int(item["price"]) * q
             total_sum += subtotal
             valid_cart[str_id] = q
@@ -269,17 +336,18 @@ async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
         await safe_render_menu(callback, "\n".join(lines), kb)
         if action == "view":
             await callback.answer()
+
 # ==========================================
-# 1.1 ОФОРМЛЕНИЕ ЗАКАЗА (АВТО-ПОЗИЦИЯ И РУЧНЫЕ X Z)
+# 1.1 ОФОРМЛЕНИЕ ЗАКАЗА (ТОЛЬКО РУЧНЫЕ КООРДИНАТЫ X Z)
 # ==========================================
 
-async def _check_and_render_checkout_position(
-    callback: CallbackQuery,
-    db,
-    nitrado_api,
-    state: FSMContext,
-) -> None:
-    """Проверяет актуальную 3D-позицию игрока в .ADM логе и выводит экран подтверждения заказа."""
+@router.callback_query(F.data.in_({"checkout:start", "checkout:manual"}))
+async def checkout_manual_start(callback: CallbackQuery, db, nitrado_api, terrain_map, state: FSMContext):
+    allowed, block_reason = await _check_shop_orders_allowed(db, nitrado_api)
+    if not allowed:
+        await callback.answer(block_reason, show_alert=True)
+        return
+
     data = await state.get_data()
     cart: dict[str, int] = data.get("cart", {})
     if not cart:
@@ -297,8 +365,10 @@ async def _check_and_render_checkout_position(
     for str_id, qty in cart.items():
         item = await db.get_shop_item(int(str_id))
         if item:
-            total_sum += int(item["price"]) * int(qty)
-            valid_items_count += 1
+            q = min(MAX_CART_ITEM_QTY, int(qty))
+            if q > 0:
+                total_sum += int(item["price"]) * q
+                valid_items_count += 1
 
     if valid_items_count == 0:
         await state.update_data(cart={})
@@ -313,94 +383,18 @@ async def _check_and_render_checkout_position(
         )
         return
 
-    game_nick = str(user["game_nick"] or "").strip()
-    player_id = str(user["player_id"] or "").strip() if "player_id" in user.keys() and user["player_id"] else None
-
-    pos_info = await nitrado_api.get_player_live_position(
-        game_nick=game_nick,
-        player_id=player_id,
-        max_age_seconds=POSITION_MAX_AGE_SECONDS,
-    )
-
-    if not pos_info or not pos_info.get("is_fresh"):
-        reason = (pos_info or {}).get("reason") or (
-            "Вы не найдены онлайн на сервере или ваши координаты ещё не записались в лог."
-        )
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔄 Обновить мою позицию", callback_data="checkout:refresh")],
-            [InlineKeyboardButton(text="🧭 Указать координаты X Z вручную", callback_data="checkout:manual")],
-            [InlineKeyboardButton(text="⬅️ Вернуться в корзину", callback_data="cart:view")],
-        ])
-        text = (
-            f"📡 <b>Определение точки доставки ({total_sum} 🪙)</b>\n\n"
-            f"👤 Игрок: <b>{html.escape(game_nick)}</b>\n"
-            f"⚠️ <b>Авто-позиция:</b> {html.escape(reason)}\n\n"
-            "Вы можете зайти в игру, выйти на ровное место и нажать <b>«Обновить мою позицию»</b>, "
-            "либо ввести координаты <b>X Z</b> с карты вручную."
-        )
-        await state.set_state(CheckoutOrder.confirm_position)
-        await safe_render_menu(callback, text, kb)
-        await callback.answer()
-        return
-
-    x = float(pos_info["x"])
-    y_height = float(pos_info["y_height"])
-    z = float(pos_info["z"])
-    age_sec = int(pos_info.get("age_seconds", 0))
-    adm_time = html.escape(str(pos_info.get("adm_time", "")))
-
-    await state.update_data(
-        checkout_pos={
-            "source": "live",
-            "x": x,
-            "y_height": y_height,
-            "z": z,
-            "adm_time": adm_time,
-        }
-    )
-    await state.set_state(CheckoutOrder.confirm_position)
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✅ Подтвердить и заказать сюда", callback_data="checkout:confirm")],
-        [InlineKeyboardButton(text="🔄 Обновить позицию", callback_data="checkout:refresh")],
-        [InlineKeyboardButton(text="🧭 Указать координаты X Z вручную", callback_data="checkout:manual")],
-        [InlineKeyboardButton(text="⬅️ Вернуться в корзину", callback_data="cart:view")],
-    ])
-    text = (
-        f"📍 <b>Подтверждение точки доставки ({total_sum} 🪙)</b>\n\n"
-        f"👤 Игрок: <b>{html.escape(game_nick)}</b> (🟢 Онлайн)\n"
-        f"🗺 Координаты: <code>X={round(x, 1)} / Z={round(z, 1)}</code>\n"
-        f"⛰ Высота поверхности: <code>{round(y_height, 2)} м</code>\n"
-        f"🕒 Актуальность: <b>{age_sec} сек. назад</b> (лог <code>{adm_time}</code>)\n\n"
-        "⚠️ <i>Убедитесь, что стоите на открытом ровном месте (не внутри дома, камня или воды).</i>"
-    )
-    await safe_render_menu(callback, text, kb)
-    await callback.answer()
-@router.callback_query(F.data.in_({"checkout:start", "checkout:refresh"}))
-async def checkout_start_or_refresh(callback: CallbackQuery, db, nitrado_api, state: FSMContext):
-    await _check_and_render_checkout_position(callback, db, nitrado_api, state)
-
-
-@router.callback_query(F.data == "checkout:manual")
-async def checkout_manual_start(callback: CallbackQuery, terrain_map, state: FSMContext):
     if not terrain_map or not terrain_map.is_loaded:
-        await callback.answer("Карта высот не загружена на сервере. Используйте авто-позицию.", show_alert=True)
-        return
-
-    data = await state.get_data()
-    if not data.get("cart"):
-        await state.set_state(None)
-        await callback.answer("Корзина пуста!", show_alert=True)
+        await callback.answer("Карта высот временно недоступна на сервере.", show_alert=True)
         return
 
     await state.set_state(CheckoutOrder.enter_manual_coords)
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📡 Определить по персонажу в игре", callback_data="checkout:refresh")],
         [InlineKeyboardButton(text="⬅️ Вернуться в корзину", callback_data="cart:view")],
     ])
     await safe_render_menu(
         callback,
-        "🧭 <b>Ввод координат доставки (X и Z)</b>\n\n"
+        f"🧭 <b>Ввод координат доставки (X и Z)</b>\n"
+        f"💰 Сумма заказа: <b>{total_sum} 🪙</b>\n\n"
         "Отправьте сообщением координаты точки на карте Черноруси через пробел (например: <code>7520 5410</code> или <code>4512.5 10240.0</code>).\n\n"
         "⚠️ <b>Важно:</b> указывайте только открытую ровную поверхность (поляну, дорогу, двор). "
         "Не указывайте координаты внутри многоэтажных зданий, на мостах или в воде.",
@@ -410,11 +404,17 @@ async def checkout_manual_start(callback: CallbackQuery, terrain_map, state: FSM
 
 
 @router.message(CheckoutOrder.enter_manual_coords)
-async def checkout_manual_receive(message: Message, db, terrain_map, state: FSMContext):
+async def checkout_manual_receive(message: Message, db, nitrado_api, terrain_map, state: FSMContext):
     raw = (message.text or "").strip()
     if raw.lower() == "/cancel":
         await state.set_state(None)
         await message.answer("❌ Оформление заказа отменено.")
+        return
+
+    allowed, block_reason = await _check_shop_orders_allowed(db, nitrado_api)
+    if not allowed:
+        await state.set_state(None)
+        await message.answer(block_reason)
         return
 
     match = COORDS_INPUT_RE.match(raw)
@@ -436,7 +436,7 @@ async def checkout_manual_receive(message: Message, db, terrain_map, state: FSMC
 
     if not terrain_map or not terrain_map.is_loaded:
         await state.set_state(None)
-        await message.answer("❌ Карта высот временно недоступна. Попробуйте оформить заказ по позиции персонажа.")
+        await message.answer("❌ Карта высот временно недоступна. Попробуйте оформить заказ позже.")
         return
 
     y_height = terrain_map.get_height(x, z)
@@ -466,11 +466,12 @@ async def checkout_manual_receive(message: Message, db, terrain_map, state: FSMC
     for str_id, qty in cart.items():
         item = await db.get_shop_item(int(str_id))
         if item:
-            total_sum += int(item["price"]) * int(qty)
+            q = min(MAX_CART_ITEM_QTY, int(qty))
+            if q > 0:
+                total_sum += int(item["price"]) * q
 
     await state.update_data(
         checkout_pos={
-            "source": "manual",
             "x": round(x, 2),
             "y_height": round(y_height, 3),
             "z": round(z, 2),
@@ -492,6 +493,8 @@ async def checkout_manual_receive(message: Message, db, terrain_map, state: FSMC
         reply_markup=kb,
         parse_mode="HTML",
     )
+
+
 @router.callback_query(CheckoutOrder.confirm_position, F.data == "checkout:confirm")
 async def checkout_confirm_order(callback: CallbackQuery, db, nitrado_api, terrain_map, state: FSMContext):
     lock = _checkout_locks.setdefault(callback.from_user.id, asyncio.Lock())
@@ -500,6 +503,12 @@ async def checkout_confirm_order(callback: CallbackQuery, db, nitrado_api, terra
         return
 
     async with lock:
+        allowed, block_reason = await _check_shop_orders_allowed(db, nitrado_api)
+        if not allowed:
+            await state.set_state(None)
+            await callback.answer(block_reason, show_alert=True)
+            return
+
         user = await db.get_user(callback.from_user.id)
         if not user:
             await state.set_state(None)
@@ -514,44 +523,9 @@ async def checkout_confirm_order(callback: CallbackQuery, db, nitrado_api, terra
             await callback.answer("Данные заказа устарели. Откройте корзину заново.", show_alert=True)
             return
 
-        source = saved_pos.get("source", "live")
-        used_terrain_map = None
-
-        if source == "manual":
-            x = float(saved_pos["x"])
-            y_height = float(saved_pos["y_height"])
-            z = float(saved_pos["z"])
-            used_terrain_map = terrain_map
-        else:
-            game_nick = str(user["game_nick"] or "").strip()
-            player_id = str(user["player_id"] or "").strip() if "player_id" in user.keys() and user["player_id"] else None
-            live_pos = await nitrado_api.get_player_live_position(
-                game_nick=game_nick,
-                player_id=player_id,
-                max_age_seconds=POSITION_MAX_AGE_SECONDS,
-            )
-            if not live_pos or not live_pos.get("is_fresh"):
-                await callback.answer(
-                    "Координаты устарели или вы вышли с сервера. Нажмите «Обновить позицию».",
-                    show_alert=True,
-                )
-                await _check_and_render_checkout_position(callback, db, nitrado_api, state)
-                return
-
-            live_x = float(live_pos["x"])
-            live_z = float(live_pos["z"])
-            drift = math.hypot(live_x - float(saved_pos["x"]), live_z - float(saved_pos["z"]))
-            if drift > MAX_CONFIRM_DRIFT_METERS:
-                await callback.answer(
-                    f"Вы переместились на {round(drift)} м. Подтвердите новую позицию.",
-                    show_alert=True,
-                )
-                await _check_and_render_checkout_position(callback, db, nitrado_api, state)
-                return
-
-            x = float(saved_pos["x"])
-            y_height = float(saved_pos["y_height"])
-            z = float(saved_pos["z"])
+        x = float(saved_pos["x"])
+        y_height = float(saved_pos["y_height"])
+        z = float(saved_pos["z"])
 
         order_items = []
         summary_parts = []
@@ -560,7 +534,9 @@ async def checkout_confirm_order(callback: CallbackQuery, db, nitrado_api, terra
             item = await db.get_shop_item(int(str_id))
             if not item:
                 continue
-            q = int(qty)
+            q = min(MAX_CART_ITEM_QTY, int(qty))
+            if q <= 0:
+                continue
             p = int(item["price"])
             total_sum += p * q
             summary_parts.append(f"{item['display_name']} x{q}")
@@ -616,7 +592,7 @@ async def checkout_confirm_order(callback: CallbackQuery, db, nitrado_api, terra
                 y_height=y_height,
                 z=z,
                 radius=4.0,
-                terrain_map=used_terrain_map,
+                terrain_map=terrain_map,
             )
         except Exception:
             logger.exception("Сбой записи заказа на Nitrado для пользователя %s", user["id"])
@@ -727,8 +703,6 @@ async def transfer_start(callback: CallbackQuery, state: FSMContext):
         parse_mode="HTML",
     )
     await callback.answer()
-
-
 @router.message(Transfer.nick)
 async def transfer_nick(message: Message, db, state: FSMContext):
     raw = (message.text or "").strip()
