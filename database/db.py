@@ -240,6 +240,7 @@ CREATE INDEX IF NOT EXISTS idx_shop_orders_status ON shop_orders(status);
 CREATE INDEX IF NOT EXISTS idx_hotzone_events_status ON hotzone_events(status);
 CREATE INDEX IF NOT EXISTS idx_pending_reg_short_id ON pending_registrations(short_id);
 """
+
 class Database:
     def __init__(self, path: str):
         self.path = path
@@ -352,6 +353,7 @@ class Database:
         zone_cols = await _get_columns("autoban_zones")
         if "reason" not in zone_cols:
             await db.execute("ALTER TABLE autoban_zones ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
+
     async def execute(self, query: str, params: tuple = ()) -> int:
         async with self.connect() as db:
             cursor = await db.execute(query, params)
@@ -386,15 +388,11 @@ class Database:
         rows = await self.fetchall("SELECT key, value FROM settings WHERE key LIKE 'eco_%'")
         for r in rows:
             k = str(r["key"])
-            if k in cfg:
-                try:
-                    cfg[k] = int(r["value"])
-                except (TypeError, ValueError):
-                    pass
+            try:
+                cfg[k] = int(r["value"])
+            except (TypeError, ValueError):
+                pass
         return cfg
-
-    async def update_economy_setting(self, key: str, value: int) -> None:
-        await self.set_setting(key, str(int(value)))
 
     async def get_hotzone_hours(self) -> list[int]:
         raw = await self.get_setting("hotzone_prime_hours")
@@ -555,6 +553,7 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
     # ==================== ЭКОНОМИКА И ТРАНЗАКЦИИ ====================
 
     async def claim_daily_bonus(self, telegram_id: int) -> tuple[bool, str]:
@@ -587,12 +586,15 @@ class Database:
                     (user["id"], bonus),
                 )
                 await db.commit()
-                return True, f"Ежедневный бонус +{bonus} 🪙 начислен!"
+                return True, f"✅ Вы получили ежедневный бонус: +{bonus} 🪙!"
             except Exception:
                 await db.rollback()
                 raise
 
-    async def transfer(self, sender_db_id: int, target_nick: str, amount: int) -> tuple[bool, str]:
+    async def transfer(
+        self, sender_db_id: int, target_nick: str, amount: int
+    ) -> tuple[bool, str]:
+        amount = int(amount)
         if amount <= 0:
             return False, "Сумма перевода должна быть больше 0."
 
@@ -630,6 +632,35 @@ class Database:
                 )
                 await db.commit()
                 return True, f"✅ Переведено {amount} 🪙 игроку {receiver['game_nick']}."
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def adjust_user_balance(self, user_id: int, delta: int, kind: str = "admin_adjust") -> int:
+        """Изменяет баланс пользователя на delta (может быть отрицательным) и возвращает новый баланс."""
+        delta = int(delta)
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await db.execute("SELECT balance FROM users WHERE id = ?", (user_id,))
+                row = await cur.fetchone()
+                if not row:
+                    await db.rollback()
+                    return 0
+                new_bal = int(row["balance"] or 0) + delta
+                await db.execute("UPDATE users SET balance = ? WHERE id = ?", (new_bal, user_id))
+                if delta > 0:
+                    await db.execute(
+                        "INSERT INTO transactions (sender_id, receiver_id, amount, kind) VALUES (NULL, ?, ?, ?)",
+                        (user_id, delta, kind),
+                    )
+                elif delta < 0:
+                    await db.execute(
+                        "INSERT INTO transactions (sender_id, receiver_id, amount, kind) VALUES (?, NULL, ?, ?)",
+                        (user_id, abs(delta), kind),
+                    )
+                await db.commit()
+                return new_bal
             except Exception:
                 await db.rollback()
                 raise
@@ -784,7 +815,7 @@ class Database:
                 )
                 if gain > 0:
                     await db.execute(
-                        "INSERT INTO transactions (sender_id, receiver_id, amount, kind) VALUES (NULL, ?, ?, 'pvp_kill_reward')",
+                        "INSERT INTO transactions (sender_id, receiver_id, amount, kind) VALUES (NULL, ?, ?, 'pvp_kill')",
                         (uid, gain),
                     )
                 await db.commit()
@@ -797,9 +828,9 @@ class Database:
         self,
         killer_nick: str,
         victim_nick: str,
-        weapon: str = "",
-        distance: float = 0.0,
-        is_headshot: bool = False,
+        weapon: str,
+        distance: float,
+        is_headshot: bool,
     ) -> None:
         """Записывает PvP-убийство в историю и обновляет статистику игроков."""
         clean_killer = killer_nick.strip()
@@ -851,6 +882,12 @@ class Database:
 
     async def get_shop_category_by_id(self, cat_id: int) -> aiosqlite.Row | None:
         return await self.fetchone("SELECT * FROM shop_categories WHERE id = ?", (cat_id,))
+
+    async def get_shop_category_by_slug(self, slug: str) -> aiosqlite.Row | None:
+        return await self.fetchone(
+            "SELECT * FROM shop_categories WHERE slug = ? COLLATE NOCASE",
+            (slug.strip(),),
+        )
 
     async def add_shop_category(self, title: str, slug: str | None = None) -> int:
         clean_title = title.strip()
@@ -951,7 +988,6 @@ class Database:
     async def delete_subcategory(self, sub_id: int) -> None:
         """Удаляет подкатегорию; товары из неё остаются в корне категории (subcategory_id = NULL)."""
         await self.execute("DELETE FROM shop_subcategories WHERE id = ?", (sub_id,))
-
     async def get_shop_items(self, category: str, subcategory_id: int | None = None) -> list[aiosqlite.Row]:
         if subcategory_id is None:
             return await self.fetchall(
@@ -991,7 +1027,14 @@ class Database:
         return await self.execute(
             """INSERT INTO shop_items (category, subcategory_id, display_name, game_classname, price, photo_file_id)
                VALUES (?, ?, ?, ?, ?, ?)""",
-            (category.strip(), subcategory_id, display_name.strip(), game_classname.strip(), int(price), photo_file_id),
+            (
+                category.strip(),
+                subcategory_id,
+                display_name.strip(),
+                game_classname.strip(),
+                max(0, int(price)),
+                photo_file_id,
+            ),
         )
 
     async def duplicate_shop_item(self, item_id: int) -> int | None:
@@ -1200,6 +1243,7 @@ class Database:
                 if not user:
                     await db.rollback()
                     return False, "Пользователь не найден.", None
+
                 if user["group_id"]:
                     await db.rollback()
                     return False, "Вы уже состоите в группировке.", None
@@ -1332,7 +1376,6 @@ class Database:
                 await db.rollback()
                 raise
         return msg_id, has_photo
-
     async def get_group_alarm(self, group_id: int) -> aiosqlite.Row | None:
         return await self.fetchone("SELECT * FROM group_alarms WHERE group_id = ?", (group_id,))
 
@@ -1464,7 +1507,6 @@ class Database:
 
     async def delete_group_alarm(self, group_id: int) -> None:
         await self.execute("DELETE FROM group_alarms WHERE group_id = ?", (group_id,))
-
     # ==================== ЗОНЫ ГЕО-АВТОБАНА ====================
 
     async def get_autoban_zones(self, kind: str | None = None) -> list[aiosqlite.Row]:
@@ -1588,6 +1630,8 @@ class Database:
                 await db.rollback()
                 raise
 
+        if not event_id:
+            return None
         return await self.fetchone(
             """SELECT e.*, p.name, p.x, p.z, p.radius
                FROM hotzone_events e
@@ -1616,4 +1660,3 @@ class Database:
         await self.execute(
             "UPDATE hotzone_events SET status = 'finished' WHERE status IN ('announced', 'active')"
         )
-
