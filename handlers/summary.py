@@ -66,12 +66,32 @@ async def online(callback: CallbackQuery, nitrado_api):
         text=f"🟢 <b>Онлайн: {count}</b>\n\n{text}",
         markup=_back_to_summary_markup(),
     )
+
+
 @router.callback_query(F.data == "summary:groups")
 async def group_leaders(callback: CallbackQuery, db):
     rows = await db.fetchall(
-        """SELECT g.name, g.tag, u.game_nick, u.kills
-           FROM groups g JOIN users u ON u.id = g.leader_id
-           ORDER BY u.kills DESC LIMIT 10"""
+        """
+        WITH kills_agg AS (
+            SELECT LOWER(TRIM(killer_nick)) AS nick_key,
+                   COUNT(*) AS kills
+            FROM pvp_kills
+            WHERE killer_nick IS NOT NULL
+              AND victim_nick IS NOT NULL
+              AND LOWER(TRIM(killer_nick)) != LOWER(TRIM(victim_nick))
+              AND LOWER(TRIM(killer_nick)) != '__legacy_killer__'
+            GROUP BY LOWER(TRIM(killer_nick))
+        )
+        SELECT g.name,
+               g.tag,
+               u.game_nick,
+               COALESCE(k.kills, u.kills, 0) AS kills
+        FROM groups g
+        JOIN users u ON u.id = g.leader_id
+        LEFT JOIN kills_agg k ON k.nick_key = LOWER(TRIM(u.game_nick))
+        ORDER BY kills DESC, g.name ASC
+        LIMIT 10
+        """
     )
     lines = [
         f"• <b>{html.escape(str(r['name']))} [{html.escape(str(r['tag']))}]</b> — "
@@ -83,14 +103,28 @@ async def group_leaders(callback: CallbackQuery, db):
         text="🏆 <b>Лидеры группировок:</b>\n" + ("\n".join(lines) or "<i>Данных пока нет.</i>"),
         markup=_back_to_summary_markup(),
     )
-
-
 @router.callback_query(F.data == "summary:kills")
 async def kill_leaders(callback: CallbackQuery, db):
     rows = await db.fetchall(
-        "SELECT game_nick, kills FROM users ORDER BY kills DESC LIMIT 10"
+        """
+        SELECT MIN(TRIM(killer_nick)) AS game_nick,
+               COUNT(*) AS kills
+        FROM pvp_kills
+        WHERE killer_nick IS NOT NULL
+          AND victim_nick IS NOT NULL
+          AND LOWER(TRIM(killer_nick)) != LOWER(TRIM(victim_nick))
+          AND LOWER(TRIM(killer_nick)) != '__legacy_killer__'
+        GROUP BY LOWER(TRIM(killer_nick))
+        HAVING COUNT(*) > 0
+        ORDER BY kills DESC, game_nick ASC
+        LIMIT 10
+        """
     )
-    lines = [f"• <code>{html.escape(str(r['game_nick']))}</code> — <b>{r['kills']}</b>" for r in rows]
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = [
+        f"{medals.get(idx, f'{idx}.')} <code>{html.escape(str(r['game_nick']))}</code> — <b>{r['kills']}</b>"
+        for idx, r in enumerate(rows, start=1)
+    ]
     await _safe_edit_or_answer(
         callback,
         text="🔪 <b>Топ игроков по убийствам:</b>\n" + ("\n".join(lines) or "<i>Данных пока нет.</i>"),
