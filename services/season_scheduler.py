@@ -68,6 +68,8 @@ DEFAULT_SEASON_PRESETS: dict[str, dict[str, Any]] = {
         "christmas_events": True,
     },
 }
+
+
 def compute_next_monday_ts(now_msk: datetime | None = None, switch_hour: int = 6) -> int:
     """Вычисляет Unix timestamp ближайшего понедельника в заданный час по МСК."""
     current = now_msk or datetime.now(MSK)
@@ -153,6 +155,8 @@ async def apply_season_and_notify(
     """Применяет выбранный сезон на сервере, при необходимости делает рестарт и оповещает игроков."""
     meta = SEASON_META.get(target_season, SEASON_META["summer"])
     preset = dict(cfg["presets"].get(target_season, DEFAULT_SEASON_PRESETS[target_season]))
+    is_winter = target_season == "winter"
+    preset["is_winter"] = is_winter
 
     ok, details = await nitrado.apply_season_settings(preset)
     now_msk = datetime.now(MSK)
@@ -177,12 +181,13 @@ async def apply_season_and_notify(
                 restart_note = "\n⚠️ Конфиги записаны, но не удалось автоматически перезапустить сервер."
 
         if admin_chat_id:
+            precip_admin_label = "Снег" if is_winter else "Осадки"
             try:
                 await bot.send_message(
                     admin_chat_id,
                     f"{meta['emoji']} <b>Сезон изменён на: {meta['name']}</b>\n"
                     f"• Температура: <code>{preset['temp_c']:+d}°C</code> (дата: <code>{preset['server_date']}</code>)\n"
-                    f"• Осадки: <code>{preset['rain_chance']}%</code> | Туман: <code>{preset['fog_density']}%</code> | Ветер: <code>{preset['wind_max']} м/с</code>\n"
+                    f"• {precip_admin_label}: <code>{preset['rain_chance']}%</code> | Туман: <code>{preset['fog_density']}%</code> | Ветер: <code>{preset['wind_max']} м/с</code>\n"
                     f"• Ночь: <code>{'Тёмная (реализм)' if preset['night_darkness'] else 'Светлая'}</code> (x{preset['night_accel']})\n"
                     f"• {details}{restart_note}",
                     parse_mode="HTML",
@@ -197,12 +202,17 @@ async def apply_season_and_notify(
                 if preset.get("christmas_events")
                 else ""
             )
+            precip_pub_line = (
+                f"❄️ <b>Вероятность снега:</b> <code>{preset['rain_chance']}%</code>\n"
+                if is_winter
+                else f"🌧 <b>Вероятность осадков:</b> <code>{preset['rain_chance']}%</code>\n"
+            )
             next_key = get_next_season_key(target_season)
             next_meta = SEASON_META[next_key]
             pub_text = (
                 f"{meta['emoji']} <b>На сервере наступил новый сезон — {meta['name'].upper()}!</b>\n\n"
                 f"🌡 <b>Температура воздуха:</b> около <code>{preset['temp_c']:+d}°C</code>\n"
-                f"🌧 <b>Вероятность осадков:</b> <code>{preset['rain_chance']}%</code>\n"
+                f"{precip_pub_line}"
                 f"🌑 <b>Ночи:</b> {'тёмные (берите ПНВ и фонарики)' if preset['night_darkness'] else 'светлые лунные'}"
                 f"{xmas_pub}\n\n"
                 f"📅 <b>Следующий сезон ({next_meta['emoji']} {next_meta['name']}):</b> "
@@ -229,8 +239,6 @@ async def apply_season_and_notify(
                 logger.warning("[SEASON] Не удалось отправить ошибку в admin_chat_id: %s", err)
 
     return ok, details
-
-
 async def start_season_scheduler(
     bot: Bot,
     db: Database,
