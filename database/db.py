@@ -134,6 +134,7 @@ CREATE TABLE IF NOT EXISTS shop_items (
     price INTEGER NOT NULL CHECK(price >= 0),
     photo_file_id TEXT
 );
+
 CREATE TABLE IF NOT EXISTS shop_orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -157,15 +158,22 @@ CREATE TABLE IF NOT EXISTS transactions (
 CREATE TABLE IF NOT EXISTS tickets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    category TEXT NOT NULL DEFAULT 'other',
     status TEXT NOT NULL DEFAULT 'open',
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    admin_card_message_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    closed_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ticket_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
     sender_id INTEGER NOT NULL,
+    sender_role TEXT NOT NULL DEFAULT 'user',
     body TEXT NOT NULL,
+    media_type TEXT,
+    media_file_id TEXT,
     admin_message_id INTEGER,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -239,6 +247,8 @@ CREATE INDEX IF NOT EXISTS idx_pvp_kills_pair ON pvp_kills(killer_nick, victim_n
 CREATE INDEX IF NOT EXISTS idx_shop_orders_status ON shop_orders(status);
 CREATE INDEX IF NOT EXISTS idx_hotzone_events_status ON hotzone_events(status);
 CREATE INDEX IF NOT EXISTS idx_pending_reg_short_id ON pending_registrations(short_id);
+CREATE INDEX IF NOT EXISTS idx_tickets_user_status ON tickets(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_ticket_messages_admin_msg ON ticket_messages(admin_message_id);
 """
 
 class Database:
@@ -354,6 +364,27 @@ class Database:
         if "reason" not in zone_cols:
             await db.execute("ALTER TABLE autoban_zones ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
 
+        # Миграция таблиц поддержки
+        ticket_cols = await _get_columns("tickets")
+        if "category" not in ticket_cols:
+            await db.execute("ALTER TABLE tickets ADD COLUMN category TEXT NOT NULL DEFAULT 'other'")
+        if "admin_card_message_id" not in ticket_cols:
+            await db.execute("ALTER TABLE tickets ADD COLUMN admin_card_message_id INTEGER")
+        if "updated_at" not in ticket_cols:
+            await db.execute("ALTER TABLE tickets ADD COLUMN updated_at TEXT")
+            await db.execute("UPDATE tickets SET updated_at = created_at WHERE updated_at IS NULL")
+        if "closed_at" not in ticket_cols:
+            await db.execute("ALTER TABLE tickets ADD COLUMN closed_at TEXT")
+
+        tmsg_cols = await _get_columns("ticket_messages")
+        if "sender_role" not in tmsg_cols:
+            await db.execute("ALTER TABLE ticket_messages ADD COLUMN sender_role TEXT NOT NULL DEFAULT 'user'")
+        if "media_type" not in tmsg_cols:
+            await db.execute("ALTER TABLE ticket_messages ADD COLUMN media_type TEXT")
+        if "media_file_id" not in tmsg_cols:
+            await db.execute("ALTER TABLE ticket_messages ADD COLUMN media_file_id TEXT")
+
+
     async def execute(self, query: str, params: tuple = ()) -> int:
         async with self.connect() as db:
             cursor = await db.execute(query, params)
@@ -412,6 +443,8 @@ class Database:
         if not clean:
             clean = [19]
         await self.set_setting("hotzone_prime_hours", ",".join(str(h) for h in clean))
+
+
     # ==================== ПОЛЬЗОВАТЕЛИ И КЭШ РЕГИСТРАЦИИ ====================
 
     async def get_user(self, telegram_id: int) -> aiosqlite.Row | None:
@@ -553,6 +586,8 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
+
 
     # ==================== ЭКОНОМИКА И ТРАНЗАКЦИИ ====================
 
@@ -697,6 +732,7 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
     # ==================== PVP-ЭКОНОМИКА И СТАТИСТИКА ====================
 
     async def get_player_rank_and_streak(self, game_nick: str) -> tuple[int | None, int]:
@@ -1093,24 +1129,42 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
-
     # ==================== ПОДДЕРЖКА (ТИКЕТЫ) ====================
 
-    async def create_ticket(self, user_id: int, body: str) -> int:
+    async def get_open_ticket_by_user(self, user_id: int) -> aiosqlite.Row | None:
+        """Возвращает активный (открытый) тикет игрока, если он есть."""
+        return await self.fetchone(
+            "SELECT * FROM tickets WHERE user_id = ? AND status = 'open' ORDER BY id DESC LIMIT 1",
+            (user_id,),
+        )
+
+    async def create_ticket(
+        self,
+        user_id: int,
+        body: str,
+        category: str = "other",
+        media_type: str | None = None,
+        media_file_id: str | None = None,
+    ) -> tuple[int, int]:
+        """Создаёт тикет и первое сообщение игрока. Возвращает (ticket_id, msg_row_id)."""
         async with self.connect() as db:
             await db.execute("BEGIN IMMEDIATE")
             try:
                 cur = await db.execute(
-                    "INSERT INTO tickets (user_id, status) VALUES (?, 'open')",
-                    (user_id,),
+                    """INSERT INTO tickets (user_id, category, status, created_at, updated_at)
+                       VALUES (?, ?, 'open', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
+                    (user_id, category.strip() or "other"),
                 )
                 ticket_id = int(cur.lastrowid or 0)
-                await db.execute(
-                    "INSERT INTO ticket_messages (ticket_id, sender_id, body) VALUES (?, ?, ?)",
-                    (ticket_id, user_id, body),
+                cur_m = await db.execute(
+                    """INSERT INTO ticket_messages (
+                           ticket_id, sender_id, sender_role, body, media_type, media_file_id
+                       ) VALUES (?, ?, 'user', ?, ?, ?)""",
+                    (ticket_id, user_id, body, media_type, media_file_id),
                 )
+                msg_row_id = int(cur_m.lastrowid or 0)
                 await db.commit()
-                return ticket_id
+                return ticket_id, msg_row_id
             except Exception:
                 await db.rollback()
                 raise
@@ -1121,18 +1175,153 @@ class Database:
         sender_id: int,
         body: str,
         admin_message_id: int | None = None,
+        sender_role: str = "user",
+        media_type: str | None = None,
+        media_file_id: str | None = None,
     ) -> int:
-        return await self.execute(
-            """INSERT INTO ticket_messages (ticket_id, sender_id, body, admin_message_id)
-               VALUES (?, ?, ?, ?)""",
-            (ticket_id, sender_id, body, admin_message_id),
+        """Добавляет сообщение в переписку по тикету и обновляет метку updated_at."""
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                cur = await db.execute(
+                    """INSERT INTO ticket_messages (
+                           ticket_id, sender_id, sender_role, body, media_type, media_file_id, admin_message_id
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        ticket_id,
+                        sender_id,
+                        sender_role,
+                        body,
+                        media_type,
+                        media_file_id,
+                        admin_message_id,
+                    ),
+                )
+                msg_id = int(cur.lastrowid or 0)
+                await db.execute(
+                    "UPDATE tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+                    (ticket_id,),
+                )
+                await db.commit()
+                return msg_id
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def set_ticket_card_message_id(
+        self,
+        ticket_id: int,
+        admin_card_message_id: int,
+        first_msg_row_id: int | None = None,
+    ) -> None:
+        """Привязывает ID сообщения карточки в админ-чате к тикету и первому сообщению."""
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE tickets SET admin_card_message_id = ? WHERE id = ?",
+                (admin_card_message_id, ticket_id),
+            )
+            if first_msg_row_id:
+                await db.execute(
+                    "UPDATE ticket_messages SET admin_message_id = ? WHERE id = ?",
+                    (admin_card_message_id, first_msg_row_id),
+                )
+            await db.commit()
+
+    async def set_ticket_message_admin_id(self, msg_row_id: int, admin_message_id: int) -> None:
+        await self.execute(
+            "UPDATE ticket_messages SET admin_message_id = ? WHERE id = ?",
+            (admin_message_id, msg_row_id),
         )
 
     async def get_ticket(self, ticket_id: int) -> aiosqlite.Row | None:
         return await self.fetchone("SELECT * FROM tickets WHERE id = ?", (ticket_id,))
 
+    async def get_ticket_by_admin_message(self, admin_message_id: int) -> aiosqlite.Row | None:
+        """Находит тикет по ID карточки или любого реплая в админ-чате."""
+        row = await self.fetchone(
+            "SELECT * FROM tickets WHERE admin_card_message_id = ? LIMIT 1",
+            (admin_message_id,),
+        )
+        if row:
+            return row
+        return await self.fetchone(
+            """SELECT t.*
+               FROM ticket_messages tm
+               JOIN tickets t ON t.id = tm.ticket_id
+               WHERE tm.admin_message_id = ?
+               ORDER BY tm.id DESC LIMIT 1""",
+            (admin_message_id,),
+        )
+
+    async def get_ticket_messages(self, ticket_id: int) -> list[aiosqlite.Row]:
+        """Возвращает всю историю сообщений по тикету."""
+        return await self.fetchall(
+            """SELECT tm.*, u.game_nick AS sender_nick
+               FROM ticket_messages tm
+               LEFT JOIN users u ON u.id = tm.sender_id
+               WHERE tm.ticket_id = ?
+               ORDER BY tm.id ASC""",
+            (ticket_id,),
+        )
+
     async def close_ticket(self, ticket_id: int) -> None:
-        await self.execute("UPDATE tickets SET status = 'closed' WHERE id = ?", (ticket_id,))
+        await self.execute(
+            """UPDATE tickets
+               SET status = 'closed',
+                   closed_at = CURRENT_TIMESTAMP,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = ?""",
+            (ticket_id,),
+        )
+
+    async def reopen_ticket(self, ticket_id: int) -> None:
+        await self.execute(
+            """UPDATE tickets
+               SET status = 'open',
+                   closed_at = NULL,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = ?""",
+            (ticket_id,),
+        )
+
+    async def get_player_support_context(self, user_id: int) -> dict:
+        """Собирает досье игрока для отображения в админ-карточке тикета."""
+        user = await self.fetchone(
+            """SELECT u.*, g.name AS group_name, g.tag AS group_tag
+               FROM users u
+               LEFT JOIN groups g ON g.id = u.group_id
+               WHERE u.id = ?""",
+            (user_id,),
+        )
+        if not user:
+            return {}
+
+        nick = str(user["game_nick"])
+        recent_pvp = await self.fetchall(
+            """SELECT killer_nick, victim_nick, weapon, distance, created_at
+               FROM pvp_kills
+               WHERE killer_nick = ? COLLATE NOCASE OR victim_nick = ? COLLATE NOCASE
+               ORDER BY id DESC LIMIT 5""",
+            (nick, nick),
+        )
+        recent_orders = await self.fetchall(
+            """SELECT id, items_summary, status, created_at
+               FROM shop_orders
+               WHERE user_id = ?
+               ORDER BY id DESC LIMIT 3""",
+            (user_id,),
+        )
+        warn = await self.fetchone(
+            "SELECT zone_name, reason, expires_at FROM autoban_logout_warnings WHERE game_nick = ? COLLATE NOCASE",
+            (nick,),
+        )
+
+        return {
+            "user": dict(user),
+            "recent_pvp": [dict(r) for r in recent_pvp],
+            "recent_orders": [dict(r) for r in recent_orders],
+            "logout_warning": dict(warn) if warn else None,
+        }
 
     # ==================== ГРУППИРОВКИ, ФЛАГИ И СИГНАЛИЗАЦИЯ ====================
 
@@ -1507,6 +1696,7 @@ class Database:
 
     async def delete_group_alarm(self, group_id: int) -> None:
         await self.execute("DELETE FROM group_alarms WHERE group_id = ?", (group_id,))
+
     # ==================== ЗОНЫ ГЕО-АВТОБАНА ====================
 
     async def get_autoban_zones(self, kind: str | None = None) -> list[aiosqlite.Row]:
@@ -1660,3 +1850,5 @@ class Database:
         await self.execute(
             "UPDATE hotzone_events SET status = 'finished' WHERE status IN ('announced', 'active')"
         )
+
+
