@@ -102,9 +102,9 @@ async def process_wallet(message: Message, db, state: FSMContext):
 
 
 @router.message(F.text == MenuBtn.SUPPORT)
-async def process_support(message: Message, state: FSMContext):
+async def process_support(message: Message, db, state: FSMContext):
     await state.set_state(None)
-    await support_start(get_fake_callback(message, "support"), state)
+    await support_start(get_fake_callback(message, "support"), state, db=db)
 
 
 @router.message(F.text == MenuBtn.SUMMARY)
@@ -398,7 +398,6 @@ async def show_menu(callback: CallbackQuery, db, settings, state: FSMContext):
     await state.set_state(None)
     with contextlib.suppress(TelegramBadRequest):
         await callback.message.edit_reply_markup(reply_markup=None)
-
     is_admin = is_user_admin(user, settings, callback.from_user.id)
     await callback.message.answer(
         "Вы вернулись в главное меню.",
