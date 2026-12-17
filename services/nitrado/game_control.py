@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 class NitradoControlMixin(NitradoFTPMixin):
-    """Управление сервером: бан-лист, JSON-спавны магазина, рейд-тайм и вайпы."""
+    """Управление сервером: бан-лист, JSON-спавны магазина, рейд-тайм, вайпы и погода."""
 
     SHOP_JSON_FILENAME = "custom/shop_spawns.json"
 
@@ -91,7 +91,6 @@ class NitradoControlMixin(NitradoFTPMixin):
             if ok:
                 await asyncio.sleep(0.5)
             return ok
-
     # ==================== УПРАВЛЕНИЕ JSON-СПАВНАМИ МАГАЗИНА ====================
 
     @staticmethod
@@ -199,7 +198,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при записи позиций в %s: %s", self.SHOP_JSON_FILENAME, e)
             return False
-
     @staticmethod
     def _clear_json_spawns_sync(host: str, port: int, username: str, password: str) -> bool:
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
@@ -229,6 +227,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при очистке %s: %s", self.SHOP_JSON_FILENAME, e)
             return False
+
     # ==================== УПРАВЛЕНИЕ РЕЙД-ТАЙМОМ (cfggameplay.json) ====================
 
     @staticmethod
@@ -552,7 +551,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         if not ok_clean:
             return False, msg
         return True, f"Полный вайп завершён. {msg} Сервер запускается."
-
     # ==================== УПРАВЛЕНИЕ СЕЗОНАМИ И ПОГОДОЙ ====================
 
     @staticmethod
@@ -563,18 +561,32 @@ class NitradoControlMixin(NitradoFTPMixin):
         fog_max: float,
         rain_chance: int,
         wind_max: float,
+        is_winter: bool = False,
     ) -> str:
         """Генерирует валидный cfgweather.xml для DayZ Chernarus (PS4/PS5) со сбросом кэша погоды (reset="1")."""
         ov_min = max(0.0, min(1.0, round(overcast_min, 2)))
         ov_max = max(ov_min, min(1.0, round(overcast_max, 2)))
         fg_min = max(0.0, min(1.0, round(fog_min, 2)))
         fg_max = max(fg_min, min(1.0, round(fog_max, 2)))
-        r_max = 1.0 if rain_chance > 0 else 0.0
-        # Чем выше rain_chance (0..100%), тем ниже порог облачности для старта дождя
-        rain_threshold = round(max(0.25, min(0.95, 1.0 - (rain_chance / 125.0))), 2)
         w_max = max(1.0, min(20.0, round(float(wind_max), 1)))
         w_min = round(max(0.5, w_max * 0.25), 1)
-        storm_density = 0.8 if rain_chance >= 40 else (0.3 if rain_chance > 0 else 0.0)
+
+        if is_winter:
+            # Только для зимы: дождь и грозы строго выключены, процент идёт в <snowfall>
+            r_current, r_max, r_change, r_thresh = 0.0, 0.0, 0.0, 1.0
+            s_max = 1.0 if rain_chance > 0 else 0.0
+            s_current = round(s_max * 0.3, 2)
+            s_change = s_max
+            s_thresh = round(max(0.25, min(0.95, 1.0 - (rain_chance / 125.0))), 2)
+            storm_density = 0.0
+        else:
+            # Весна, лето, осень — без изменений
+            r_max = 1.0 if rain_chance > 0 else 0.0
+            r_current = round(r_max * 0.3, 2)
+            r_change = 1.0
+            r_thresh = round(max(0.25, min(0.95, 1.0 - (rain_chance / 125.0))), 2)
+            s_current, s_max, s_change, s_thresh = 0.0, 0.0, 0.0, 1.0
+            storm_density = 0.8 if rain_chance >= 40 else (0.3 if rain_chance > 0 else 0.0)
 
         return (
             '<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n'
@@ -592,11 +604,11 @@ class NitradoControlMixin(NitradoFTPMixin):
             '        <changelimits min="0.0" max="0.8" />\n'
             "    </fog>\n"
             "    <rain>\n"
-            f'        <current actual="{round(r_max * 0.3, 2)}" time="120" duration="240" />\n'
+            f'        <current actual="{r_current}" time="120" duration="240" />\n'
             f'        <limits min="0.0" max="{r_max}" />\n'
             '        <timelimits min="300" max="900" />\n'
-            '        <changelimits min="0.0" max="1.0" />\n'
-            f'        <thresholds min="{rain_threshold}" max="1.0" end="120" />\n'
+            f'        <changelimits min="0.0" max="{r_change}" />\n'
+            f'        <thresholds min="{r_thresh}" max="1.0" end="120" />\n'
             "    </rain>\n"
             "    <windMagnitude>\n"
             f'        <current actual="{round((w_min + w_max) / 2, 1)}" time="120" duration="240" />\n'
@@ -611,16 +623,15 @@ class NitradoControlMixin(NitradoFTPMixin):
             '        <changelimits min="-1.0" max="1.0" />\n'
             "    </windDirection>\n"
             "    <snowfall>\n"
-            '        <current actual="0.0" time="0" duration="32768" />\n'
-            '        <limits min="0.0" max="0.0" />\n'
+            f'        <current actual="{s_current}" time="0" duration="32768" />\n'
+            f'        <limits min="0.0" max="{s_max}" />\n'
             '        <timelimits min="300" max="3600" />\n'
-            '        <changelimits min="0.0" max="0.0" />\n'
-            '        <thresholds min="1.0" max="1.0" end="120" />\n'
+            f'        <changelimits min="0.0" max="{s_change}" />\n'
+            f'        <thresholds min="{s_thresh}" max="1.0" end="120" />\n'
             "    </snowfall>\n"
             f'    <storm density="{storm_density}" threshold="0.88" timeout="60"/>\n'
             "</weather>\n"
         )
-
     @staticmethod
     def _update_gameplay_cfg_in_ftp(ftp: FTP, temp_c: int, night_darkness: int) -> bool:
         """Обновляет температуру (все 12 месяцев) и lightingConfig в cfggameplay.json (DayZ 1.30)."""
@@ -654,6 +665,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         updated_json = json.dumps(data, ensure_ascii=False, indent=4)
         NitradoFTPMixin._atomic_ftp_write(ftp, "cfggameplay.json", updated_json.encode("utf-8"))
         return True
+
     @staticmethod
     def _apply_season_ftp_sync(
         host: str,
@@ -733,6 +745,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         wind_max = float(season_preset.get("wind_max", 10.0))
         temp_c = int(season_preset.get("temp_c", 18))
         christmas_events = bool(season_preset.get("christmas_events", False))
+        is_winter = bool(season_preset.get("is_winter", False))
 
         ov_min = 0.05 if temp_c >= 20 else (0.25 if temp_c >= 5 else 0.45)
         ov_max = min(1.0, max(ov_min + 0.15, (rain_chance / 100.0) + 0.25))
@@ -746,6 +759,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             fog_max=fg_max,
             rain_chance=rain_chance,
             wind_max=wind_max,
+            is_winter=is_winter,
         )
 
         # 1. Обновляем параметры ночи в Nitrado Settings API (системное время не трогаем)
@@ -776,4 +790,3 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при применении сезона по FTP: %s", e, exc_info=True)
             return False, f"{api_note} Ошибка FTP при обновлении сезона: {e}"
-
