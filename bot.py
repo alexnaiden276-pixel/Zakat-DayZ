@@ -38,6 +38,7 @@ from services.nitrado_api import NitradoAPI
 from services.online_salary import start_online_salary
 from services.raid_scheduler import start_raid_scheduler
 from services.season_scheduler import start_season_scheduler
+from services.support_cleanup import start_support_cleanup_service
 from services.terrain_map import TerrainHeightMap
 from services.wipe_scheduler import start_wipe_scheduler
 
@@ -104,35 +105,35 @@ async def _safe_close(resource: object, name: str) -> None:
                 close_method()
         except Exception as err:
             logger.warning("Ошибка при закрытии %s: %s", name, err)
-
-
 async def main() -> None:
     db: Database | None = None
     bot: Bot | None = None
     nitrado_api: NitradoAPI | None = None
     background_tasks: list[asyncio.Task] = []
+
     try:
         logger.info("Шаг 1: Загружаем настройки...")
         settings = load_settings()
+
         logger.info("Шаг 2: Инициализируем базу данных...")
         db = Database(settings.db_path)
         await db.init()
+
         logger.info("Шаг 3: База готова. Создаем бота, сервисы и API-клиенты...")
         bot = Bot(token=settings.bot_token)
         dp = Dispatcher(storage=MemoryStorage())
+
         nitrado_api = NitradoAPI(
             token=settings.nitrado_token,
             server_id=settings.nitrado_server_id,
-            ftp_host=getattr(settings, "nitrado_ftp_host", None)
-            or os.getenv("NITRADO_FTP_HOST"),
-            ftp_user=getattr(settings, "nitrado_ftp_user", None)
-            or os.getenv("NITRADO_FTP_USER"),
-            ftp_pass=getattr(settings, "nitrado_ftp_pass", None)
-            or os.getenv("NITRADO_FTP_PASS"),
+            ftp_host=getattr(settings, "nitrado_ftp_host", None) or os.getenv("NITRADO_FTP_HOST"),
+            ftp_user=getattr(settings, "nitrado_ftp_user", None) or os.getenv("NITRADO_FTP_USER"),
+            ftp_pass=getattr(settings, "nitrado_ftp_pass", None) or os.getenv("NITRADO_FTP_PASS"),
         )
         hotzone_service = HotzoneService(db)
         terrain_map = TerrainHeightMap()
         await asyncio.to_thread(terrain_map.load)
+
         dp.workflow_data.update(
             {
                 "db": db,
@@ -194,6 +195,7 @@ async def main() -> None:
         root_router.include_router(support.router)
         root_router.include_router(summary.router)
         root_router.include_router(common.router)
+
         dp.include_router(root_router)
 
         logger.info("Шаг 4: Проверяем соединение с Telegram, меню и незавершённые бэкапы...")
@@ -203,6 +205,7 @@ async def main() -> None:
             logger.exception(
                 "Не удалось восстановить бэкап событий Nitrado при старте, продолжаем запуск..."
             )
+
         for attempt in range(1, 4):
             try:
                 await bot.delete_webhook(drop_pending_updates=False)
@@ -316,6 +319,15 @@ async def main() -> None:
                     hotzone_service=hotzone_service,
                     chat_id=settings.hotzone_chat_id,
                     thread_id=settings.hotzone_thread_id,
+                ),
+            ),
+            (
+                "support_cleanup",
+                lambda: start_support_cleanup_service(
+                    bot=bot,
+                    db=db,
+                    admin_chat_id=settings.admin_chat_id,
+                    inactive_hours=48,
                 ),
             ),
         ]
