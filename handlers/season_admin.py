@@ -49,12 +49,13 @@ async def _build_season_main_panel(db) -> tuple[str, InlineKeyboardMarkup]:
     announce_on = bool(cfg.get("announce_public", True))
 
     cur_preset = cfg["presets"][cur_key]
+    precip_short = "Снег" if cur_key == "winter" else "Осадки"
     xmas_status = "🎄 ВКЛ" if cur_preset.get("christmas_events") else "ВЫКЛ"
 
     text = (
         "🌦 <b>Управление сезонами сервера (DayZ)</b>\n\n"
         f"🌍 <b>Текущий сезон:</b> {cur_meta['emoji']} <b>{cur_meta['name']}</b>\n"
-        f"  • Температура: <code>{int(cur_preset['temp_c']):+d}°C</code> | Осадки: <code>{cur_preset['rain_chance']}%</code>\n"
+        f"  • Температура: <code>{int(cur_preset['temp_c']):+d}°C</code> | {precip_short}: <code>{cur_preset['rain_chance']}%</code>\n"
         f"  • Ночь: <code>{'Тёмная' if cur_preset['night_darkness'] else 'Светлая'}</code> (x{cur_preset['night_accel']}) | Новогодний ивент: <code>{xmas_status}</code>\n\n"
         f"⏭ <b>Следующий сезон:</b> {next_meta['emoji']} <b>{next_meta['name']}</b>\n"
         f"📅 <b>Смена (по понедельникам):</b> <code>{format_ts_msk(next_ts) if auto_on else 'автосмена выключена'}</code>\n"
@@ -101,23 +102,33 @@ async def _build_season_main_panel(db) -> tuple[str, InlineKeyboardMarkup]:
         ],
     ]
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 async def _build_season_detail_panel(db, season_key: str) -> tuple[str, InlineKeyboardMarkup]:
     cfg = await load_season_config(db)
     meta = SEASON_META[season_key]
     p = cfg["presets"][season_key]
     is_current = cfg.get("current_season") == season_key
+    is_winter = season_key == "winter"
 
     night_label = "🌑 Тёмная (реализм)" if int(p.get("night_darkness", 1)) else "🌕 Светлая"
     xmas_label = "🎄 ВКЛ (Ёлки + Санта)" if p.get("christmas_events") else "❌ ВЫКЛ"
+
+    precip_line = (
+        f"❄️ <b>Частота снега:</b> <code>{p['rain_chance']}%</code>\n"
+        if is_winter
+        else f"🌧 <b>Частота осадков:</b> <code>{p['rain_chance']}%</code>\n"
+    )
+    precip_btn_text = (
+        f"❄️ Снег ({p['rain_chance']}%)"
+        if is_winter
+        else f"🌧 Осадки ({p['rain_chance']}%)"
+    )
 
     text = (
         f"{meta['emoji']} <b>Настройка сезона: {meta['name']}</b> "
         f"{'<i>(активен сейчас)</i>' if is_current else ''}\n\n"
         f"🌡 <b>Температура сезона:</b> <code>{int(p['temp_c']):+d}°C</code>\n"
         f"📅 <b>Игровая дата DayZ:</b> <code>{p['server_date']}</code>\n"
-        f"🌧 <b>Частота осадков:</b> <code>{p['rain_chance']}%</code>\n"
+        f"{precip_line}"
         f"🌫 <b>Плотность тумана:</b> <code>{p['fog_density']}%</code>\n"
         f"💨 <b>Макс. сила ветра:</b> <code>{p['wind_max']} м/с</code>\n"
         f"🌃 <b>Темнота ночи:</b> <code>{night_label}</code>\n"
@@ -132,7 +143,7 @@ async def _build_season_detail_panel(db, season_key: str) -> tuple[str, InlineKe
                 callback_data=f"season:param:{season_key}:temp_c",
             ),
             InlineKeyboardButton(
-                text=f"🌧 Осадки ({p['rain_chance']}%)",
+                text=precip_btn_text,
                 callback_data=f"season:param:{season_key}:rain_chance",
             ),
         ],
@@ -242,6 +253,8 @@ async def season_flip_preset_bool(callback: CallbackQuery, db):
         with contextlib.suppress(TelegramBadRequest):
             await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
     await callback.answer()
+
+
 @router.callback_query(F.data == "season:ask:switch_hour")
 async def season_ask_switch_hour(callback: CallbackQuery, state: FSMContext):
     await state.set_state(SeasonStates.waiting_value)
@@ -264,7 +277,11 @@ async def season_ask_param(callback: CallbackQuery, state: FSMContext):
     _, _, season_key, param = callback.data.split(":", 3)
     prompts = {
         "temp_c": "🌡 Введите желаемую <b>температуру сезона в °C</b> (от <code>-30</code> до <code>+40</code>):",
-        "rain_chance": "🌧 Введите <b>частоту осадков в %</b> (от <code>0</code> до <code>100</code>):",
+        "rain_chance": (
+            "❄️ Введите <b>частоту снега в %</b> (от <code>0</code> до <code>100</code>):"
+            if season_key == "winter"
+            else "🌧 Введите <b>частоту осадков в %</b> (от <code>0</code> до <code>100</code>):"
+        ),
         "fog_density": "🌫 Введите <b>плотность тумана в %</b> (от <code>0</code> до <code>100</code>):",
         "wind_max": "💨 Введите <b>максимальную скорость ветра в м/с</b> (от <code>1</code> до <code>20</code>):",
         "night_accel": "⏩ Введите <b>множитель ускорения ночи</b> (от <code>1</code> до <code>12</code>, например <code>4</code>):",
@@ -282,8 +299,6 @@ async def season_ask_param(callback: CallbackQuery, state: FSMContext):
         with contextlib.suppress(TelegramBadRequest):
             await callback.message.edit_text(prompts[param], reply_markup=markup, parse_mode="HTML")
     await callback.answer()
-
-
 @router.message(SeasonStates.waiting_value)
 async def season_save_value(message: Message, db, state: FSMContext):
     data = await state.get_data()
