@@ -38,7 +38,6 @@ DEFAULT_ECONOMY_CONFIG: dict[str, int] = {
     "eco_group_alarm_hours": 24,         # Срок действия сигнализации (часов)
     "eco_group_alarm_radius": 100,       # Радиус действия сигнализации (метров)
 }
-
 DEFAULT_HOTZONE_PRESETS: list[tuple[str, float, float, float]] = [
     ("Северо-Западный Аэродром (СЗ)", 4550.0, 10250.0, 600.0),
     ("Тисы (Военная база)", 1650.0, 14150.0, 500.0),
@@ -306,7 +305,6 @@ class Database:
                 )
 
             await db.commit()
-
     async def _migrate_legacy_tables(self, db: aiosqlite.Connection) -> None:
         """Мягкое обновление старых таблиц без потери данных."""
         async def _get_columns(table: str) -> set[str]:
@@ -383,7 +381,6 @@ class Database:
             await db.execute("ALTER TABLE ticket_messages ADD COLUMN media_type TEXT")
         if "media_file_id" not in tmsg_cols:
             await db.execute("ALTER TABLE ticket_messages ADD COLUMN media_file_id TEXT")
-
 
     async def execute(self, query: str, params: tuple = ()) -> int:
         async with self.connect() as db:
@@ -587,8 +584,6 @@ class Database:
                 await db.rollback()
                 raise
 
-
-
     # ==================== ЭКОНОМИКА И ТРАНЗАКЦИИ ====================
 
     async def claim_daily_bonus(self, telegram_id: int) -> tuple[bool, str]:
@@ -732,7 +727,6 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
-
     # ==================== PVP-ЭКОНОМИКА И СТАТИСТИКА ====================
 
     async def get_player_rank_and_streak(self, game_nick: str) -> tuple[int | None, int]:
@@ -908,7 +902,6 @@ class Database:
             "UPDATE users SET deaths = deaths + 1, killstreak = 0 WHERE game_nick = ? COLLATE NOCASE",
             (victim_nick.strip(),),
         )
-
     # ==================== МАГАЗИН, КАТЕГОРИИ И ЗАКАЗЫ ====================
 
     async def get_shop_categories(self) -> list[aiosqlite.Row]:
@@ -1252,7 +1245,6 @@ class Database:
                ORDER BY tm.id DESC LIMIT 1""",
             (admin_message_id,),
         )
-
     async def get_ticket_messages(self, ticket_id: int) -> list[aiosqlite.Row]:
         """Возвращает всю историю сообщений по тикету."""
         return await self.fetchall(
@@ -1323,6 +1315,17 @@ class Database:
             "logout_warning": dict(warn) if warn else None,
         }
 
+    async def get_stale_open_tickets(self, inactive_hours: int = 48) -> list[aiosqlite.Row]:
+        """Возвращает открытые тикеты, по которым не было активности дольше inactive_hours часов."""
+        cutoff = f"-{max(1, int(inactive_hours))} hours"
+        return await self.fetchall(
+            """SELECT t.id, t.user_id, t.admin_card_message_id, u.telegram_id, u.game_nick
+               FROM tickets t
+               JOIN users u ON u.id = t.user_id
+               WHERE t.status = 'open'
+                 AND COALESCE(t.updated_at, t.created_at) <= datetime('now', ?)""",
+            (cutoff,),
+        )
     # ==================== ГРУППИРОВКИ, ФЛАГИ И СИГНАЛИЗАЦИЯ ====================
 
     async def get_group_members(self, group_id: int) -> list[aiosqlite.Row]:
@@ -1724,7 +1727,6 @@ class Database:
 
     async def delete_autoban_zone(self, zone_id: int) -> None:
         await self.execute("DELETE FROM autoban_zones WHERE id = ?", (zone_id,))
-
     # ==================== ПРЕДУПРЕЖДЕНИЯ ЗА ВЫХОД В ЗАПРЕТНОЙ ЗОНЕ ====================
 
     async def upsert_logout_warning(
@@ -1850,5 +1852,3 @@ class Database:
         await self.execute(
             "UPDATE hotzone_events SET status = 'finished' WHERE status IN ('announced', 'active')"
         )
-
-
