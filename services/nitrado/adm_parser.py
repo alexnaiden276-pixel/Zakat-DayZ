@@ -65,6 +65,22 @@ BUILD_ACTION_PATTERN = re.compile(
     r'\s*:?\s*(?:placed|built|deployed)\s+(?P<item>.+?)\s*$',
     re.IGNORECASE,
 )
+
+# Паттерн разбора/демонтажа построек игроком (dismantled, folded, unmounted, packed, torn down)
+DISMANTLE_ACTION_PATTERN = re.compile(
+    r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<nick>[^"]+)"'
+    r'\s*\(id=(?P<id>[^,\s)]+)\s*,?\s*pos=<(?P<x>-?\d+(?:\.\d+)?)\s*,\s*(?P<z>-?\d+(?:\.\d+)?)\s*,\s*(?P<y>-?\d+(?:\.\d+)?)>\)'
+    r'\s*:?\s*(?:dismantled|folded|unmounted|packed|torn\s+down)\s+(?P<item>.+?)\s*$',
+    re.IGNORECASE,
+)
+
+# Паттерн поднятия/опускания флага на флагштоке в DayZ .ADM логах
+FLAG_ACTION_PATTERN = re.compile(
+    r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<nick>[^"]+)"'
+    r'\s*\(id=(?P<id>[^,\s)]+)\s*,?\s*pos=<(?P<x>-?\d+(?:\.\d+)?)\s*,\s*(?P<z>-?\d+(?:\.\d+)?)\s*,\s*(?P<y>-?\d+(?:\.\d+)?)>\)'
+    r'\s*:?\s*(?:raised|lowered|mounted|attached)\s+.*?(?:flag|territoryflag).*$',
+    re.IGNORECASE,
+)
 def line_hash(line: str) -> str:
     return hashlib.sha1(line.strip().encode("utf-8", errors="ignore")).hexdigest()
 
@@ -125,8 +141,6 @@ def extract_new_lines(lines: list[str], stop_at_hash: str | None) -> list[str]:
         if line_hash(lines[idx]) == stop_at_hash:
             return lines[idx + 1:]
     return lines
-
-
 def parse_adm_kills_and_deaths(
     file_name: str,
     content: str,
@@ -217,7 +231,7 @@ def parse_adm_autoban_events(
     content: str,
     stop_at_hash: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Парсит события постройки, PvP-убийств, выхода из игры и входа/онлайна игроков для гео-автобана."""
+    """Парсит события постройки, разбора, поднятия флага, PvP-убийств, выхода из игры и входа/онлайна игроков."""
     lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
     if not lines:
         return [], None
@@ -240,6 +254,37 @@ def parse_adm_autoban_events(
                 "y": float(d["y"]),
                 "z": float(d["z"]),
                 "item": d["item"].strip(),
+            })
+            continue
+
+        dismantle_m = DISMANTLE_ACTION_PATTERN.match(line)
+        if dismantle_m:
+            d = dismantle_m.groupdict()
+            events.append({
+                "type": "dismantle",
+                "file": file_name,
+                "time": d["time"],
+                "nick": d["nick"],
+                "player_id": d["id"],
+                "x": float(d["x"]),
+                "y": float(d["y"]),
+                "z": float(d["z"]),
+                "item": d["item"].strip(),
+            })
+            continue
+
+        flag_m = FLAG_ACTION_PATTERN.match(line)
+        if flag_m:
+            d = flag_m.groupdict()
+            events.append({
+                "type": "flag_raise",
+                "file": file_name,
+                "time": d["time"],
+                "nick": d["nick"],
+                "player_id": d["id"],
+                "x": float(d["x"]),
+                "y": float(d["y"]),
+                "z": float(d["z"]),
             })
             continue
 
