@@ -22,6 +22,7 @@ from services.nitrado.ftp_client import NitradoFTPMixin
 
 logger = logging.getLogger(__name__)
 
+
 class NitradoLogsMixin(NitradoFTPMixin):
     """
     Чтение и анализ .ADM логов: онлайн игроков, координаты, убийства и гео-автобан.
@@ -29,8 +30,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
     Резервный источник (fallback) — FTP при любых сбоях API.
     """
 
-    # Временный кэш содержимого скачанных через API файлов (на 4 сек),
-    # чтобы соседние фоновые задачи не качали один и тот же файл 4 раза подряд.
     _api_adm_cache_ts: float = 0.0
     _api_adm_cache_limit: int = 0
     _api_adm_cache_files: list[tuple[str, str]] = []
@@ -110,7 +109,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                 return self._api_adm_cache_files[:limit]
 
             session: aiohttp.ClientSession = await self._get_session()
-            base_url: str = getattr(self, "BASE_URL", "https://api.nitrado.net")
+            base_url: str = getattr(self, "BASE_URL", "https://nitrado.net")
             service_id: str = str(getattr(self, "service_id"))
 
             ni_user = await self._resolve_nitrado_username()
@@ -442,7 +441,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
         recent_files: list[tuple[str, str]],
         last_file_name: str | None,
         last_line_hash: str | None,
-        line_parser: Callable[[str, str], list[dict[str, Any]]],
+        line_parser: Callable[[str, str], Any],
     ) -> tuple[list[dict[str, Any]], str | None, str | None]:
         """
         Универсальный инкрементальный обход .ADM файлов (от старых к новым)
@@ -487,13 +486,17 @@ class NitradoLogsMixin(NitradoFTPMixin):
 
             new_lines = lines[begin_line:]
             if new_lines:
-                collected.extend(line_parser(fname, "\n".join(new_lines)))
+                res = line_parser(fname, "\n".join(new_lines))
+                items = res[0] if isinstance(res, tuple) else res
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict):
+                            collected.append(item)
 
             final_file = fname
             final_hash = line_hash(lines[-1])
 
         return collected, final_file, final_hash
-
 
     async def get_new_kills_and_deaths(
         self,
