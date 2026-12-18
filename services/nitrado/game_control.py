@@ -52,29 +52,8 @@ class NitradoControlMixin(NitradoFTPMixin):
         """Алиас для совместимости с handlers/ban_admin.py."""
         return await self.get_ban_list()
 
-    async def _post_game_banlist(self, method: str, identifier: str) -> bool:
-        """Отправляет запрос напрямую в Nitrado Game Banlist API (мгновенный RCON-кик/разбан)."""
-        url = f"{self.BASE_URL}/services/{self.service_id}/gameservers/games/banlist"
-        session = await self._get_session()
-        try:
-            async with session.request(method, url, json={"identifier": identifier}) as resp:
-                if resp.status in (200, 201, 202, 204):
-                    return True
-                text = await resp.text()
-                logger.warning(
-                    "Nitrado /games/banlist [%s %s] вернул %s: %s",
-                    method,
-                    identifier,
-                    resp.status,
-                    text,
-                )
-                return False
-        except Exception as e:
-            logger.warning("Ошибка запроса к /games/banlist (%s %s): %r", method, identifier, e)
-            return False
-
     async def ban_player(self, identifier: str) -> bool:
-        """Выдаёт мгновенный бан через /games/banlist по Bohemia ID/нику с резервом в general.bans."""
+        """Добавляет 44-символьный Bohemia/PSN ID (или ник) игрока в бан-лист Nitrado (general.bans)."""
         clean_id = identifier.strip()
         if not clean_id:
             return False
@@ -87,10 +66,6 @@ class NitradoControlMixin(NitradoFTPMixin):
                 target_id = resolved_id
 
         async with self._bans_lock:
-            if await self._post_game_banlist("POST", target_id):
-                await asyncio.sleep(0.5)
-                return True
-
             settings_dict = await self.get_settings()
             if settings_dict is None:
                 logger.error(
@@ -108,7 +83,7 @@ class NitradoControlMixin(NitradoFTPMixin):
                 await asyncio.sleep(0.5)
             return ok
     async def unban_player(self, identifier: str, db: Any = None) -> bool:
-        """Мгновенно снимает бан через /games/banlist и general.bans по всем известным ID игрока."""
+        """Удаляет ник и/или 44-символьный Bohemia/PSN ID игрока из бан-листа Nitrado (general.bans)."""
         clean_id = identifier.strip()
         if not clean_id:
             return False
@@ -129,23 +104,19 @@ class NitradoControlMixin(NitradoFTPMixin):
         candidates_lower = {c.lower() for c in candidates}
 
         async with self._bans_lock:
-            api_any_ok = False
-            for target in candidates:
-                if await self._post_game_banlist("DELETE", target):
-                    api_any_ok = True
-
             settings_dict = await self.get_settings()
-            if settings_dict is not None:
-                raw_bans = (settings_dict.get("general") or {}).get("bans", "") or ""
-                current = [line.strip() for line in str(raw_bans).splitlines() if line.strip()]
-                updated = [item for item in current if item.lower() not in candidates_lower]
-                if len(updated) != len(current):
-                    cfg_ok = await self.update_setting("general", "bans", "\n".join(updated))
-                    api_any_ok = api_any_ok or cfg_ok
-
-            if api_any_ok:
+            if settings_dict is None:
+                logger.error("Не удалось загрузить текущие настройки Nitrado перед разбаном %s", clean_id)
+                return False
+            raw_bans = (settings_dict.get("general") or {}).get("bans", "") or ""
+            current = [line.strip() for line in str(raw_bans).splitlines() if line.strip()]
+            updated = [item for item in current if item.lower() not in candidates_lower]
+            if len(updated) == len(current):
+                return True
+            ok = await self.update_setting("general", "bans", "\n".join(updated))
+            if ok:
                 await asyncio.sleep(0.5)
-            return api_any_ok
+            return ok
 
     # ==================== УПРАВЛЕНИЕ JSON-СПАВНАМИ МАГАЗИНА ====================
 
@@ -253,7 +224,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при записи позиций в %s: %s", self.SHOP_JSON_FILENAME, e)
             return False
-
     @staticmethod
     def _clear_json_spawns_sync(host: str, port: int, username: str, password: str) -> bool:
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
@@ -785,7 +755,6 @@ class NitradoControlMixin(NitradoFTPMixin):
             return True, f"cfgweather.xml обновлён. {gp_note} {xmas_note}"
         finally:
             NitradoFTPMixin._close_ftp(ftp)
-
     async def apply_season_settings(self, season_preset: dict[str, Any]) -> tuple[bool, str]:
         """
         Применяет настройки сезона на сервере Nitrado:
