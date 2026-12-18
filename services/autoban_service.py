@@ -63,8 +63,6 @@ def _build_unban_markup(nick: str) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"🔓 Разбанить {nick}", callback_data=cb_data)]
     ])
-
-
 async def _send_safe(
     bot: Bot,
     chat_id: int,
@@ -92,6 +90,8 @@ async def _send_safe(
             )
     except TelegramAPIError as e:
         logger.warning("[AUTOBAN] Не удалось отправить сообщение в %s: %s", chat_id, e)
+
+
 async def _notify_public_and_player(
     bot: Bot,
     db: Database,
@@ -145,8 +145,6 @@ async def _notify_clan_members(
             continue
         await _send_safe(bot=bot, chat_id=int(tg_id), text=text)
         await asyncio.sleep(0.05)
-
-
 async def _notify_logout_warning(
     bot: Bot,
     db: Database,
@@ -206,6 +204,8 @@ async def _notify_logout_cancelled(
                 f"📍 <b>Зона:</b> {html.escape(zone_name)}"
             ),
         )
+
+
 async def _check_clan_security_reminders(bot: Bot, db: Database) -> None:
     """Отправляет уведомление всем участникам клана за 24 ч. и 2 ч. до окончания охраны."""
     rows = await db.fetchall(
@@ -268,8 +268,6 @@ async def _check_clan_security_reminders(bot: Bot, db: Database) -> None:
                         ),
                         markup=markup,
                     )
-
-
 async def start_autoban_service(
     bot: Bot,
     db: Database,
@@ -505,7 +503,6 @@ async def start_autoban_service(
                             ),
                             markup=markup,
                         )
-
                 elif ev["type"] == "flag_raise":
                     nick = str(ev["nick"]).strip()
                     if ev.get("x") is None or ev.get("z") is None:
@@ -708,7 +705,6 @@ async def start_autoban_service(
                             ),
                             markup=markup,
                         )
-
                 elif ev["type"] == "logout":
                     nick = str(ev["nick"]).strip()
                     if ev.get("x") is None or ev.get("z") is None:
@@ -998,7 +994,7 @@ async def start_autoban_service(
 
                     if now_utc >= tb_exp:
                         tb_nick = str(tb["game_nick"]).strip()
-                        unbanned = await nitrado.unban_player(tb_nick)
+                        unbanned = await nitrado.unban_player(tb_nick, db=db)
                         if unbanned:
                             await db.remove_temp_ban(tb_nick)
                             logger.info("[AUTOBAN] Истёк срок временного бана — игрок %s разбанен.", tb_nick)
@@ -1018,4 +1014,4 @@ async def start_autoban_service(
         except Exception as e:
             logger.error("[AUTOBAN] Ошибка в цикле гео-автобана: %s", e, exc_info=True)
 
-        await asyncio.sleep(45)
+        await asyncio.sleep(15)
