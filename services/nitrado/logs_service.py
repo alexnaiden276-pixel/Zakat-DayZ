@@ -22,7 +22,6 @@ from services.nitrado.ftp_client import NitradoFTPMixin
 
 logger = logging.getLogger(__name__)
 
-
 class NitradoLogsMixin(NitradoFTPMixin):
     """
     Чтение и анализ .ADM логов: онлайн игроков, координаты, убийства и гео-автобан.
@@ -209,7 +208,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             self._api_adm_cache_limit = limit
             self._api_adm_cache_ts = time.monotonic()
             return result_files
-
     @staticmethod
     def _fetch_recent_adm_via_ftp_sync(
         host: str,
@@ -352,7 +350,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
         if not recent_files:
             return None
         return self._find_player_by_short_id_in_texts(recent_files, target)
-
     async def find_player_id_in_logs(self, nick: str) -> str | None:
         target = nick.strip().lower()
         if not target:
@@ -664,3 +661,20 @@ class NitradoLogsMixin(NitradoFTPMixin):
             last_file_name,
             last_line_hash,
         )
+    async def get_new_kills(
+        self,
+        last_file_name: str | None = None,
+        last_line_hash: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, str | None]:
+        """Алиас для совместимости с services/kill_logging.py."""
+        return await self.get_new_kills_and_deaths(
+            last_file_name=last_file_name,
+            last_line_hash=last_line_hash,
+        )
+
+    async def get_latest_adm_filename(self) -> str | None:
+        """Возвращает имя самого свежего .ADM лог-файла (для отслеживания рестарта в monitoring.py)."""
+        recent_files = await self._get_recent_adm_files(limit=1, context="MONITOR_ADM")
+        if not recent_files:
+            return None
+        return recent_files[0][0]
