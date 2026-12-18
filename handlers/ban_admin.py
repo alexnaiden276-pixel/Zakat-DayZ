@@ -10,6 +10,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from keyboards.menus import MenuBtn
+
 router = Router()
 logger = logging.getLogger(__name__)
 
@@ -126,6 +128,21 @@ async def _notify_ban_everywhere(
                 ),
                 parse_mode="HTML",
             )
+
+
+@router.message(F.text == MenuBtn.ADMIN_BANS)
+async def ban_admin_menu_msg(message: Message, settings, state: FSMContext):
+    if not _is_admin(message.from_user.id, settings):
+        return
+    await state.set_state(None)
+    await message.answer(
+        "🔨 <b>Управление банами и гео-автобаном</b>\n\n"
+        "• <b>Ручной бан / разбан</b> — управление бан-листом Nitrado (в часах/днях или навсегда).\n"
+        "• <b>Охрана клановых баз</b> — настройка сигнализации, анти-релога и защиты от разбора.\n"
+        "• <b>Зоны автобана</b> — круговые зоны (X, Z, радиус), где запрещена постройка, PvP-убийства или выход из игры.",
+        reply_markup=_main_ban_markup(),
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data == "ban:menu")
@@ -473,8 +490,6 @@ async def aban_add_start(callback: CallbackQuery, settings, state: FSMContext):
         parse_mode="HTML",
     )
     await callback.answer()
-
-
 @router.message(BanAdminStates.wait_zone_name)
 async def aban_process_name(message: Message, settings, state: FSMContext):
     if not _is_admin(message.from_user.id, settings):
@@ -564,7 +579,6 @@ async def aban_process_radius(message: Message, settings, state: FSMContext):
         parse_mode="HTML",
     )
 
-
 @router.message(BanAdminStates.wait_zone_reason)
 async def aban_process_reason(message: Message, settings, state: FSMContext):
     if not _is_admin(message.from_user.id, settings):
@@ -646,6 +660,7 @@ async def _finalize_autoban_zone(target: Message | CallbackQuery, db, state: FSM
         with contextlib.suppress(TelegramBadRequest):
             await target.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
 
+
 @router.callback_query(BanAdminStates.wait_zone_ban_hours, F.data.startswith("aban:bhours:"))
 async def aban_process_ban_hours_cb(callback: CallbackQuery, db, settings, state: FSMContext):
     if not _is_admin(callback.from_user.id, settings):
@@ -676,6 +691,7 @@ async def aban_process_ban_hours_msg(message: Message, db, settings, state: FSMC
         return
 
     await _finalize_autoban_zone(message, db, state, hours)
+
 # ==================== АДМИН-НАСТРОЙКИ: ОХРАНА КЛАНОВЫХ БАЗ ====================
 
 _CLAN_SEC_PARAMS: dict[str, tuple[str, int, int]] = {
@@ -729,7 +745,6 @@ async def _render_clan_sec_admin(target: Message | CallbackQuery, db) -> None:
         f"• ⛔ <b>Срок бана нарушителей:</b> <b>{format_ban_hours(ban_hours)}</b>\n\n"
         "<i>Нажмите на параметр ниже, чтобы изменить его:</i>"
     )
-
     markup = InlineKeyboardMarkup(inline_keyboard=[
         [
             InlineKeyboardButton(
@@ -870,8 +885,6 @@ async def ban_clan_sec_toggle(callback: CallbackQuery, db, settings):
     await db.set_setting(key, str(new_val))
     await callback.answer("✅ Настройка обновлена!")
     await _render_clan_sec_admin(callback, db)
-
-
 @router.callback_query(F.data.startswith("csec:edit:"))
 async def ban_clan_sec_edit_prompt(callback: CallbackQuery, settings, state: FSMContext):
     if not _is_admin(callback.from_user.id, settings):
