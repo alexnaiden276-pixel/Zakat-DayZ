@@ -31,7 +31,7 @@ class CreateGroup(StatesGroup):
 class GroupManage(StatesGroup):
     wait_invite_nick = State()
     wait_new_desc = State()
-    wait_alarm_coords = State()
+    wait_ally_nick = State()
 
 
 # ==========================================
@@ -51,6 +51,8 @@ async def _get_flag_carousel_items(db) -> list[dict]:
     ]
     items.append({"id": 0, "name": "Без флага", "photo_file_id": None})
     return items
+
+
 def _build_flag_carousel_markup(
     items: list[dict], index: int, callback_prefix: str, back_callback: str
 ) -> InlineKeyboardMarkup:
@@ -233,7 +235,7 @@ async def group_menu(callback: CallbackQuery, db, state: FSMContext | None = Non
     else:
         rows.append([InlineKeyboardButton(text="🚪 Покинуть группировку", callback_data="group:leave_ask")])
 
-    rows.append([InlineKeyboardButton(text="🚨 Сигнализация", callback_data="group:alarm")])
+    rows.append([InlineKeyboardButton(text="🛡 Охрана базы", callback_data="group:alarm")])
     rows.append([InlineKeyboardButton(text="📋 Все группировки сервера", callback_data="group:list")])
     rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="menu")])
 
@@ -245,6 +247,8 @@ async def group_menu(callback: CallbackQuery, db, state: FSMContext | None = Non
     else:
         await callback.message.edit_text(text_content, reply_markup=reply_markup, parse_mode="HTML")
         await callback.answer()
+
+
 @router.callback_query(F.data == "group:list")
 async def group_list(callback: CallbackQuery, db):
     eco = await db.get_economy_config()
@@ -278,8 +282,6 @@ async def group_list(callback: CallbackQuery, db):
     ])
     await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
     await callback.answer()
-
-
 # ==========================================
 # СОЗДАНИЕ ГРУППИРОВКИ И ВЫБОР ФЛАГА
 # ==========================================
@@ -315,6 +317,8 @@ async def create_start(callback: CallbackQuery, state: FSMContext, db):
     )
     if callback.id != "0":
         await callback.answer()
+
+
 @router.message(CreateGroup.name)
 async def create_name(message: Message, state: FSMContext, db):
     name = (message.text or "").strip()
@@ -378,6 +382,8 @@ async def create_description(message: Message, state: FSMContext, db):
         callback_prefix="gflag",
         back_callback="gflag:cancel",
     )
+
+
 @router.callback_query(CreateGroup.flag, F.data.startswith("gflag:"))
 async def create_choose_flag(callback: CallbackQuery, state: FSMContext, db, bot: Bot, settings):
     _, raw_tail = callback.data.split(":", 1)
@@ -618,6 +624,7 @@ async def group_invite_response(callback: CallbackQuery, db, bot: Bot, settings)
         parse_mode="HTML",
     )
     await callback.answer()
+
 # ==========================================
 # ИСКЛЮЧЕНИЕ И ДОЛЖНОСТИ (ЧЕРЕЗ КНОПКИ)
 # ==========================================
@@ -761,8 +768,6 @@ async def set_group_role(callback: CallbackQuery, db, bot: Bot, settings):
     role_name = "Заместитель" if role == "officer" else "Боец"
     await callback.answer(f"✅ Назначена должность: {role_name}!", show_alert=True)
     await group_menu(callback, db)
-
-
 # ==========================================
 # ПЕРЕДАЧА ЛИДЕРСТВА И СМЕНА ФЛАГА
 # ==========================================
@@ -843,6 +848,8 @@ async def group_transfer_lead_execute(callback: CallbackQuery, db, bot: Bot, set
     await sync_group_topic_post(bot, db, settings, group_id)
     await callback.answer("👑 Права Главы успешно переданы!", show_alert=True)
     await group_menu(callback, db)
+
+
 @router.callback_query(F.data == "group:change_flag")
 async def group_change_flag_menu(callback: CallbackQuery, db):
     user = await db.get_user(callback.from_user.id)
@@ -919,8 +926,6 @@ async def group_change_flag_save(callback: CallbackQuery, db, state: FSMContext,
 
     await callback.answer(f"✅ Флаг изменён на «{new_flag}»!", show_alert=True)
     await _return_to_group_menu()
-
-
 # ==========================================
 # РЕДАКТИРОВАНИЕ ОПИСАНИЯ, ВЫХОД И РОСПУСК
 # ==========================================
@@ -1023,7 +1028,7 @@ async def group_dissolve_execute(callback: CallbackQuery, db, bot: Bot, settings
     await callback.message.edit_text("💥 Группировка распущена.")
     await callback.answer()
 # ==========================================
-# КЛАНОВАЯ СИГНАЛИЗАЦИЯ (УСТАНОВКА И ПРОДЛЕНИЕ)
+# ЕДИНАЯ ОХРАННАЯ СИСТЕМА БАЗЫ (ФЛАГШТОК)
 # ==========================================
 
 def _format_alarm_remaining(expires_at_str: str | None) -> tuple[bool, str]:
@@ -1042,12 +1047,52 @@ def _format_alarm_remaining(expires_at_str: str | None) -> tuple[bool, str]:
 
         diff = exp_utc - now_utc
         total_mins = int(diff.total_seconds() // 60)
-        hours = total_mins // 60
+        days = total_mins // 1440
+        hours = (total_mins % 1440) // 60
         mins = total_mins % 60
         exp_msk = exp_utc.astimezone(msk).strftime("%d.%m %H:%M")
+        if days > 0:
+            return True, f"осталось {days} дн. {hours} ч. (до {exp_msk} МСК)"
         return True, f"осталось {hours} ч. {mins} мин. (до {exp_msk} МСК)"
     except ValueError:
         return True, str(expires_at_str)
+
+
+def _format_warmup_status(activates_at_str: str | None) -> tuple[bool, str]:
+    """Возвращает (прогрев_завершён, строка_статуса_прогрева)."""
+    if not activates_at_str:
+        return True, ""
+    try:
+        msk = timezone(timedelta(hours=3))
+        act_utc = datetime.strptime(str(activates_at_str)[:19], "%Y-%m-%d %H:%M:%S").replace(
+            tzinfo=timezone.utc
+        )
+        now_utc = datetime.now(timezone.utc)
+        if act_utc <= now_utc:
+            return True, ""
+        mins_left = max(1, int((act_utc - now_utc).total_seconds() // 60) + 1)
+        act_msk = act_utc.astimezone(msk).strftime("%H:%M")
+        return False, f"⏳ Прогрев (активируется в {act_msk} МСК, через ~{mins_left} мин.)"
+    except ValueError:
+        return True, ""
+
+
+def _format_duration_label(hours: int) -> str:
+    return f"{hours // 24} дн." if hours % 24 == 0 else f"{hours} ч."
+
+
+def _format_ban_hours_short(ban_hours: int) -> str:
+    h = int(ban_hours or 0)
+    if h <= 0:
+        return "перманентный бан"
+    if h % 24 == 0:
+        d = h // 24
+        if d == 1:
+            return "бан на 1 день (24 ч.)"
+        if 2 <= d <= 4:
+            return f"бан на {d} дня ({h} ч.)"
+        return f"бан на {d} дней ({h} ч.)"
+    return f"бан на {h} ч."
 
 
 @router.callback_query(F.data == "group:alarm")
@@ -1064,70 +1109,121 @@ async def group_alarm_menu(callback: CallbackQuery, db, state: FSMContext | None
     is_leader = user["role"] == "leader"
 
     eco = await db.get_economy_config()
-    setup_cost = int(eco.get("eco_group_alarm_setup_cost", 1000))
-    extend_cost = int(eco.get("eco_group_alarm_extend_cost", 300))
-    duration_hours = int(eco.get("eco_group_alarm_hours", 24))
-    default_radius = int(eco.get("eco_group_alarm_radius", 100))
+    sec_enabled = int(eco.get("eco_group_sec_enabled", 1)) == 1
+    alarm_on_srv = int(eco.get("eco_group_sec_alarm_on", 1)) == 1
+    antilog_on_srv = int(eco.get("eco_group_sec_antilog_on", 1)) == 1
+    dismantle_on_srv = int(eco.get("eco_group_sec_dismantle_on", 1)) == 1
+    raid_off_srv = int(eco.get("eco_group_sec_disable_dismantle_on_raid", 1)) == 1
+
+    setup_cost = int(eco.get("eco_group_sec_setup_cost", 3000))
+    extend_cost = int(eco.get("eco_group_sec_extend_cost", 2500))
+    duration_hours = int(eco.get("eco_group_sec_hours", 168))
+    dur_str = _format_duration_label(duration_hours)
+    radius = int(eco.get("eco_group_sec_radius", 100))
+    return_min = int(eco.get("eco_group_sec_return_min", 15))
+    ban_hours = int(eco.get("eco_group_sec_ban_hours", 0))
+    ban_str = _format_ban_hours_short(ban_hours)
+
+    modules_lines = [f"<b>Что входит в единую охрану (радиус {radius} м):</b>"]
+    if alarm_on_srv:
+        modules_lines.append(
+            f"• 🚨 <b>Сигнализация:</b> мгновенное ЛС всем бойцам клана при входе чужака в радиус {radius} м."
+        )
+    if antilog_on_srv:
+        modules_lines.append(
+            f"• 🚪 <b>Защита от выхода:</b> если чужак вышел из игры на базе и не вернулся за <b>{return_min} мин.</b> — <b>{ban_str}</b>."
+        )
+    if dismantle_on_srv:
+        raid_note = " <i>(автоматически отключается во время рейд-тайма)</i>" if raid_off_srv else ""
+        modules_lines.append(
+            f"• 🪓 <b>Защита от разбора:</b> мгновенный <b>{ban_str}</b> посторонним за демонтаж ворот, вышек и заборов{raid_note}."
+        )
+    features_block = "\n".join(modules_lines)
 
     alarm = await db.get_group_alarm(group_id)
     rows: list[list[InlineKeyboardButton]] = []
 
     if not alarm:
-        text = (
-            "🚨 <b>Клановая сигнализация</b>\n\n"
-            "Статус: <b>Не установлена ❌</b>\n\n"
-            f"• Радиус охраны: <b>{default_radius} м</b>\n"
-            f"• Стоимость установки: <b>{setup_cost} 🪙</b> (включает <b>{duration_hours} ч.</b> работы)\n"
-            f"• Продление любым бойцом: <b>{extend_cost} 🪙</b> за <b>{duration_hours} ч.</b>\n\n"
-            "<i>Когда посторонний игрок зайдёт в радиус охраняемой зоны, "
-            "все участники клана получат тревожное уведомление в личные сообщения.</i>"
-        )
-        if is_leader:
-            btn_label = (
-                f"📍 Установить точку ({setup_cost} 🪙)"
-                if setup_cost > 0
-                else "📍 Установить точку"
+        pending = await db.get_pending_base_security(group_id)
+        if pending:
+            text = (
+                "🛡 <b>Охранная система базы группировки</b>\n\n"
+                "Статус: <b>⏳ Ожидается поднятие флага в игре...</b>\n\n"
+                f"🚩 Глава <code>{html.escape(str(pending['leader_nick']))}</code> должен подойти к построенному "
+                "<b>флагштоку</b> на базе и поднять флаг (или приспустить и поднять заново).\n"
+                f"После появления записи в логах сервера спишется <b>{setup_cost} 🪙</b>, и охрана "
+                f"привяжется к координатам флагштока на <b>{dur_str}</b>.\n\n"
+                f"{features_block}"
             )
-            rows.append([InlineKeyboardButton(text=btn_label, callback_data="galarm:set")])
+            if is_leader:
+                rows.append([
+                    InlineKeyboardButton(text="📖 Показать инструкцию", callback_data="galarm:set"),
+                ])
+                rows.append([
+                    InlineKeyboardButton(text="❌ Отменить ожидание флага", callback_data="galarm:cancel_wait"),
+                ])
         else:
-            text += "\n\n👑 <i>Установить точку координат может только Глава группировки.</i>"
+            text = (
+                "🛡 <b>Охранная система базы группировки</b>\n\n"
+                "Статус: <b>Не подключена ❌</b>\n\n"
+                f"{features_block}\n\n"
+                f"💰 <b>Подключение (только Глава, через флагшток):</b> <b>{setup_cost} 🪙</b> ({dur_str})\n"
+                f"⏳ <b>Продление (любой боец клана):</b> <b>{extend_cost} 🪙</b> (+{dur_str})"
+            )
+            if is_leader:
+                if sec_enabled:
+                    btn_label = (
+                        f"🚩 Подключить охрану на {dur_str} ({setup_cost} 🪙)"
+                        if setup_cost > 0
+                        else f"🚩 Подключить охрану ({dur_str})"
+                    )
+                    rows.append([InlineKeyboardButton(text=btn_label, callback_data="galarm:set")])
+                else:
+                    text += "\n\n🔴 <i>Подключение охраны временно отключено администратором.</i>"
+            else:
+                text += "\n\n👑 <i>Подключить охрану к флагштоку базы может только Глава группировки.</i>"
     else:
         is_valid_time, time_label = _format_alarm_remaining(alarm["expires_at"])
+        is_warmed, warmup_str = _format_warmup_status(alarm["activates_at"])
         is_on = int(alarm["is_enabled"]) == 1
 
-        if not is_valid_time:
+        if not sec_enabled:
+            status_str = "🔴 Отключена администратором"
+        elif not is_valid_time:
             status_str = "🔴 Истёк срок оплаты (требуется продление)"
-        elif is_on:
-            status_str = "🟢 Активна (охрана включена)"
-        else:
+        elif not is_on:
             status_str = "⏸ На паузе (отключена Главой)"
+        elif not is_warmed:
+            status_str = warmup_str
+        else:
+            status_str = "🟢 Активна (все модули работают)"
 
         text = (
-            "🚨 <b>Клановая сигнализация</b>\n\n"
+            "🛡 <b>Охранная система базы группировки</b>\n\n"
             f"• Статус: <b>{status_str}</b>\n"
-            f"• Координаты точки: <code>X: {alarm['x']:.1f} | Z: {alarm['z']:.1f}</code>\n"
-            f"• Радиус охраны: <b>{int(alarm['radius'])} м</b>\n"
-            f"• Срок действия: <b>{time_label}</b>\n"
+            f"• Координаты флагштока: <code>X: {alarm['x']:.1f} | Z: {alarm['z']:.1f}</code>\n"
+            f"• Срок действия: <b>{time_label}</b>\n\n"
+            f"{features_block}"
         )
 
-        ext_label = (
-            f"⏳ Продлить на {duration_hours} ч. ({extend_cost} 🪙)"
-            if extend_cost > 0
-            else f"⏳ Продлить на {duration_hours} ч. (бесплатно)"
-        )
-        rows.append([InlineKeyboardButton(text=ext_label, callback_data="galarm:extend")])
+        if sec_enabled:
+            ext_label = (
+                f"⏳ Продлить охрану на +{dur_str} ({extend_cost} 🪙)"
+                if extend_cost > 0
+                else f"⏳ Продлить охрану на +{dur_str}"
+            )
+            rows.append([InlineKeyboardButton(text=ext_label, callback_data="galarm:extend")])
+
+        rows.append([InlineKeyboardButton(text="📜 Лог охраны", callback_data="galarm:logs")])
 
         if is_leader:
-            move_label = (
-                f"📍 Перенести точку ({setup_cost} 🪙)"
-                if setup_cost > 0
-                else "📍 Перенести точку"
-            )
-            toggle_label = "⏸ Поставить на паузу" if is_on else "▶️ Включить охрану"
-            rows.append([InlineKeyboardButton(text=move_label, callback_data="galarm:set")])
+            toggle_label = "⏸ Пауза" if is_on else "▶️ Включить"
+            rows.append([
+                InlineKeyboardButton(text="🤝 Союзники базы", callback_data="galarm:allies"),
+            ])
             rows.append([
                 InlineKeyboardButton(text=toggle_label, callback_data="galarm:toggle"),
-                InlineKeyboardButton(text="🗑 Удалить", callback_data="galarm:del_ask"),
+                InlineKeyboardButton(text="🗑 Сбросить базу", callback_data="galarm:del_ask"),
             ])
 
     rows.append([InlineKeyboardButton(text="⬅️ В меню группировки", callback_data="group")])
@@ -1139,6 +1235,76 @@ async def group_alarm_menu(callback: CallbackQuery, db, state: FSMContext | None
         with contextlib.suppress(TelegramAPIError):
             await callback.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
         await callback.answer()
+@router.callback_query(F.data == "galarm:set")
+async def group_alarm_set_instruction(callback: CallbackQuery, db):
+    user = await db.get_user(callback.from_user.id)
+    if not user or not user["group_id"] or user["role"] != "leader":
+        await callback.answer("Подключать охрану может только Глава клана.", show_alert=True)
+        return
+
+    gid = int(user["group_id"])
+    if await db.get_group_alarm(gid):
+        await callback.answer("Охрана базы уже подключена!", show_alert=True)
+        return
+
+    eco = await db.get_economy_config()
+    if int(eco.get("eco_group_sec_enabled", 1)) == 0:
+        await callback.answer("Подключение охраны временно отключено администратором.", show_alert=True)
+        return
+
+    setup_cost = int(eco.get("eco_group_sec_setup_cost", 3000))
+    duration_hours = int(eco.get("eco_group_sec_hours", 168))
+    dur_str = _format_duration_label(duration_hours)
+    radius = int(eco.get("eco_group_sec_radius", 100))
+    warmup_min = int(eco.get("eco_group_sec_warmup_min", 15))
+    balance = int(user["balance"] or 0)
+
+    if setup_cost > 0 and balance < setup_cost:
+        await callback.answer(
+            f"❌ Недостаточно монет! Для подключения нужно {setup_cost} 🪙 (у вас {balance} 🪙).",
+            show_alert=True,
+        )
+        return
+
+    await db.create_pending_base_security(
+        group_id=gid,
+        leader_user_id=int(user["id"]),
+        leader_telegram_id=int(user["telegram_id"]),
+        leader_nick=str(user["game_nick"]),
+    )
+
+    instruction_text = (
+        "🚩 <b>Инструкция по подключению охраны базы</b>\n\n"
+        "Вам не нужно искать координаты вручную — бот привяжет охрану к вашему <b>флагштоку</b>!\n\n"
+        "<b>Выполните 3 простых шага:</b>\n"
+        f"1️⃣ Зайдите в игру персонажем <code>{html.escape(str(user['game_nick']))}</code> и подойдите к построенному <b>флагштоку</b> на вашей базе.\n"
+        "2️⃣ Повесьте флаг и <b>поднимите его</b> (если флаг уже висит наверху — немного опустите его и поднимите снова, чтобы действие записалось в лог сервера).\n"
+        "3️⃣ Подождите <b>1–2 минуты</b>, пока сервер обновит лог.\n\n"
+        "<b>Что произойдёт дальше:</b>\n"
+        f"• Бот автоматически считает координаты флагштока и установит радиус охраны <b>{radius} м</b>.\n"
+        f"• С вашего баланса спишется <b>{setup_cost} 🪙</b> (срок работы: <b>{dur_str}</b>).\n"
+        f"• Через <b>{warmup_min} мин.</b> прогрева защита активируется, и вам придёт уведомление в ЛС.\n\n"
+        "⏳ <i>Бот уже ожидает ваше действие с флагом в игре...</i>"
+    )
+
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ Отменить ожидание флага", callback_data="galarm:cancel_wait")],
+        [InlineKeyboardButton(text="⬅️ В меню охраны", callback_data="group:alarm")],
+    ])
+    with contextlib.suppress(TelegramAPIError):
+        await callback.message.edit_text(instruction_text, reply_markup=markup, parse_mode="HTML")
+    await callback.answer("⏳ Ожидаем поднятие флага в игре!")
+
+
+@router.callback_query(F.data == "galarm:cancel_wait")
+async def group_alarm_cancel_wait(callback: CallbackQuery, db):
+    user = await db.get_user(callback.from_user.id)
+    if not user or not user["group_id"] or user["role"] != "leader":
+        return
+
+    await db.remove_pending_base_security(int(user["group_id"]))
+    await callback.answer("❌ Ожидание поднятия флага отменено.", show_alert=True)
+    await group_alarm_menu(callback, db)
 
 
 @router.callback_query(F.data == "galarm:extend")
@@ -1149,8 +1315,12 @@ async def group_alarm_extend(callback: CallbackQuery, db):
         return
 
     eco = await db.get_economy_config()
-    extend_cost = int(eco.get("eco_group_alarm_extend_cost", 300))
-    add_hours = int(eco.get("eco_group_alarm_hours", 24))
+    if int(eco.get("eco_group_sec_enabled", 1)) == 0:
+        await callback.answer("Охранная система временно отключена администратором.", show_alert=True)
+        return
+
+    extend_cost = int(eco.get("eco_group_sec_extend_cost", 2500))
+    add_hours = int(eco.get("eco_group_sec_hours", 168))
 
     ok, msg_err, _ = await db.extend_group_alarm_with_payment(
         group_id=int(user["group_id"]),
@@ -1162,125 +1332,24 @@ async def group_alarm_extend(callback: CallbackQuery, db):
         await callback.answer(f"❌ {msg_err}", show_alert=True)
         return
 
-    await callback.answer(f"✅ Сигнализация продлена на +{add_hours} ч.!", show_alert=True)
+    await callback.answer(f"✅ Охрана базы продлена на +{_format_duration_label(add_hours)}!", show_alert=True)
     await group_alarm_menu(callback, db)
-
-
-@router.callback_query(F.data == "galarm:set")
-async def group_alarm_set_prompt(callback: CallbackQuery, db, state: FSMContext):
-    user = await db.get_user(callback.from_user.id)
-    if not user or not user["group_id"] or user["role"] != "leader":
-        await callback.answer("Устанавливать точку может только Глава клана.", show_alert=True)
-        return
-
-    eco = await db.get_economy_config()
-    setup_cost = int(eco.get("eco_group_alarm_setup_cost", 1000))
-    duration_hours = int(eco.get("eco_group_alarm_hours", 24))
-    radius = int(eco.get("eco_group_alarm_radius", 100))
-    balance = int(user["balance"] or 0)
-
-    if setup_cost > 0 and balance < setup_cost:
-        await callback.answer(
-            f"❌ Недостаточно средств! Нужно {setup_cost} 🪙 (у вас {balance} 🪙).",
-            show_alert=True,
-        )
-        return
-
-    await state.set_state(GroupManage.wait_alarm_coords)
-    cost_note = (
-        f"\n💰 С вашего баланса спишется <b>{setup_cost} 🪙</b> (срок работы: <b>{duration_hours} ч.</b>, радиус: <b>{radius} м</b>)."
-        if setup_cost > 0
-        else f"\n🆓 Установка бесплатная (срок работы: <b>{duration_hours} ч.</b>, радиус: <b>{radius} м</b>)."
-    )
-    await callback.message.answer(
-        "📍 <b>Установка точки сигнализации</b>\n\n"
-        "Введите игровые координаты <b>X</b> и <b>Z</b> через пробел (например: <code>4550 10250</code>) "
-        f"или /cancel для отмены:{cost_note}",
-        parse_mode="HTML",
-    )
-    await callback.answer()
-
-
-@router.message(GroupManage.wait_alarm_coords)
-async def group_alarm_set_save(message: Message, state: FSMContext, db):
-    raw = (message.text or "").strip()
-    if raw.lower() == "/cancel":
-        await state.clear()
-        await message.answer("Установка сигнализации отменена.")
-        return
-
-    user = await db.get_user(message.from_user.id)
-    if not user or not user["group_id"] or user["role"] != "leader":
-        await state.clear()
-        return
-
-    cleaned = raw.replace(",", " ").replace(";", " ")
-    parts = [p for p in cleaned.split() if p]
-    if len(parts) != 2:
-        await message.answer(
-            "❌ Неверный формат. Введите ровно два числа — координаты <b>X</b> и <b>Z</b> через пробел "
-            "(например: <code>4550 10250</code>):",
-            parse_mode="HTML",
-        )
-        return
-
-    try:
-        x = float(parts[0])
-        z = float(parts[1])
-    except ValueError:
-        await message.answer("❌ Координаты должны быть числами (например: <code>4550 10250</code>):", parse_mode="HTML")
-        return
-
-    if not (0 <= x <= 16000 and 0 <= z <= 16000):
-        await message.answer("❌ Координаты должны быть в пределах карты (от 0 до 16000).")
-        return
-
-    eco = await db.get_economy_config()
-    setup_cost = int(eco.get("eco_group_alarm_setup_cost", 1000))
-    duration_hours = int(eco.get("eco_group_alarm_hours", 24))
-    radius = float(eco.get("eco_group_alarm_radius", 100))
-
-    ok, msg_err = await db.set_group_alarm_with_payment(
-        group_id=int(user["group_id"]),
-        user_id=int(user["id"]),
-        x=x,
-        z=z,
-        cost=setup_cost,
-        radius=radius,
-        duration_hours=duration_hours,
-    )
-    await state.clear()
-
-    if not ok:
-        await message.answer(f"❌ {html.escape(msg_err)}", parse_mode="HTML")
-        return
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🚨 Открыть меню сигнализации", callback_data="group:alarm")]
-    ])
-    await message.answer(
-        f"✅ <b>Сигнализация установлена!</b>\n"
-        f"📍 Точка: <code>X: {x:.1f} | Z: {z:.1f}</code> (радиус {int(radius)} м)\n"
-        f"⏳ Оплачено на <b>{duration_hours} ч.</b>",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
 
 
 @router.callback_query(F.data == "galarm:toggle")
 async def group_alarm_toggle(callback: CallbackQuery, db):
     user = await db.get_user(callback.from_user.id)
     if not user or not user["group_id"] or user["role"] != "leader":
-        await callback.answer("Управлять сигнализацией может только Глава.", show_alert=True)
+        await callback.answer("Управлять охраной может только Глава.", show_alert=True)
         return
 
     new_state = await db.toggle_group_alarm(int(user["group_id"]))
     if new_state is None:
-        await callback.answer("Сигнализация не найдена.", show_alert=True)
+        await callback.answer("Охрана базы не найдена.", show_alert=True)
         return
 
     await callback.answer(
-        "🟢 Сигнализация включена!" if new_state else "⏸ Сигнализация поставлена на паузу.",
+        "🟢 Охрана базы включена!" if new_state else "⏸ Охрана базы поставлена на паузу.",
         show_alert=True,
     )
     await group_alarm_menu(callback, db)
@@ -1290,15 +1359,15 @@ async def group_alarm_toggle(callback: CallbackQuery, db):
 async def group_alarm_delete_confirm(callback: CallbackQuery, db):
     user = await db.get_user(callback.from_user.id)
     if not user or not user["group_id"] or user["role"] != "leader":
-        await callback.answer("Удалить сигнализацию может только Глава.", show_alert=True)
+        await callback.answer("Сбросить охрану может только Глава.", show_alert=True)
         return
 
     markup = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="🗑 Да, удалить", callback_data="galarm:del_yes"),
+        InlineKeyboardButton(text="🗑 Да, сбросить", callback_data="galarm:del_yes"),
         InlineKeyboardButton(text="❌ Отмена", callback_data="group:alarm"),
     ]])
     await callback.message.edit_text(
-        "⚠️ <b>Удалить точку сигнализации?</b>\nОставшееся оплаченное время сгорит.",
+        "⚠️ <b>Сбросить координаты и охрану базы?</b>\nОставшееся оплаченное время сгорит.",
         reply_markup=markup,
         parse_mode="HTML",
     )
@@ -1312,5 +1381,207 @@ async def group_alarm_delete_execute(callback: CallbackQuery, db):
         return
 
     await db.delete_group_alarm(int(user["group_id"]))
-    await callback.answer("🗑 Точка сигнализации удалена.", show_alert=True)
+    await callback.answer("🗑 Охрана базы сброшена.", show_alert=True)
     await group_alarm_menu(callback, db)
+
+
+@router.callback_query(F.data == "galarm:logs")
+async def group_alarm_logs_view(callback: CallbackQuery, db):
+    user = await db.get_user(callback.from_user.id)
+    if not user or not user["group_id"]:
+        return
+
+    logs = await db.get_group_alarm_logs(int(user["group_id"]), limit=15)
+    msk = timezone(timedelta(hours=3))
+    ev_titles = {
+        "intruder": "🚨 Обнаружен чужак",
+        "logout_warn": "🚪 Выход из игры (таймер)",
+        "ban_dismantle": "🪓 Бан за разбор базы",
+        "ban_logout": "⛔ Бан за невозврат в игру",
+    }
+
+    lines = ["📜 <b>Журнал срабатываний охраны (последние 15):</b>\n"]
+    if not logs:
+        lines.append("<i>Записей пока нет — периметр чист.</i>")
+    else:
+        for row in logs:
+            try:
+                dt_msk = datetime.strptime(str(row["created_at"])[:19], "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=timezone.utc
+                ).astimezone(msk).strftime("%d.%m %H:%M")
+            except ValueError:
+                dt_msk = str(row["created_at"])[:16]
+            title = ev_titles.get(str(row["event_type"]), str(row["event_type"]))
+            nick = html.escape(str(row["intruder_nick"]))
+            det = f" — <i>{html.escape(str(row['details']))}</i>" if row["details"] else ""
+            lines.append(f"• <code>{dt_msk}</code> | {title}: <code>{nick}</code>{det}")
+
+    markup = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ Назад к охране", callback_data="group:alarm")]
+    ])
+    with contextlib.suppress(TelegramAPIError):
+        await callback.message.edit_text("\n".join(lines), reply_markup=markup, parse_mode="HTML")
+    await callback.answer()
+# ==========================================
+# БЕЛЫЙ СПИСОК СОЮЗНИКОВ ОХРАНЯЕМОЙ БАЗЫ
+# ==========================================
+
+@router.callback_query(F.data == "galarm:allies")
+async def group_alarm_allies_menu(callback: CallbackQuery, db, state: FSMContext | None = None):
+    if state:
+        await state.clear()
+    user = await db.get_user(callback.from_user.id)
+    if not user or not user["group_id"] or user["role"] != "leader":
+        await callback.answer("Управлять союзниками базы может только Глава клана.", show_alert=True)
+        return
+
+    gid = int(user["group_id"])
+    allies = await db.get_group_alarm_allies(gid)
+    rows: list[list[InlineKeyboardButton]] = []
+
+    for a in allies:
+        icon = "🏴" if a["ally_type"] == "clan" else "👤"
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🗑 {icon} {a['ally_label']}",
+                callback_data=f"galarm:ally_del:{a['id']}",
+            )
+        ])
+
+    rows.append([
+        InlineKeyboardButton(text="🏴 Добавить клан", callback_data="galarm:ally_add_clan"),
+        InlineKeyboardButton(text="👤 Добавить игрока", callback_data="galarm:ally_add_player"),
+    ])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад к охране", callback_data="group:alarm")])
+
+    text = (
+        "🤝 <b>Белый список союзников базы</b>\n\n"
+        "На союзников не срабатывает сигнализация и автобаны охраны.\n"
+        + ("Нажмите на запись, чтобы удалить:" if allies else "\n<i>Список союзников пока пуст.</i>")
+    )
+    with contextlib.suppress(TelegramAPIError):
+        await callback.message.edit_text(
+            text,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+            parse_mode="HTML",
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("galarm:ally_del:"))
+async def group_alarm_ally_delete(callback: CallbackQuery, db):
+    user = await db.get_user(callback.from_user.id)
+    if not user or not user["group_id"] or user["role"] != "leader":
+        return
+    ally_id = int(callback.data.split(":", 2)[2])
+    await db.remove_group_alarm_ally(int(user["group_id"]), ally_id)
+    await callback.answer("🗑 Удалено из списка союзников.", show_alert=True)
+    await group_alarm_allies_menu(callback, db)
+
+
+@router.callback_query(F.data == "galarm:ally_add_clan")
+async def group_alarm_ally_pick_clan(callback: CallbackQuery, db):
+    user = await db.get_user(callback.from_user.id)
+    if not user or not user["group_id"] or user["role"] != "leader":
+        return
+    gid = int(user["group_id"])
+    clans = await db.fetchall(
+        "SELECT id, name, tag FROM groups WHERE id != ? ORDER BY name ASC LIMIT 30",
+        (gid,),
+    )
+    if not clans:
+        await callback.answer("На сервере пока нет других кланов.", show_alert=True)
+        return
+
+    rows = [
+        [InlineKeyboardButton(text=f"🏴 {c['name']} [{c['tag']}]", callback_data=f"galarm:ally_clan_ok:{c['id']}")]
+        for c in clans
+    ]
+    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="galarm:allies")])
+    await callback.message.edit_text(
+        "Выберите союзную группировку:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("galarm:ally_clan_ok:"))
+async def group_alarm_ally_save_clan(callback: CallbackQuery, db):
+    user = await db.get_user(callback.from_user.id)
+    if not user or not user["group_id"] or user["role"] != "leader":
+        return
+    target_gid = int(callback.data.split(":", 2)[2])
+    target_clan = await db.fetchone("SELECT id, name, tag FROM groups WHERE id = ?", (target_gid,))
+    if not target_clan:
+        await callback.answer("Клан не найден.", show_alert=True)
+        return
+
+    eco = await db.get_economy_config()
+    max_allies = int(eco.get("eco_group_sec_max_allies", 5))
+    ok, err = await db.add_group_alarm_ally(
+        group_id=int(user["group_id"]),
+        ally_type="clan",
+        ally_target_id=target_gid,
+        ally_label=f"{target_clan['name']} [{target_clan['tag']}]",
+        max_allies=max_allies,
+    )
+    if not ok:
+        await callback.answer(f"❌ {err}", show_alert=True)
+        return
+    await callback.answer("✅ Союзный клан добавлен!", show_alert=True)
+    await group_alarm_allies_menu(callback, db)
+
+
+@router.callback_query(F.data == "galarm:ally_add_player")
+async def group_alarm_ally_prompt_player(callback: CallbackQuery, db, state: FSMContext):
+    user = await db.get_user(callback.from_user.id)
+    if not user or not user["group_id"] or user["role"] != "leader":
+        return
+    await state.set_state(GroupManage.wait_ally_nick)
+    await callback.message.answer(
+        "Введите <b>игровой ник</b> союзника (или <code>/cancel</code> для отмены):",
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@router.message(GroupManage.wait_ally_nick)
+async def group_alarm_ally_save_player(message: Message, db, state: FSMContext):
+    raw = (message.text or "").strip()
+    if raw.lower() == "/cancel":
+        await state.clear()
+        await message.answer("Отменено.")
+        return
+
+    user = await db.get_user(message.from_user.id)
+    if not user or not user["group_id"] or user["role"] != "leader":
+        await state.clear()
+        return
+
+    target = await db.get_user_by_nick(raw)
+    if not target:
+        await message.answer("❌ Игрок не найден в базе бота. Введите точный игровой ник или /cancel:")
+        return
+
+    eco = await db.get_economy_config()
+    max_allies = int(eco.get("eco_group_sec_max_allies", 5))
+    ok, err = await db.add_group_alarm_ally(
+        group_id=int(user["group_id"]),
+        ally_type="player",
+        ally_target_id=int(target["id"]),
+        ally_label=str(target["game_nick"]),
+        max_allies=max_allies,
+    )
+    await state.clear()
+    if not ok:
+        await message.answer(f"❌ {html.escape(err)}", parse_mode="HTML")
+        return
+
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🤝 К списку союзников", callback_data="galarm:allies")]
+    ])
+    await message.answer(
+        f"✅ Игрок <code>{html.escape(str(target['game_nick']))}</code> добавлен в союзники базы!",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
