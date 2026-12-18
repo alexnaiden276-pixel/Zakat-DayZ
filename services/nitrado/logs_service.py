@@ -437,7 +437,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
     async def get_online_players_from_logs(self) -> list[str]:
         nicks, _ = await self.get_online_players_with_positions()
         return nicks
-        @staticmethod
+    @staticmethod
     def _collect_new_items_from_texts(
         recent_files: list[tuple[str, str]],
         last_file_name: str | None,
