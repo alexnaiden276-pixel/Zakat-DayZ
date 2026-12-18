@@ -109,7 +109,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                 return self._api_adm_cache_files[:limit]
 
             session: aiohttp.ClientSession = await self._get_session()
-            base_url: str = getattr(self, "BASE_URL", "https://nitrado.net")
+            base_url: str = getattr(self, "BASE_URL", "https://api.nitrado.net")
             service_id: str = str(getattr(self, "service_id"))
 
             ni_user = await self._resolve_nitrado_username()
