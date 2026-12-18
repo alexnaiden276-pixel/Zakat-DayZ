@@ -1,13 +1,13 @@
 import asyncio
+from ftplib import FTP, error_perm
+from io import BytesIO
 import json
 import logging
 import math
 import os
+from pathlib import Path
 import re
 import tempfile
-from ftplib import FTP, error_perm
-from io import BytesIO
-from pathlib import Path
 from typing import Any
 
 from services.nitrado.ftp_client import NitradoFTPMixin
@@ -48,6 +48,10 @@ class NitradoControlMixin(NitradoFTPMixin):
             return []
         raw_bans = (settings_dict.get("general") or {}).get("bans", "") or ""
         return [line.strip() for line in str(raw_bans).splitlines() if line.strip()]
+
+    async def get_banned_players(self) -> list[str]:
+        """Алиас для совместимости с handlers/ban_admin.py."""
+        return await self.get_ban_list()
 
     async def ban_player(self, identifier: str) -> bool:
         """Добавляет ник/ID игрока в бан-лист Nitrado (general.bans) с защитой от затирания при сбое сети."""
@@ -387,6 +391,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             return True, f"Очищено файлов сохранения: {removed_files}."
         finally:
             NitradoFTPMixin._close_ftp(ftp)
+
     @staticmethod
     def _set_vehicles_nominal_sync(
         host: str,
@@ -403,7 +408,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             if not mission_dir:
                 return False, None
 
-            events_path = NitradoFTPMixin._resolve_events_xml_path(ftp, mission_dir)
+            events_path = NitradoControlMixin._resolve_events_xml_path(ftp, mission_dir)
             if not zero_mode and backup_xml:
                 NitradoFTPMixin._atomic_ftp_write(ftp, events_path, backup_xml.encode("utf-8"))
                 return True, None
@@ -437,7 +442,6 @@ class NitradoControlMixin(NitradoFTPMixin):
             return True, original_xml
         finally:
             NitradoFTPMixin._close_ftp(ftp)
-
     async def restore_pending_events_backup(self) -> bool:
         """
         Проверяет при старте бота, не остался ли незавершённый бэкап events.xml после вайпа авто.
@@ -551,6 +555,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         if not ok_clean:
             return False, msg
         return True, f"Полный вайп завершён. {msg} Сервер запускается."
+
     # ==================== УПРАВЛЕНИЕ СЕЗОНАМИ И ПОГОДОЙ ====================
 
     @staticmethod
@@ -665,7 +670,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         updated_json = json.dumps(data, ensure_ascii=False, indent=4)
         NitradoFTPMixin._atomic_ftp_write(ftp, "cfggameplay.json", updated_json.encode("utf-8"))
         return True
-
     @staticmethod
     def _apply_season_ftp_sync(
         host: str,
