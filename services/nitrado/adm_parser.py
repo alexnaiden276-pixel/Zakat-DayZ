@@ -58,32 +58,32 @@ HIT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Паттерн постройки/установки объектов игроком (placed, built, deployed + Base64 ID)
+# Паттерн постройки/установки объектов игроком (с поддержкой слитного ")Built" и "has built/placed/deployed")
 BUILD_ACTION_PATTERN = re.compile(
     r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<nick>[^"]+)"'
     r'\s*\(id=(?P<id>[^,\s)]+)\s*,?\s*pos=<(?P<x>-?\d+(?:\.\d+)?)\s*,\s*(?P<z>-?\d+(?:\.\d+)?)\s*,\s*(?P<y>-?\d+(?:\.\d+)?)>\)'
-    r'\s*:?\s*(?:placed|built|deployed)\s+(?P<item>.+?)\s*$',
+    r'\s*:?\s*(?:has\s+)?(?:placed|built|deployed)\s+(?P<item>.+?)\s*$',
     re.IGNORECASE,
 )
 
-# Паттерн разбора/демонтажа построек игроком (dismantled, folded, unmounted, packed, torn down)
+# Паттерн разбора/демонтажа построек игроком (с поддержкой ")Dismantled" и "has dismantled/folded/unmounted")
 DISMANTLE_ACTION_PATTERN = re.compile(
     r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<nick>[^"]+)"'
     r'\s*\(id=(?P<id>[^,\s)]+)\s*,?\s*pos=<(?P<x>-?\d+(?:\.\d+)?)\s*,\s*(?P<z>-?\d+(?:\.\d+)?)\s*,\s*(?P<y>-?\d+(?:\.\d+)?)>\)'
-    r'\s*:?\s*(?:dismantled|folded|unmounted|packed|torn\s+down)\s+(?P<item>.+?)\s*$',
+    r'\s*:?\s*(?:has\s+)?(?:dismantled|folded|unmounted|packed|torn\s+down)\s+(?P<item>.+?)\s*$',
     re.IGNORECASE,
 )
 
-# Паттерн поднятия/опускания флага на флагштоке в DayZ .ADM логах
+# Паттерн поднятия/опускания флага на флагштоке ("has raised Flag_... on TerritoryFlag at <X, Y, Z>")
 FLAG_ACTION_PATTERN = re.compile(
     r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<nick>[^"]+)"'
     r'\s*\(id=(?P<id>[^,\s)]+)\s*,?\s*pos=<(?P<x>-?\d+(?:\.\d+)?)\s*,\s*(?P<z>-?\d+(?:\.\d+)?)\s*,\s*(?P<y>-?\d+(?:\.\d+)?)>\)'
-    r'\s*:?\s*(?:raised|lowered|mounted|attached)\s+.*?(?:flag|territoryflag).*$',
+    r'\s*:?\s*(?:has\s+)?(?:raised|lowered|mounted|attached)\s+.*?(?:flag|territoryflag)'
+    r'(?:.*?\bat\s*<(?P<fx>-?\d+(?:\.\d+)?)\s*,\s*(?P<fy>-?\d+(?:\.\d+)?)\s*,\s*(?P<fz>-?\d+(?:\.\d+)?)>)?.*$',
     re.IGNORECASE,
 )
 def line_hash(line: str) -> str:
     return hashlib.sha1(line.strip().encode("utf-8", errors="ignore")).hexdigest()
-
 
 def parse_adm_seconds(time_str: str) -> int | None:
     try:
@@ -91,7 +91,6 @@ def parse_adm_seconds(time_str: str) -> int | None:
         return h * 3600 + m * 60 + s
     except Exception:
         return None
-
 
 def adm_elapsed_seconds(older_time: str, newer_time: str) -> int | None:
     """Возвращает разницу в секундах от older_time до newer_time с учётом перехода через полночь."""
@@ -104,7 +103,6 @@ def adm_elapsed_seconds(older_time: str, newer_time: str) -> int | None:
         diff += 86400
     return max(0, diff)
 
-
 def is_within_seconds(t1: str, t2: str, max_diff: int = 3) -> bool:
     s1 = parse_adm_seconds(t1)
     s2 = parse_adm_seconds(t2)
@@ -114,7 +112,6 @@ def is_within_seconds(t1: str, t2: str, max_diff: int = 3) -> bool:
     if diff > 43200:
         diff = 86400 - diff
     return diff <= max_diff
-
 
 def calc_distance_2d(
     kx: str | None,
@@ -131,7 +128,6 @@ def calc_distance_2d(
         return round(math.hypot(dx, dz), 1)
     except (TypeError, ValueError):
         return 0.0
-
 
 def extract_new_lines(lines: list[str], stop_at_hash: str | None) -> list[str]:
     """Возвращает только новые строки лога после строки с хэшем stop_at_hash."""
@@ -276,15 +272,18 @@ def parse_adm_autoban_events(
         flag_m = FLAG_ACTION_PATTERN.match(line)
         if flag_m:
             d = flag_m.groupdict()
+            flag_x = float(d["fx"]) if d.get("fx") is not None else float(d["x"])
+            flag_z = float(d["fz"]) if d.get("fz") is not None else float(d["z"])
+            flag_y = float(d["fy"]) if d.get("fy") is not None else float(d["y"])
             events.append({
                 "type": "flag_raise",
                 "file": file_name,
                 "time": d["time"],
                 "nick": d["nick"],
                 "player_id": d["id"],
-                "x": float(d["x"]),
-                "y": float(d["y"]),
-                "z": float(d["z"]),
+                "x": flag_x,
+                "y": flag_y,
+                "z": flag_z,
             })
             continue
 
