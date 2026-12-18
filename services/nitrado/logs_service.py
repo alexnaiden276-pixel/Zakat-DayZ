@@ -683,3 +683,13 @@ class NitradoLogsMixin(NitradoFTPMixin):
         if not recent_files:
             return None
         return recent_files[0][0]
+    async def get_latest_adm_filename(self) -> str | None:
+        """Возвращает имя самого свежего .ADM лог-файла (для отслеживания рестарта в monitoring.py)."""
+        recent_files = await self._get_recent_adm_files(limit=1, context="MONITOR_ADM")
+        if not recent_files:
+            return None
+        return recent_files[0][0]
+
+    async def collect_recent_players_from_adm(self, limit: int = 2) -> dict[str, str]:
+        """Алиас для совместимости с _process_pending_registrations в services/kill_logging.py."""
+        return await self.get_recent_players_from_logs(limit=limit)
