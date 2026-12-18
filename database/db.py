@@ -137,6 +137,7 @@ CREATE TABLE IF NOT EXISTS group_alarm_logs (
     details TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     telegram_id INTEGER NOT NULL UNIQUE,
@@ -230,6 +231,7 @@ CREATE TABLE IF NOT EXISTS pvp_kills (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+
 CREATE TABLE IF NOT EXISTS autoban_zones (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     kind TEXT NOT NULL,
@@ -301,6 +303,8 @@ CREATE INDEX IF NOT EXISTS idx_tickets_user_status ON tickets(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_ticket_messages_admin_msg ON ticket_messages(admin_message_id);
 CREATE INDEX IF NOT EXISTS idx_group_alarm_logs_gid ON group_alarm_logs(group_id, id);
 """
+
+
 class Database:
     def __init__(self, path: str):
         self.path = path
@@ -318,7 +322,6 @@ class Database:
             yield conn
         finally:
             await conn.close()
-
     async def init(self) -> None:
         async with self.connect() as db:
             await db.executescript(SCHEMA)
@@ -401,6 +404,7 @@ class Database:
                    last_triggered_at TEXT
                )"""
         )
+
         alarm_cols = await _get_columns("group_alarms")
         if "activates_at" not in alarm_cols:
             await db.execute("ALTER TABLE group_alarms ADD COLUMN activates_at TEXT")
@@ -487,7 +491,6 @@ class Database:
             await db.execute("ALTER TABLE ticket_messages ADD COLUMN media_type TEXT")
         if "media_file_id" not in tmsg_cols:
             await db.execute("ALTER TABLE ticket_messages ADD COLUMN media_file_id TEXT")
-
     async def execute(self, query: str, params: tuple = ()) -> int:
         async with self.connect() as db:
             cursor = await db.execute(query, params)
@@ -621,7 +624,6 @@ class Database:
                 rows_to_insert,
             )
             await db.commit()
-
     async def get_cached_player_by_short_id(self, short_id: str) -> tuple[str, str] | None:
         """Возвращает (game_nick, full_id) из локального кэша БД."""
         row = await self.fetchone(
@@ -629,6 +631,25 @@ class Database:
             (short_id.strip().lower(),),
         )
         return (str(row["game_nick"]), str(row["full_id"])) if row else None
+
+    async def get_known_player_full_id_by_nick(self, game_nick: str) -> str | None:
+        """Возвращает сохранённый 44-символьный Bohemia/PSN ID игрока из кэша known_players."""
+        row = await self.fetchone(
+            """SELECT full_id FROM known_players
+               WHERE game_nick = ? COLLATE NOCASE AND full_id IS NOT NULL AND full_id != ''
+               ORDER BY updated_at DESC LIMIT 1""",
+            (game_nick.strip(),),
+        )
+        return str(row["full_id"]).strip() if row else None
+
+    async def get_known_player_nick_by_full_id(self, full_id: str) -> str | None:
+        """Возвращает игровой ник по 44-символьному Bohemia/PSN ID из кэша known_players."""
+        row = await self.fetchone(
+            """SELECT game_nick FROM known_players
+               WHERE full_id = ? COLLATE NOCASE LIMIT 1""",
+            (full_id.strip(),),
+        )
+        return str(row["game_nick"]).strip() if row else None
 
     async def add_pending_registration(self, telegram_id: int, short_id: str) -> None:
         """Ставит заявку игрока в очередь ожидания обновления логов."""
@@ -688,6 +709,7 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
     # ==================== ЭКОНОМИКА И ТРАНЗАКЦИИ ====================
 
     async def claim_daily_bonus(self, telegram_id: int) -> tuple[bool, str]:
@@ -831,6 +853,7 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
+
     # ==================== PVP-ЭКОНОМИКА И СТАТИСТИКА ====================
 
     async def get_player_rank_and_streak(self, game_nick: str) -> tuple[int | None, int]:
@@ -1006,7 +1029,6 @@ class Database:
             "UPDATE users SET deaths = deaths + 1, killstreak = 0 WHERE game_nick = ? COLLATE NOCASE",
             (victim_nick.strip(),),
         )
-
     # ==================== МАГАЗИН, КАТЕГОРИИ И ЗАКАЗЫ ====================
 
     async def get_shop_categories(self) -> list[aiosqlite.Row]:
@@ -1122,6 +1144,8 @@ class Database:
     async def delete_subcategory(self, sub_id: int) -> None:
         """Удаляет подкатегорию; товары из неё остаются в корне категории (subcategory_id = NULL)."""
         await self.execute("DELETE FROM shop_subcategories WHERE id = ?", (sub_id,))
+
+
     async def get_shop_items(self, category: str, subcategory_id: int | None = None) -> list[aiosqlite.Row]:
         if subcategory_id is None:
             return await self.fetchall(
@@ -1382,7 +1406,6 @@ class Database:
                WHERE id = ?""",
             (ticket_id,),
         )
-
     async def get_player_support_context(self, user_id: int) -> dict:
         """Собирает досье игрока для отображения в админ-карточке тикета."""
         user = await self.fetchone(
@@ -1433,6 +1456,7 @@ class Database:
                  AND COALESCE(t.updated_at, t.created_at) <= datetime('now', ?)""",
             (cutoff,),
         )
+
     # ==================== ГРУППИРОВКИ И КЛАНОВЫЕ ФЛАГИ ====================
 
     async def get_group_members(self, group_id: int) -> list[aiosqlite.Row]:
@@ -1651,7 +1675,6 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
-
     async def dissolve_group_by_id(self, group_id: int) -> tuple[int | None, bool]:
         """Удаляет группу из БД и возвращает (topic_message_id, topic_has_photo)."""
         group = await self.fetchone(
@@ -1675,6 +1698,7 @@ class Database:
                 await db.rollback()
                 raise
         return msg_id, has_photo
+
     # ==================== ЕДИНАЯ ОХРАНА КЛАНОВЫХ БАЗ ====================
 
     async def get_group_alarm(self, group_id: int) -> aiosqlite.Row | None:
@@ -1807,7 +1831,6 @@ class Database:
             except Exception:
                 await db.rollback()
                 raise
-
     async def extend_group_alarm_with_payment(
         self,
         group_id: int,
@@ -1919,6 +1942,7 @@ class Database:
 
     async def remove_pending_base_security(self, group_id: int) -> None:
         await self.execute("DELETE FROM pending_base_security WHERE group_id = ?", (group_id,))
+
     # ==================== БЕЛЫЙ СПИСОК СОЮЗНИКОВ И ЖУРНАЛ ОХРАНЫ ====================
 
     async def get_group_alarm_allies(self, group_id: int) -> list[aiosqlite.Row]:
@@ -1999,7 +2023,6 @@ class Database:
                )""",
             (group_id, group_id),
         )
-
     async def get_group_alarm_logs(self, group_id: int, limit: int = 15) -> list[aiosqlite.Row]:
         return await self.fetchall(
             """SELECT * FROM group_alarm_logs
@@ -2007,6 +2030,7 @@ class Database:
                ORDER BY id DESC LIMIT ?""",
             (group_id, int(limit)),
         )
+
     # ==================== ЗОНЫ ГЕО-АВТОБАНА И ВРЕМЕННЫЕ БАНЫ ====================
 
     async def get_autoban_zones(self, kind: str | None = None) -> list[aiosqlite.Row]:
@@ -2097,6 +2121,7 @@ class Database:
 
     async def remove_temp_ban(self, game_nick: str) -> None:
         await self.execute("DELETE FROM temp_bans WHERE game_nick = ? COLLATE NOCASE", (game_nick.strip(),))
+
     # ==================== ОПАСНЫЕ ЗОНЫ (КРОВАВЫЙ ЧАС) ====================
 
     async def get_hotzone_presets(self, only_enabled: bool = False) -> list[aiosqlite.Row]:
