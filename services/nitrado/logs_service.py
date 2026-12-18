@@ -437,12 +437,12 @@ class NitradoLogsMixin(NitradoFTPMixin):
     async def get_online_players_from_logs(self) -> list[str]:
         nicks, _ = await self.get_online_players_with_positions()
         return nicks
-    @staticmethod
+        @staticmethod
     def _collect_new_items_from_texts(
         recent_files: list[tuple[str, str]],
         last_file_name: str | None,
         last_line_hash: str | None,
-        line_parser: Callable[[str], list[dict[str, Any]]],
+        line_parser: Callable[[str, str], list[dict[str, Any]]],
     ) -> tuple[list[dict[str, Any]], str | None, str | None]:
         """
         Универсальный инкрементальный обход .ADM файлов (от старых к новым)
@@ -485,13 +485,15 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         begin_line = idx + 1
                         break
 
-            for ln in lines[begin_line:]:
-                collected.extend(line_parser(ln))
+            new_lines = lines[begin_line:]
+            if new_lines:
+                collected.extend(line_parser(fname, "\n".join(new_lines)))
 
             final_file = fname
             final_hash = line_hash(lines[-1])
 
         return collected, final_file, final_hash
+
 
     async def get_new_kills_and_deaths(
         self,
