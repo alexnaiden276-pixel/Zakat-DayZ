@@ -65,8 +65,6 @@ def format_ban_hours(hours: int) -> str:
             return f"{days} дня ({h} ч.)"
         return f"{days} дней ({h} ч.)"
     return f"{h} ч."
-
-
 def _main_ban_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -265,8 +263,6 @@ async def _execute_manual_ban(
     else:
         with contextlib.suppress(TelegramBadRequest):
             await target.message.edit_text(res_text, reply_markup=_main_ban_markup(), parse_mode="HTML")
-
-
 @router.callback_query(BanAdminStates.wait_manual_ban_hours, F.data.startswith("ban:mhours:"))
 async def ban_add_hours_cb(callback: CallbackQuery, db, nitrado_api, settings, state: FSMContext):
     if not _is_admin(callback.from_user.id, settings):
@@ -297,6 +293,8 @@ async def ban_add_hours_msg(message: Message, db, nitrado_api, settings, state: 
         return
 
     await _execute_manual_ban(message, db, nitrado_api, settings, state, hours)
+
+
 def _format_temp_ban_remaining(expires_at_str: str) -> str:
     try:
         exp_dt = datetime.fromisoformat(str(expires_at_str))
@@ -332,14 +330,23 @@ async def _render_ban_list(target: Message | CallbackQuery, db, nitrado_api, sta
     else:
         text = (
             f"🚫 <b>Забаненные игроки ({len(banned)}):</b>\n\n"
-            "Нажмите на ник, чтобы <b>разбанить</b> игрока:"
+            "Нажмите на игрока, чтобы <b>разбанить</b> его:"
         )
         rows = []
-        for idx, nick in enumerate(banned[:40]):
-            exp_str = temp_map.get(nick.strip().lower())
+        for idx, raw_entry in enumerate(banned[:40]):
+            clean_entry = raw_entry.strip()
+            resolved_nick = None
+            if len(clean_entry) >= 30 and hasattr(db, "get_known_player_nick_by_full_id"):
+                resolved_nick = await db.get_known_player_nick_by_full_id(clean_entry)
+
+            display_name = resolved_nick or (
+                f"{clean_entry[:8]}…{clean_entry[-6:]}" if len(clean_entry) >= 30 else clean_entry
+            )
+            lookup_key = (resolved_nick or clean_entry).lower()
+            exp_str = temp_map.get(lookup_key)
             suffix = f" ({_format_temp_ban_remaining(exp_str)})" if exp_str else " (навсегда)"
             rows.append([
-                InlineKeyboardButton(text=f"🔓 {nick}{suffix}", callback_data=f"ban:unban_idx:{idx}")
+                InlineKeyboardButton(text=f"🔓 {display_name}{suffix}", callback_data=f"ban:unban_idx:{idx}")
             ])
         rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="ban:menu")])
         markup = InlineKeyboardMarkup(inline_keyboard=rows)
@@ -349,7 +356,6 @@ async def _render_ban_list(target: Message | CallbackQuery, db, nitrado_api, sta
     else:
         with contextlib.suppress(TelegramBadRequest):
             await target.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
-
 
 @router.callback_query(F.data == "ban:list")
 async def ban_list_show(callback: CallbackQuery, db, nitrado_api, settings, state: FSMContext):
@@ -373,13 +379,20 @@ async def ban_unban_by_index(callback: CallbackQuery, db, nitrado_api, settings,
         await _render_ban_list(callback, db, nitrado_api, state)
         return
 
-    target = cached[idx]
-    ok = await nitrado_api.unban_player(target)
+    target = cached[idx].strip()
+    resolved_nick = None
+    if len(target) >= 30 and hasattr(db, "get_known_player_nick_by_full_id"):
+        resolved_nick = await db.get_known_player_nick_by_full_id(target)
+
+    ok = await nitrado_api.unban_player(target, db=db)
     if ok:
         await db.remove_temp_ban(target)
-        await callback.answer(f"✅ Игрок {target} разбанен!", show_alert=True)
+        if resolved_nick:
+            await db.remove_temp_ban(resolved_nick)
+        label = resolved_nick or target
+        await callback.answer(f"✅ Игрок {label} разбанен!", show_alert=True)
     else:
-        await callback.answer(f"❌ Ошибка разбана {target}.", show_alert=True)
+        await callback.answer(f"❌ Ошибка разбана {resolved_nick or target}.", show_alert=True)
 
     await _render_ban_list(callback, db, nitrado_api, state)
 
@@ -393,7 +406,7 @@ async def ban_unban_direct(callback: CallbackQuery, db, nitrado_api, settings):
     if not target:
         return
 
-    ok = await nitrado_api.unban_player(target)
+    ok = await nitrado_api.unban_player(target, db=db)
     if ok:
         await db.remove_temp_ban(target)
         await callback.answer(f"✅ Игрок {target} разбанен!", show_alert=True)
@@ -405,6 +418,8 @@ async def ban_unban_direct(callback: CallbackQuery, db, nitrado_api, settings):
             )
     else:
         await callback.answer(f"❌ Не удалось разбанить {target}.", show_alert=True)
+
+
 # ==================== ЗОНЫ ГЕО-АВТОБАНА ====================
 
 def _kind_title(kind: str) -> str:
@@ -421,8 +436,6 @@ def _default_zone_reason(kind: str) -> str:
         "kill": "PvP-убийство в запретной зоне",
         "logout": "Выход из игры в запретной зоне (не вернулся за 15 мин.)",
     }.get(kind, "Нарушение правил сервера")
-
-
 async def _render_zones_list(target: Message | CallbackQuery, db, kind: str) -> None:
     zones = await db.get_autoban_zones(kind)
     title = _kind_title(kind)
@@ -490,6 +503,8 @@ async def aban_add_start(callback: CallbackQuery, settings, state: FSMContext):
         parse_mode="HTML",
     )
     await callback.answer()
+
+
 @router.message(BanAdminStates.wait_zone_name)
 async def aban_process_name(message: Message, settings, state: FSMContext):
     if not _is_admin(message.from_user.id, settings):
@@ -513,8 +528,6 @@ async def aban_process_name(message: Message, settings, state: FSMContext):
         "(например: <code>3715 5980</code>):",
         parse_mode="HTML",
     )
-
-
 @router.message(BanAdminStates.wait_zone_coords)
 async def aban_process_coords(message: Message, settings, state: FSMContext):
     if not _is_admin(message.from_user.id, settings):
@@ -545,7 +558,6 @@ async def aban_process_coords(message: Message, settings, state: FSMContext):
         "Шаг 3/5: Введите <b>радиус зоны в метрах</b> (например: <code>300</code>):",
         parse_mode="HTML",
     )
-
 
 @router.message(BanAdminStates.wait_zone_radius)
 async def aban_process_radius(message: Message, settings, state: FSMContext):
@@ -619,8 +631,6 @@ async def aban_process_reason(message: Message, settings, state: FSMContext):
         reply_markup=markup,
         parse_mode="HTML",
     )
-
-
 async def _finalize_autoban_zone(target: Message | CallbackQuery, db, state: FSMContext, ban_hours: int) -> None:
     data = await state.get_data()
     kind = data["zone_kind"]
@@ -692,6 +702,7 @@ async def aban_process_ban_hours_msg(message: Message, db, settings, state: FSMC
 
     await _finalize_autoban_zone(message, db, state, hours)
 
+
 # ==================== АДМИН-НАСТРОЙКИ: ОХРАНА КЛАНОВЫХ БАЗ ====================
 
 _CLAN_SEC_PARAMS: dict[str, tuple[str, int, int]] = {
@@ -707,8 +718,6 @@ _CLAN_SEC_PARAMS: dict[str, tuple[str, int, int]] = {
     "eco_group_sec_min_zone_dist": ("Мин. дистанция до запретных/опасных зон сервера (в метрах, например 300)", 0, 5000),
     "eco_group_sec_max_allies": ("Макс. записей в белом списке союзников базы", 0, 50),
 }
-
-
 async def _render_clan_sec_admin(target: Message | CallbackQuery, db) -> None:
     eco = await db.get_economy_config()
     sec_on = int(eco.get("eco_group_sec_enabled", 1)) == 1
@@ -802,14 +811,11 @@ async def _render_clan_sec_admin(target: Message | CallbackQuery, db) -> None:
             InlineKeyboardButton(text="⬅️ Назад в меню банов", callback_data="ban:menu"),
         ],
     ])
-
     if isinstance(target, Message):
         await target.answer(text, reply_markup=markup, parse_mode="HTML")
     else:
         with contextlib.suppress(TelegramBadRequest):
             await target.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
-
-
 @router.callback_query(F.data == "ban:clan_sec")
 async def ban_clan_sec_menu(callback: CallbackQuery, db, settings, state: FSMContext):
     if not _is_admin(callback.from_user.id, settings):
@@ -817,6 +823,8 @@ async def ban_clan_sec_menu(callback: CallbackQuery, db, settings, state: FSMCon
     await state.set_state(None)
     await _render_clan_sec_admin(callback, db)
     await callback.answer()
+
+
 @router.callback_query(F.data == "csec:ban_term")
 async def ban_clan_sec_ban_term_menu(callback: CallbackQuery, db, settings):
     if not _is_admin(callback.from_user.id, settings):
@@ -885,6 +893,8 @@ async def ban_clan_sec_toggle(callback: CallbackQuery, db, settings):
     await db.set_setting(key, str(new_val))
     await callback.answer("✅ Настройка обновлена!")
     await _render_clan_sec_admin(callback, db)
+
+
 @router.callback_query(F.data.startswith("csec:edit:"))
 async def ban_clan_sec_edit_prompt(callback: CallbackQuery, settings, state: FSMContext):
     if not _is_admin(callback.from_user.id, settings):
@@ -909,8 +919,6 @@ async def ban_clan_sec_edit_prompt(callback: CallbackQuery, settings, state: FSM
         parse_mode="HTML",
     )
     await callback.answer()
-
-
 @router.message(BanAdminStates.wait_clan_sec_val)
 async def ban_clan_sec_edit_save(message: Message, db, settings, state: FSMContext):
     if not _is_admin(message.from_user.id, settings):
