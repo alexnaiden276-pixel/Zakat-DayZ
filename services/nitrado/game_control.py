@@ -24,7 +24,7 @@ class NitradoControlMixin(NitradoFTPMixin):
     _bans_lock: asyncio.Lock
     _xml_lock: asyncio.Lock
 
-    async def restart_server(self) -> bool:
+    async def restart_server(self, message: str | None = None) -> bool:
         raise NotImplementedError
 
     async def stop_server(self) -> bool:
@@ -38,6 +38,7 @@ class NitradoControlMixin(NitradoFTPMixin):
 
     async def update_setting(self, category: str, key: str, value: str) -> bool:
         raise NotImplementedError
+
     # ==================== БАН-ЛИСТ NITRADO ====================
 
     async def get_ban_list(self) -> list[str]:
@@ -133,7 +134,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         radius: float = 4.0,
         terrain_map: Any = None,
     ) -> bool:
-        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=8)
         try:
             custom_dir = NitradoFTPMixin._find_custom_dir_sync(ftp)
             if not custom_dir:
@@ -211,22 +212,26 @@ class NitradoControlMixin(NitradoFTPMixin):
             return False
         try:
             async with self._xml_lock, self._ftp_semaphore:
-                return await asyncio.to_thread(
-                    self._append_json_spawns_sync,
-                    *creds,
-                    items,
-                    x,
-                    y_height,
-                    z,
-                    radius,
-                    terrain_map,
+                return await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._append_json_spawns_sync,
+                        *creds,
+                        items,
+                        x,
+                        y_height,
+                        z,
+                        radius,
+                        terrain_map,
+                    ),
+                    timeout=12.0,
                 )
         except Exception as e:
             logger.error("Ошибка при записи позиций в %s: %s", self.SHOP_JSON_FILENAME, e)
             return False
+
     @staticmethod
     def _clear_json_spawns_sync(host: str, port: int, username: str, password: str) -> bool:
-        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=8)
         try:
             custom_dir = NitradoFTPMixin._find_custom_dir_sync(ftp)
             if not custom_dir:
@@ -249,7 +254,10 @@ class NitradoControlMixin(NitradoFTPMixin):
             return False
         try:
             async with self._xml_lock, self._ftp_semaphore:
-                return await asyncio.to_thread(self._clear_json_spawns_sync, *creds)
+                return await asyncio.wait_for(
+                    asyncio.to_thread(self._clear_json_spawns_sync, *creds),
+                    timeout=12.0,
+                )
         except Exception as e:
             logger.error("Ошибка при очистке %s: %s", self.SHOP_JSON_FILENAME, e)
             return False
@@ -264,7 +272,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         password: str,
         raid_enabled: bool,
     ) -> bool:
-        ftp = NitradoFTPMixin._open_ftp(host, port, username, password)
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=8)
         try:
             mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
             if not mission_dir:
@@ -312,17 +320,21 @@ class NitradoControlMixin(NitradoFTPMixin):
             return False
         try:
             async with self._xml_lock, self._ftp_semaphore:
-                return await asyncio.to_thread(self._set_raid_mode_sync, *creds, raid_enabled)
+                return await asyncio.wait_for(
+                    asyncio.to_thread(self._set_raid_mode_sync, *creds, raid_enabled),
+                    timeout=12.0,
+                )
         except Exception as e:
             logger.error("Ошибка при обновлении cfggameplay.json: %s", e)
             return False
+
     # ==================== УПРАВЛЕНИЕ ВАЙПАМИ (ПОЛНЫЙ И АВТО) ====================
 
     def _get_events_backup_path(self) -> Path:
         self.backup_dir.mkdir(parents=True, exist_ok=True)
         return self.backup_dir / f"events_backup_{self.service_id}.xml"
 
-    def _save_backup_to_disk(self, xml_content: str) -> None:
+    def _save_backup_to_disk_sync(self, xml_content: str) -> None:
         path = self._get_events_backup_path()
         fd, tmp_path = tempfile.mkstemp(dir=str(self.backup_dir), suffix=".tmp")
         try:
@@ -334,13 +346,13 @@ class NitradoControlMixin(NitradoFTPMixin):
                 os.remove(tmp_path)
             raise
 
-    def _load_backup_from_disk(self) -> str | None:
+    def _load_backup_from_disk_sync(self) -> str | None:
         path = self._get_events_backup_path()
         if path.exists():
             return path.read_text(encoding="utf-8")
         return None
 
-    def _remove_backup_from_disk(self) -> None:
+    def _remove_backup_from_disk_sync(self) -> None:
         path = self._get_events_backup_path()
         if path.exists():
             try:
@@ -371,7 +383,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         password: str,
     ) -> tuple[bool, str]:
         """Удаляет файлы базы данных и хранилища миссии DayZ (storage_1) для полного вайпа."""
-        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=20)
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=15)
         try:
             mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
             if not mission_dir:
@@ -412,6 +424,8 @@ class NitradoControlMixin(NitradoFTPMixin):
             return True, f"Очищено файлов сохранения: {removed_files}."
         finally:
             NitradoFTPMixin._close_ftp(ftp)
+
+
     @staticmethod
     def _set_vehicles_nominal_sync(
         host: str,
@@ -422,7 +436,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         backup_xml: str | None = None,
     ) -> tuple[bool, str | None]:
         """Временно обнуляет nominal/min/max у Vehicle* событий в events.xml без удаления XML-комментариев."""
-        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=20)
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=15)
         try:
             mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
             if not mission_dir:
@@ -468,7 +482,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         Проверяет при старте бота, не остался ли незавершённый бэкап events.xml после вайпа авто.
         Если бэкап найден на диске, восстанавливает его на FTP и удаляет локальный файл.
         """
-        backup_xml = self._load_backup_from_disk()
+        backup_xml = await asyncio.to_thread(self._load_backup_from_disk_sync)
         if not backup_xml:
             return False
 
@@ -479,11 +493,14 @@ class NitradoControlMixin(NitradoFTPMixin):
 
         try:
             async with self._xml_lock, self._ftp_semaphore:
-                ok_restore, _ = await asyncio.to_thread(
-                    self._set_vehicles_nominal_sync, *creds, False, backup_xml
+                ok_restore, _ = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._set_vehicles_nominal_sync, *creds, False, backup_xml
+                    ),
+                    timeout=15.0,
                 )
             if ok_restore:
-                self._remove_backup_from_disk()
+                await asyncio.to_thread(self._remove_backup_from_disk_sync)
                 await self.restart_server()
                 logger.info("Незавершённый бэкап events.xml успешно восстановлен после перезапуска бота")
                 return True
@@ -498,34 +515,43 @@ class NitradoControlMixin(NitradoFTPMixin):
 
         async with self._xml_lock:
             async with self._ftp_semaphore:
-                ok_zero, backup_xml = await asyncio.to_thread(
-                    self._set_vehicles_nominal_sync, *creds, True, None
+                ok_zero, backup_xml = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._set_vehicles_nominal_sync, *creds, True, None
+                    ),
+                    timeout=15.0,
                 )
             if not ok_zero or not backup_xml:
                 return False, "Не удалось обновить Vehicle-события в events.xml."
 
-            self._save_backup_to_disk(backup_xml)
+            await asyncio.to_thread(self._save_backup_to_disk_sync, backup_xml)
 
             if not await self.restart_server():
                 async with self._ftp_semaphore:
-                    ok_rollback, _ = await asyncio.to_thread(
-                        self._set_vehicles_nominal_sync, *creds, False, backup_xml
+                    ok_rollback, _ = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            self._set_vehicles_nominal_sync, *creds, False, backup_xml
+                        ),
+                        timeout=15.0,
                     )
                 if ok_rollback:
-                    self._remove_backup_from_disk()
+                    await asyncio.to_thread(self._remove_backup_from_disk_sync)
                 return False, "Не удалось отправить команду рестарта в Nitrado."
 
         await asyncio.sleep(150)
 
         creds_after = await self._get_ftp_credentials() or creds
         async with self._xml_lock, self._ftp_semaphore:
-            ok_restore, _ = await asyncio.to_thread(
-                self._set_vehicles_nominal_sync, *creds_after, False, backup_xml
+            ok_restore, _ = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._set_vehicles_nominal_sync, *creds_after, False, backup_xml
+                ),
+                timeout=15.0,
             )
         if not ok_restore:
             return False, "Старые авто удалены, но не удалось восстановить исходный events.xml (бэкап сохранён на диске)!"
 
-        self._remove_backup_from_disk()
+        await asyncio.to_thread(self._remove_backup_from_disk_sync)
         await self.restart_server()
         return True, "Транспорт очищен, штатный спавн восстановлен, сервер перезапускается."
 
@@ -575,6 +601,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         if not ok_clean:
             return False, msg
         return True, f"Полный вайп завершён. {msg} Сервер запускается."
+
     # ==================== УПРАВЛЕНИЕ СЕЗОНАМИ И ПОГОДОЙ ====================
 
     @staticmethod
@@ -701,7 +728,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         temp_c: int,
         night_darkness: int,
     ) -> tuple[bool, str]:
-        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=20)
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=12)
         try:
             mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
             if not mission_dir:
@@ -755,6 +782,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             return True, f"cfgweather.xml обновлён. {gp_note} {xmas_note}"
         finally:
             NitradoFTPMixin._close_ftp(ftp)
+
     async def apply_season_settings(self, season_preset: dict[str, Any]) -> tuple[bool, str]:
         """
         Применяет настройки сезона на сервере Nitrado:
@@ -801,13 +829,16 @@ class NitradoControlMixin(NitradoFTPMixin):
 
         try:
             async with self._xml_lock, self._ftp_semaphore:
-                ok_ftp, ftp_msg = await asyncio.to_thread(
-                    self._apply_season_ftp_sync,
-                    *creds,
-                    weather_xml,
-                    christmas_events,
-                    temp_c,
-                    night_darkness,
+                ok_ftp, ftp_msg = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._apply_season_ftp_sync,
+                        *creds,
+                        weather_xml,
+                        christmas_events,
+                        temp_c,
+                        night_darkness,
+                    ),
+                    timeout=15.0,
                 )
             return ok_ftp, f"{ftp_msg} {api_note}"
         except Exception as e:
