@@ -105,6 +105,8 @@ async def _safe_close(resource: object, name: str) -> None:
                 close_method()
         except Exception as err:
             logger.warning("Ошибка при закрытии %s: %s", name, err)
+
+
 async def main() -> None:
     db: Database | None = None
     bot: Bot | None = None
@@ -126,9 +128,12 @@ async def main() -> None:
         nitrado_api = NitradoAPI(
             token=settings.nitrado_token,
             server_id=settings.nitrado_server_id,
-            ftp_host=getattr(settings, "nitrado_ftp_host", None) or os.getenv("NITRADO_FTP_HOST"),
-            ftp_user=getattr(settings, "nitrado_ftp_user", None) or os.getenv("NITRADO_FTP_USER"),
-            ftp_pass=getattr(settings, "nitrado_ftp_pass", None) or os.getenv("NITRADO_FTP_PASS"),
+            ftp_host=getattr(settings, "nitrado_ftp_host", None)
+            or os.getenv("NITRADO_FTP_HOST"),
+            ftp_user=getattr(settings, "nitrado_ftp_user", None)
+            or os.getenv("NITRADO_FTP_USER"),
+            ftp_pass=getattr(settings, "nitrado_ftp_pass", None)
+            or os.getenv("NITRADO_FTP_PASS"),
         )
         hotzone_service = HotzoneService(db)
         terrain_map = TerrainHeightMap()
@@ -195,9 +200,7 @@ async def main() -> None:
         root_router.include_router(support.router)
         root_router.include_router(summary.router)
         root_router.include_router(common.router)
-
         dp.include_router(root_router)
-
         logger.info("Шаг 4: Проверяем соединение с Telegram, меню и незавершённые бэкапы...")
         try:
             await nitrado_api.restore_pending_events_backup()
@@ -223,6 +226,7 @@ async def main() -> None:
                     )
                 else:
                     await asyncio.sleep(3)
+
         logger.info("Шаг 5: Запускаем фоновые задачи и поллинг...")
         assert bot is not None
         assert db is not None
@@ -308,6 +312,7 @@ async def main() -> None:
                     db=db,
                     nitrado=nitrado_api,
                     hotzone_service=hotzone_service,
+                    settings=settings,
                 ),
             ),
             (
