@@ -3,6 +3,9 @@ import math
 import re
 from typing import Any
 
+# Паттерн времени в начале строки .ADM лога
+ADM_TIME_PREFIX = re.compile(r"^\s*(?P<time>\d{2}:\d{2}:\d{2})(?:\s*\||$)")
+
 # Паттерны для поиска ID и ника игрока в логах подключения (.ADM)
 CONNECT_PATTERNS = [
     re.compile(r'Player\s+"(?P<nick>[^"]+)"\s*\(id=(?P<id>[^,\s)]+)'),
@@ -82,16 +85,26 @@ FLAG_ACTION_PATTERN = re.compile(
     r'(?:.*?\bat\s*<(?P<fx>-?\d+(?:\.\d+)?)\s*,\s*(?P<fy>-?\d+(?:\.\d+)?)\s*,\s*(?P<fz>-?\d+(?:\.\d+)?)>)?.*$',
     re.IGNORECASE,
 )
+
+
 def line_hash(line: str) -> str:
     return hashlib.sha1(line.strip().encode("utf-8", errors="ignore")).hexdigest()
 
-def parse_adm_seconds(time_str: str) -> int | None:
-    try:
-        h, m, s = map(int, time_str.split(":"))
-        return h * 3600 + m * 60 + s
-    except Exception:
-        return None
 
+def parse_adm_seconds(time_or_line: str) -> int | None:
+    """Извлекает количество секунд с начала суток из строки вида 'HH:MM:SS' или полной строки .ADM лога."""
+    if not time_or_line:
+        return None
+    m = ADM_TIME_PREFIX.match(time_or_line)
+    if not m:
+        return None
+    try:
+        h, minute, sec = map(int, m.group("time").split(":"))
+        if not (0 <= h <= 23 and 0 <= minute <= 59 and 0 <= sec <= 59):
+            return None
+        return h * 3600 + minute * 60 + sec
+    except ValueError:
+        return None
 def adm_elapsed_seconds(older_time: str, newer_time: str) -> int | None:
     """Возвращает разницу в секундах от older_time до newer_time с учётом перехода через полночь."""
     s_old = parse_adm_seconds(older_time)
@@ -103,6 +116,7 @@ def adm_elapsed_seconds(older_time: str, newer_time: str) -> int | None:
         diff += 86400
     return max(0, diff)
 
+
 def is_within_seconds(t1: str, t2: str, max_diff: int = 3) -> bool:
     s1 = parse_adm_seconds(t1)
     s2 = parse_adm_seconds(t2)
@@ -112,6 +126,7 @@ def is_within_seconds(t1: str, t2: str, max_diff: int = 3) -> bool:
     if diff > 43200:
         diff = 86400 - diff
     return diff <= max_diff
+
 
 def calc_distance_2d(
     kx: str | None,
@@ -129,6 +144,7 @@ def calc_distance_2d(
     except (TypeError, ValueError):
         return 0.0
 
+
 def extract_new_lines(lines: list[str], stop_at_hash: str | None) -> list[str]:
     """Возвращает только новые строки лога после строки с хэшем stop_at_hash."""
     if not stop_at_hash:
@@ -137,6 +153,8 @@ def extract_new_lines(lines: list[str], stop_at_hash: str | None) -> list[str]:
         if line_hash(lines[idx]) == stop_at_hash:
             return lines[idx + 1:]
     return lines
+
+
 def parse_adm_kills_and_deaths(
     file_name: str,
     content: str,
