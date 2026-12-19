@@ -40,7 +40,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
         if self._api_adm_lock is None:
             self._api_adm_lock = asyncio.Lock()
         return self._api_adm_lock
-
     async def _resolve_nitrado_username(self) -> str | None:
         """Возвращает системное имя вида ni13568293_1 из статуса сервера или FTP-логина."""
         if self._cached_ni_username:
@@ -61,6 +60,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                     return uname
 
         return None
+
     async def _read_adm_via_seek(
         self,
         session: aiohttp.ClientSession,
@@ -143,6 +143,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                                     clean_rel = rel_path.lstrip("/")
                                     full_path = f"/games/{ni_user}/noftp/{clean_rel}"
                                 adm_paths.append((fname, full_path))
+
             # 2. Если /gameservers/logs не вернул .ADM файлы, берем список из file_server/list
             if not adm_paths:
                 config_dir = f"/games/{ni_user}/noftp/dayzps/config"
@@ -207,6 +208,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
             self._api_adm_cache_limit = limit
             self._api_adm_cache_ts = time.monotonic()
             return result_files
+
     @staticmethod
     def _fetch_recent_adm_via_ftp_sync(
         host: str,
@@ -248,7 +250,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
         """
         Универсальный загрузчик свежих .ADM логов:
         1) Пытается скачать через Nitrado API.
-        2) Если API вернул ошибку — логирует причину и переключается на FTP.
+        2) Если API вернул ошибку — логирует причину и переключается на резервный FTP.
         Возвращает [(fname, text), ...] от НОВОГО к СТАРОМУ.
         """
         try:
@@ -275,6 +277,8 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as ftp_err:
             logger.error("[%s] Критическая ошибка резервного чтения логов через FTP: %s", context, ftp_err)
             return []
+
+
     @staticmethod
     def _extract_players_from_texts(recent_files: list[tuple[str, str]]) -> dict[str, str]:
         """Возвращает {nick: full_id} из переданного списка .ADM файлов."""
@@ -349,6 +353,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
         if not recent_files:
             return None
         return self._find_player_by_short_id_in_texts(recent_files, target)
+
     async def find_player_id_in_logs(self, nick: str) -> str | None:
         target = nick.strip().lower()
         if not target:
@@ -359,6 +364,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
             if p_nick.lower() == target:
                 return full_id
         return None
+
 
     @staticmethod
     def _extract_online_from_texts(
@@ -531,6 +537,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
             last_line_hash,
             parse_adm_autoban_events,
         )
+
     @staticmethod
     def _collect_online_seconds_from_texts(
         recent_files: list[tuple[str, str]],
@@ -574,7 +581,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         begin_line = idx + 1
                         break
 
-            # Восстанавливаем состояние онлайн-игроков до точки begin_line
             active_players: dict[str, tuple[str, int | None]] = {}
             last_sec_seen: int | None = None
 
@@ -607,6 +613,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         nick = m.group("nick").strip()
                         active_players[nick.lower()] = (nick, sec_prev)
                         break
+
             for ln in lines[begin_line:]:
                 low = ln.lower()
                 cur_sec = parse_adm_seconds(ln)
@@ -666,6 +673,195 @@ class NitradoLogsMixin(NitradoFTPMixin):
             last_file_name,
             last_line_hash,
         )
+    @staticmethod
+    def _collect_salary_sessions_from_texts(
+        recent_files: list[tuple[str, str]],
+        last_file_name: str | None,
+        last_line_hash: str | None,
+    ) -> tuple[
+        dict[str, tuple[float, tuple[float, float] | None]],
+        str | None,
+        str | None,
+    ]:
+        """
+        Подсчитывает набранные минуты онлайна и последние координаты (X, Z)
+        для каждого игрока с момента (last_file_name, last_line_hash).
+        Возвращает ({nick: (minutes, coords)}, updated_file, updated_hash).
+        """
+        if not recent_files:
+            return {}, last_file_name, last_line_hash
+
+        ordered = list(reversed(recent_files))
+        newest_fname, newest_text = ordered[-1]
+        newest_lines = [ln.strip() for ln in newest_text.splitlines() if ln.strip()]
+        newest_hash = line_hash(newest_lines[-1]) if newest_lines else None
+
+        if not last_file_name:
+            return {}, newest_fname, newest_hash
+
+        start_idx = 0
+        found_anchor_file = False
+        for i, (fname, _) in enumerate(ordered):
+            if fname == last_file_name:
+                start_idx = i
+                found_anchor_file = True
+                break
+
+        seconds_by_nick: dict[str, int] = {}
+        display_nick: dict[str, str] = {}
+        latest_coords: dict[str, tuple[float, float] | None] = {}
+
+        final_file = last_file_name
+        final_hash = last_line_hash
+
+        for i in range(start_idx, len(ordered)):
+            fname, text = ordered[i]
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            if not lines:
+                continue
+
+            begin_line = 0
+            if found_anchor_file and fname == last_file_name and last_line_hash:
+                for idx, ln in enumerate(lines):
+                    if line_hash(ln) == last_line_hash:
+                        begin_line = idx + 1
+                        break
+
+            active_players: dict[str, tuple[str, int | None]] = {}
+            last_sec_seen: int | None = None
+
+            # 1. Восстанавливаем игроков онлайн и координаты до begin_line
+            for prev_ln in lines[:begin_line]:
+                low_prev = prev_ln.lower()
+                sec_prev = parse_adm_seconds(prev_ln)
+                if sec_prev is not None:
+                    last_sec_seen = sec_prev
+
+                disc_m = DISCONNECT_PATTERN.search(prev_ln)
+                if disc_m:
+                    key = disc_m.group("nick").strip().lower()
+                    active_players.pop(key, None)
+                    latest_coords.pop(key, None)
+                    continue
+
+                if "(dead)" in low_prev:
+                    death_m = ANY_DEATH_PATTERN.match(prev_ln)
+                    if death_m:
+                        key = death_m.group("victim").strip().lower()
+                        active_players.pop(key, None)
+                        latest_coords.pop(key, None)
+                    continue
+
+                pos_m = PLAYER_POS_PATTERN.search(prev_ln)
+                if pos_m and "disconnected" not in low_prev:
+                    nick = pos_m.group("nick").strip()
+                    key = nick.lower()
+                    display_nick[key] = nick
+                    active_players[key] = (nick, sec_prev)
+                    x_str, z_str = pos_m.group("x"), pos_m.group("z")
+                    if x_str is not None and z_str is not None:
+                        latest_coords[key] = (float(x_str), float(z_str))
+                    continue
+
+                for pattern in CONNECT_PATTERNS:
+                    m = pattern.search(prev_ln)
+                    if m:
+                        nick = m.group("nick").strip()
+                        key = nick.lower()
+                        display_nick[key] = nick
+                        active_players[key] = (nick, sec_prev)
+                        break
+
+            # 2. Обрабатываем новые строки и суммируем секунды по тикам лога
+            for ln in lines[begin_line:]:
+                low = ln.lower()
+                cur_sec = parse_adm_seconds(ln)
+
+                if cur_sec is not None and last_sec_seen is not None:
+                    delta = cur_sec - last_sec_seen
+                    if delta < 0:
+                        delta += 86400
+                    if 0 < delta <= 3600:
+                        for p_key, (orig_nick, _) in active_players.items():
+                            display_nick[p_key] = orig_nick
+                            seconds_by_nick[p_key] = seconds_by_nick.get(p_key, 0) + delta
+                    last_sec_seen = cur_sec
+                elif cur_sec is not None:
+                    last_sec_seen = cur_sec
+
+                disc_m = DISCONNECT_PATTERN.search(ln)
+                if disc_m:
+                    key = disc_m.group("nick").strip().lower()
+                    active_players.pop(key, None)
+                    latest_coords.pop(key, None)
+                    continue
+
+                if "(dead)" in low:
+                    death_m = ANY_DEATH_PATTERN.match(ln)
+                    if death_m:
+                        key = death_m.group("victim").strip().lower()
+                        active_players.pop(key, None)
+                        latest_coords.pop(key, None)
+                    continue
+
+                pos_m = PLAYER_POS_PATTERN.search(ln)
+                if pos_m and "disconnected" not in low:
+                    nick = pos_m.group("nick").strip()
+                    key = nick.lower()
+                    display_nick[key] = nick
+                    active_players[key] = (nick, cur_sec)
+                    x_str, z_str = pos_m.group("x"), pos_m.group("z")
+                    if x_str is not None and z_str is not None:
+                        latest_coords[key] = (float(x_str), float(z_str))
+                    continue
+
+                for pattern in CONNECT_PATTERNS:
+                    m = pattern.search(ln)
+                    if m:
+                        nick = m.group("nick").strip()
+                        key = nick.lower()
+                        display_nick[key] = nick
+                        active_players[key] = (nick, cur_sec)
+                        break
+
+            final_file = fname
+            final_hash = line_hash(lines[-1])
+
+        session_data: dict[str, tuple[float, tuple[float, float] | None]] = {}
+        for key, total_secs in seconds_by_nick.items():
+            mins = round(total_secs / 60.0, 2)
+            if mins > 0:
+                nick = display_nick.get(key, key)
+                session_data[nick] = (mins, latest_coords.get(key))
+
+        # Передаём игроков со свежими координатами даже при 0.0 мин, чтобы сработали сигнализации
+        for key, coords in latest_coords.items():
+            nick = display_nick.get(key, key)
+            if nick not in session_data and coords is not None:
+                session_data[nick] = (0.0, coords)
+
+        return session_data, final_file, final_hash
+
+    async def get_salary_session_minutes(
+        self,
+        last_file: str | None = None,
+        last_hash: str | None = None,
+    ) -> tuple[
+        dict[str, tuple[float, tuple[float, float] | None]],
+        str | None,
+        str | None,
+    ]:
+        """Возвращает ({nick: (earned_minutes, coords)}, updated_file, updated_hash) для online_salary."""
+        recent_files = await self._get_recent_adm_files(limit=3, context="ONLINE_SALARY")
+        if not recent_files:
+            return {}, last_file, last_hash
+
+        return self._collect_salary_sessions_from_texts(
+            recent_files,
+            last_file,
+            last_hash,
+        )
+
     async def get_new_kills(
         self,
         last_file_name: str | None = None,
@@ -688,4 +884,3 @@ class NitradoLogsMixin(NitradoFTPMixin):
         """Возвращает [(full_id, game_nick), ...] из свежих .ADM логов для db.cache_known_players_batch."""
         players_map = await self.get_recent_players_from_logs(limit=limit)
         return [(full_id, game_nick) for game_nick, full_id in players_map.items()]
-
