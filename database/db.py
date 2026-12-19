@@ -1,3 +1,108 @@
+import asyncio
+import contextlib
+import logging
+import os
+
+import aiosqlite
+
+from database.mixins.admin import AdminMixin
+from database.mixins.groups import GroupsMixin
+from database.mixins.shop import ShopMixin
+from database.mixins.users import UsersMixin
+from database.schema import (
+    COLUMN_MIGRATIONS,
+    DEFAULT_ECONOMY_CONFIG,
+    DEFAULT_GROUP_FLAGS,
+    DEFAULT_HOTZONE_PRESETS,
+    DEFAULT_SHOP_CATEGORIES,
+    SCHEMA,
+)
+
+logger = logging.getLogger(__name__)
+
+
+class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin):
+    def __init__(self, path: str):
+        self.path = path
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+
+    async def _ensure_conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            conn = await aiosqlite.connect(self.path, timeout=30.0)
+            conn.row_factory = aiosqlite.Row
+            await conn.execute("PRAGMA journal_mode = WAL;")
+            await conn.execute("PRAGMA foreign_keys = ON;")
+            await conn.execute("PRAGMA busy_timeout = 15000;")
+            await conn.execute("PRAGMA synchronous = NORMAL;")
+            await conn.execute("PRAGMA temp_store = MEMORY;")
+            self._conn = conn
+        return self._conn
+
+    @contextlib.asynccontextmanager
+    async def connect(self):
+        """Возвращает переиспользуемое соединение с БД."""
+        conn = await self._ensure_conn()
+        yield conn
+
+    @contextlib.asynccontextmanager
+    async def transaction(self):
+        """Атомарная транзакция записи с блокировкой от конкурентных фоновых задач."""
+        async with self._write_lock:
+            db = await self._ensure_conn()
+            await db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    async def init(self) -> None:
+        async with self._write_lock:
+            db = await self._ensure_conn()
+            await db.executescript(SCHEMA)
+            await self._migrate_legacy_tables(db)
+
+            await db.executemany(
+                "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                [(k, str(v)) for k, v in DEFAULT_ECONOMY_CONFIG.items()],
+            )
+
+            cur_c = await db.execute("SELECT COUNT(*) AS cnt FROM shop_categories")
+            row_c = await cur_c.fetchone()
+            if row_c and int(row_c["cnt"]) == 0:
+                await db.executemany(
+                    "INSERT OR IGNORE INTO shop_categories (slug, title, sort_order) VALUES (?, ?, ?)",
+                    DEFAULT_SHOP_CATEGORIES,
+                )
+
+            cur_h = await db.execute("SELECT COUNT(*) AS cnt FROM hotzone_presets")
+            row_h = await cur_h.fetchone()
+            if row_h and int(row_h["cnt"]) == 0:
+                await db.executemany(
+                    "INSERT INTO hotzone_presets (name, x, z, radius, is_enabled) VALUES (?, ?, ?, ?, 1)",
+                    DEFAULT_HOTZONE_PRESETS,
+                )
+
+            cur_f = await db.execute("SELECT COUNT(*) AS cnt FROM group_flags")
+            row_f = await cur_f.fetchone()
+            if row_f and int(row_f["cnt"]) == 0:
+                await db.executemany(
+                    "INSERT OR IGNORE INTO group_flags (name, photo_file_id) VALUES (?, NULL)",
+                    [(name,) for name in DEFAULT_GROUP_FLAGS],
+                )
+
+            await db.commit()
+
     async def _migrate_legacy_tables(self, db: aiosqlite.Connection) -> None:
         """Декларативное добавление недостающих колонок в существующие таблицы."""
         for table, columns in COLUMN_MIGRATIONS.items():
