@@ -1,8 +1,8 @@
 import asyncio
-import logging
-import re
 from ftplib import FTP, error_perm
 from io import BytesIO
+import logging
+import re
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -39,7 +39,7 @@ class NitradoFTPMixin:
         return host, port, username, password
 
     @staticmethod
-    def _open_ftp(host: str, port: int, username: str, password: str, timeout: int = 15) -> FTP:
+    def _open_ftp(host: str, port: int, username: str, password: str, timeout: int = 8) -> FTP:
         ftp = FTP()
         ftp.encoding = "utf-8"
         try:
@@ -78,7 +78,17 @@ class NitradoFTPMixin:
         ftp.rename(tmp_path, remote_path)
 
     @staticmethod
-    def _find_adm_files_on_ftp(ftp: FTP, limit: int = 3) -> tuple[str, list[str]]:
+    def _adm_sort_key(filename: str) -> tuple[int, str]:
+        """Активный .ADM без даты в имени всегда идёт первым, архивные — по убыванию даты."""
+        has_date = bool(re.search(r"\d{4}-\d{2}-\d{2}", filename))
+        return (0 if has_date else 1, filename)
+
+    @classmethod
+    def _sort_adm_filenames(cls, filenames: list[str]) -> list[str]:
+        return sorted(filenames, key=cls._adm_sort_key, reverse=True)
+
+    @classmethod
+    def _find_adm_files_on_ftp(cls, ftp: FTP, limit: int = 3) -> tuple[str, list[str]]:
         candidate_dirs = [
             "/dayzps/config",
             "/dayzxb/config",
@@ -109,13 +119,8 @@ class NitradoFTPMixin:
         if not adm_files:
             return "", []
 
-        # Активный лог без даты (DayZServer_PS4_x64.ADM) всегда должен идти первым
-        def _adm_sort_key(filename: str) -> tuple[int, str]:
-            has_date = bool(re.search(r"\d{4}-\d{2}-\d{2}", filename))
-            return (0 if has_date else 1, filename)
-
-        adm_files.sort(key=_adm_sort_key, reverse=True)
-        return target_dir, adm_files[:limit]
+        sorted_files = cls._sort_adm_filenames(adm_files)
+        return target_dir, sorted_files[:limit]
 
     @staticmethod
     def _find_mission_dir_sync(ftp: FTP) -> str | None:
@@ -163,20 +168,28 @@ class NitradoFTPMixin:
 
         return fallback_dir
 
-    @staticmethod
-    def _find_custom_dir_sync(ftp: FTP) -> str | None:
-        """Находит папку /dayzps_missions/dayzOffline.chernarusplus/custom."""
-        for candidate in (
+    @classmethod
+    def _find_custom_dir_sync(cls, ftp: FTP) -> str | None:
+        """Находит папку custom внутри активной миссии (или по резервным путям)."""
+        mission_dir = cls._find_mission_dir_sync(ftp)
+        candidates: list[str] = []
+        if mission_dir:
+            candidates.append(f"{mission_dir.rstrip('/')}/custom")
+
+        candidates.extend([
             "/dayzps_missions/dayzOffline.chernarusplus/custom",
             "dayzps_missions/dayzOffline.chernarusplus/custom",
             "/dayzps/mpmissions/dayzOffline.chernarusplus/custom",
             "/dayzxb_missions/dayzOffline.chernarusplus/custom",
-        ):
+        ])
+
+        for candidate in candidates:
             try:
                 ftp.cwd("/")
                 ftp.cwd(candidate)
                 return ftp.pwd().rstrip("/")
             except error_perm:
                 continue
+
         logger.error("Не найдена папка custom на FTP Nitrado")
         return None
