@@ -5,6 +5,7 @@ from typing import Any
 
 from aiogram import Bot
 
+from config.settings import Settings
 from database.db import Database
 from services.alarm_service import check_group_alarms
 from services.hotzone_service import HotzoneService
@@ -43,6 +44,7 @@ async def start_online_salary(
     hotzone_service: HotzoneService | None = None,
     poll_interval: int = CHECK_INTERVAL_SECONDS,
     bot: Bot | None = None,
+    settings: Settings | None = None,
 ) -> None:
     """
     Фоновая служба начисления зарплаты игрокам онлайн на сервере DayZ
@@ -77,17 +79,23 @@ async def start_online_salary(
 
             # Проверка клановых сигнализаций по свежим координатам игроков
             live_coords: dict[str, tuple[float, float]] = {}
+            active_nicks_lower: set[str] = set()
             for nick, (_, coords) in session_data.items():
-                if nick and coords is not None:
-                    live_coords[nick.strip()] = (float(coords[0]), float(coords[1]))
+                clean = (nick or "").strip()
+                if not clean:
+                    continue
+                active_nicks_lower.add(clean.lower())
+                if coords is not None:
+                    live_coords[clean] = (float(coords[0]), float(coords[1]))
 
             if live_coords:
                 try:
                     await check_group_alarms(
                         bot=bot,
                         db=db,
-                        settings=None,
+                        settings=settings,
                         player_coords=live_coords,
+                        online_nicks_lower=active_nicks_lower,
                     )
                 except Exception:
                     logger.exception("[ONLINE_SALARY] Ошибка при проверке клановых сигнализаций:")
