@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import logging
 import os
+from datetime import timedelta, timezone
 
 import aiosqlite
 
@@ -17,6 +18,10 @@ from database.schema import (
     DEFAULT_SHOP_CATEGORIES,
     SCHEMA,
 )
+
+logger = logging.getLogger(__name__)
+MSK_TZ = timezone(timedelta(hours=3))
+
 
 logger = logging.getLogger(__name__)
 
