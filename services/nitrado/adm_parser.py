@@ -45,6 +45,7 @@ KILL_PATTERN = re.compile(
     r'(?:\s+with\s+(?P<weapon>.*?))?(?:\s+from\s+(?P<distance>\d+(?:\.\d+)?)\s*meters)?\s*$',
     re.IGNORECASE,
 )
+
 # Паттерн любой смерти игрока (зомби, падение, голод, суицид и т.д.)
 ANY_DEATH_PATTERN = re.compile(
     r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<victim>[^"]+)"\s*\(DEAD\)',
@@ -96,7 +97,6 @@ FLAG_ACTION_PATTERN = re.compile(
     r'(?:.*?\bat\s*<(?P<fx>-?\d+(?:\.\d+)?)\s*,\s*(?P<fy>-?\d+(?:\.\d+)?)\s*,\s*(?P<fz>-?\d+(?:\.\d+)?)>)?.*$',
     re.IGNORECASE,
 )
-
 def line_hash(line: str) -> str:
     return hashlib.sha1(line.strip().encode("utf-8", errors="ignore")).hexdigest()
 
@@ -212,7 +212,12 @@ def parse_adm_kills_and_deaths(
             is_lethal_hit = (
                 hp_before is not None
                 and dmg is not None
-                and (hp_before - dmg) ]*>$", "", raw_entity).strip()
+                and (hp_before - dmg) <= 0.05
+            )
+
+            if is_dead_line or is_lethal_hit:
+                raw_entity = ad["animal_raw"].strip()
+                clean_classname = raw_entity.split("\x3c", 1)[0].strip()
                 dedup_key = raw_entity.lower()
 
                 prev_t = recent_animal_kills.get(dedup_key)
