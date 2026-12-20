@@ -9,11 +9,13 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from database.db import DEFAULT_ECONOMY_CONFIG
 from filters.admin import IsAdmin
+from handlers import hunting_admin
 from utils.ui import cancel_kb, chunk_buttons, notify_balance_change, safe_render_menu
 
 router = Router(name="economy_admin")
 router.message.filter(IsAdmin())
 router.callback_query.filter(IsAdmin())
+router.include_router(hunting_admin.router)
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +70,6 @@ async def admin_shop_menu(event: Message | CallbackQuery, db, state: FSMContext 
 
     cats = await db.get_shop_categories()
     first_slug = str(cats[0]["slug"]) if cats else "weapon"
-
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="➕ Добавить товар", callback_data="ashop:add")],
@@ -208,8 +209,6 @@ async def acat_rename_start(callback: CallbackQuery, state: FSMContext):
         cancel_kb(f"acat:view:{cat_id}"),
     )
     await callback.answer()
-
-
 @router.message(AdminShop.cat_rename_title)
 async def acat_rename_save(message: Message, db, state: FSMContext):
     data = await state.get_data()
@@ -277,6 +276,8 @@ async def acat_delete_confirm(callback: CallbackQuery, db):
         return
     await callback.answer("🗑 Категория удалена", show_alert=True)
     await _render_acat_menu(callback, db)
+
+
 # ---------- 1.2 УПРАВЛЕНИЕ ПОДКАТЕГОРИЯМИ ----------
 
 @router.callback_query(F.data == "asub:menu")
@@ -336,8 +337,6 @@ async def asub_add_start(callback: CallbackQuery, state: FSMContext):
         cancel_kb(f"asub:cat:{slug}"),
     )
     await callback.answer()
-
-
 @router.message(AdminShop.sub_create_title)
 async def asub_add_save(message: Message, db, state: FSMContext):
     data = await state.get_data()
@@ -435,6 +434,8 @@ async def asub_delete(callback: CallbackQuery, db):
     await db.delete_subcategory(int(sub_id_str))
     await callback.answer("🗑 Подкатегория удалена", show_alert=True)
     await _render_asub_cat(callback, db, slug)
+
+
 # ---------- 1.3 ДОБАВЛЕНИЕ ТОВАРА ----------
 
 @router.callback_query(F.data == "ashop:add")
@@ -453,8 +454,6 @@ async def ashop_add_start(callback: CallbackQuery, db, state: FSMContext):
         InlineKeyboardMarkup(inline_keyboard=rows),
     )
     await callback.answer()
-
-
 @router.callback_query(AdminShop.add_category, F.data.startswith("ashop_cat:"))
 async def ashop_add_category(callback: CallbackQuery, db, state: FSMContext):
     _, cat = callback.data.split(":", 1)
@@ -606,7 +605,6 @@ async def ashop_price(message: Message, state: FSMContext):
         parse_mode="HTML",
     )
 
-
 async def _finish_create_item(target: Message | CallbackQuery, db, state: FSMContext, photo_file_id: str | None) -> None:
     data = await state.get_data()
     await state.set_state(None)
@@ -662,6 +660,8 @@ async def ashop_add_photo_save(message: Message, db, state: FSMContext):
 
     photo_id = message.photo[-1].file_id
     await _finish_create_item(message, db, state, photo_file_id=photo_id)
+
+
 # ---------- 1.4 СПИСОК ТОВАРОВ С ПАГИНАЦИЕЙ ----------
 
 async def _render_ashop_list(callback: CallbackQuery, db, cat: str, page: int = 0) -> None:
@@ -746,8 +746,6 @@ async def ashop_list(callback: CallbackQuery, db):
     page = int(parts[3]) if len(parts) > 3 else 0
     await _render_ashop_list(callback, db, cat, page)
     await callback.answer()
-
-
 # ---------- 1.5 КАРТОЧКА РЕДАКТИРОВАНИЯ, ДУБЛИРОВАНИЕ И СМЕНА ГРУППЫ ----------
 
 async def _render_admin_item_detail(callback: CallbackQuery, db, item_id: int, page: int = 0) -> bool:
@@ -809,6 +807,8 @@ async def ashop_edit_item(callback: CallbackQuery, db):
     page = int(parts[3]) if len(parts) > 3 else 0
     if await _render_admin_item_detail(callback, db, item_id, page):
         await callback.answer()
+
+
 @router.callback_query(F.data.startswith("ashop_dup:"))
 async def ashop_duplicate_item(callback: CallbackQuery, db):
     _, item_id_str, page_str = callback.data.split(":", 2)
@@ -899,8 +899,6 @@ async def ashop_field_prompt(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminShop.edit_value)
     await safe_render_menu(callback, prompts[field], cancel_kb(f"ashop:edit:{item_id}:{page}"))
     await callback.answer()
-
-
 @router.message(AdminShop.edit_value)
 async def ashop_field_save(message: Message, db, state: FSMContext):
     raw = (message.text or "").strip()
@@ -1002,8 +1000,8 @@ async def ashop_photo_save(message: Message, db, state: FSMContext):
 @router.callback_query(F.data.startswith("ashop_del_photo:"))
 async def ashop_delete_photo(callback: CallbackQuery, db):
     parts = callback.data.split(":")
-    item_id = int(parts)
-    page = int(parts) if len(parts) > 2 else 0
+    item_id = int(parts[1])
+    page = int(parts[2]) if len(parts) > 2 else 0
     await db.update_shop_item_field(item_id, "photo_file_id", None)
     await callback.answer("🧹 Фотография удалена с товара", show_alert=True)
     await _render_admin_item_detail(callback, db, item_id, page)
@@ -1037,8 +1035,10 @@ async def ashop_delete_item(callback: CallbackQuery, db):
     await db.delete_shop_item(int(item_id_str))
     await callback.answer("🗑 Товар удалён", show_alert=True)
     await _render_ashop_list(callback, db, cat, int(page_str))
+
+
 # ==========================================
-# 2. АДМИН-МЕНЮ ФИНАНСОВ (РУЧНОЙ ВВОД НИКА И ОПАСНЫЕ ЗОНЫ)
+# 2. АДМИН-МЕНЮ ФИНАНСОВ (РУЧНОЙ ВВОД НИКА, ОХОТА И ОПАСНЫЕ ЗОНЫ)
 # ==========================================
 
 @router.callback_query(F.data == "admin_finance")
@@ -1049,6 +1049,7 @@ async def admin_finance_menu(event: Message | CallbackQuery, state: FSMContext |
     markup = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💳 Изменить баланс игрока (ввести ник)", callback_data="afin:by_nick")],
         [InlineKeyboardButton(text="⚙️ Настройки экономики (бонусы, киллы, штрафы)", callback_data="aeco:menu")],
+        [InlineKeyboardButton(text="🏹 Охота на зверей (награды по видам)", callback_data="ahunt:menu")],
         [InlineKeyboardButton(text="☢️ Опасные зоны (Буст x2/x3)", callback_data="hzadm:menu")],
     ])
     text = (
@@ -1170,6 +1171,8 @@ async def afin_apply_balance(message: Message, db, state: FSMContext):
         reply_markup=kb,
         parse_mode="HTML",
     )
+
+
 # ==========================================
 # 3. НАСТРОЙКИ ЭКОНОМИКИ (БОНУСЫ, КИЛЛЫ, ШТРАФЫ)
 # ==========================================
@@ -1204,7 +1207,6 @@ async def _render_eco_settings_menu(event: Message | CallbackQuery, db):
 async def aeco_menu(callback: CallbackQuery, db, state: FSMContext):
     if state:
         await state.set_state(None)
-
     await _render_eco_settings_menu(callback, db)
     await callback.answer()
 
