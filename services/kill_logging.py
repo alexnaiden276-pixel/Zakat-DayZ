@@ -93,8 +93,6 @@ async def _send_telegram_safe(
             logger.error("[KILL_LOG] Непредвиденная ошибка при отправке килл-лога: %s", err)
             return False
     return False
-
-
 def _calculate_kill_reward(
     victim_rank: int | None,
     victim_streak: int,
@@ -188,6 +186,8 @@ async def _record_battle_stats(
         except Exception:
             await conn.rollback()
             raise
+
+
 async def _process_pending_registrations(
     bot: Bot,
     db: Database,
@@ -199,7 +199,6 @@ async def _process_pending_registrations(
     recent_players = await nitrado.collect_recent_players_from_adm(limit=2)
     if recent_players:
         await db.cache_known_players_batch(recent_players)
-
     # 2. Проверяем очередь игроков, которые ждут появления своего ID в логах
     await db.cleanup_expired_pending_registrations(hours=24)
     pending_rows = await db.get_all_pending_registrations()
@@ -268,7 +267,7 @@ async def start_kill_logging(
     poll_interval: int = 60,
     hotzone_service: HotzoneService | None = None,
 ) -> None:
-    """Фовое отслеживание убийств, смертей и отложенных регистраций по логам DayZ."""
+    """Фовое отслеживание убийств, смертей, охоты и отложенных регистраций по логам DayZ."""
     logger.info(
         "[KILL_LOG] Задача логирования убийств запущена (chat_id=%s, thread_id=%s).",
         chat_id,
@@ -292,7 +291,6 @@ async def start_kill_logging(
 
     cached_server_name = "Zakat Dayz"
     last_name_fetch = 0.0
-
     while True:
         try:
             new_kills, updated_file, updated_hash = await nitrado.get_new_kills(
@@ -320,9 +318,44 @@ async def start_kill_logging(
                 eco = await db.get_economy_config()
                 for kill in new_kills:
                     event_type = kill.get("type") or kill.get("event_type") or "pvp_kill"
-                    victim_raw = str(kill.get("victim") or "").strip()
                     killer_raw = str(kill.get("killer") or "").strip()
 
+                    # 0. Добыча дикого/домашнего животного (Охота)
+                    if event_type == "animal_kill":
+                        animal_cls = str(kill.get("animal_classname") or "").strip()
+                        if killer_raw and animal_cls:
+                            try:
+                                hunt_list = await db.get_hunting_animals()
+                                sorted_animals = sorted(
+                                    hunt_list,
+                                    key=lambda r: len(str(r["class_prefix"])),
+                                    reverse=True,
+                                )
+                                matched_row = None
+                                animal_cls_low = animal_cls.lower()
+                                for row in sorted_animals:
+                                    pref = str(row["class_prefix"]).strip().lower()
+                                    if pref and animal_cls_low.startswith(pref):
+                                        matched_row = row
+                                        break
+
+                                if matched_row and int(matched_row["reward"] or 0) > 0:
+                                    reward_val = int(matched_row["reward"])
+                                    display_animal = str(matched_row["display_name"])
+                                    res = await db.reward_animal_hunt(killer_raw, reward_val, display_animal)
+                                    if res:
+                                        target_tg_id, new_bal = res
+                                        pm_notifications.append((
+                                            target_tg_id,
+                                            reward_val,
+                                            f"🏹 Охота: добыт {display_animal}",
+                                            new_bal,
+                                        ))
+                            except Exception as hunt_err:
+                                logger.error("[KILL_LOG] Ошибка начисления за охоту (%s): %s", animal_cls, hunt_err)
+                        continue
+
+                    victim_raw = str(kill.get("victim") or "").strip()
                     if not victim_raw:
                         continue
 
@@ -360,6 +393,7 @@ async def start_kill_logging(
                         except Exception as pve_err:
                             logger.error("[KILL_LOG] Ошибка обработки PvE-смерти в БД: %s", pve_err)
                         continue
+
                     # 2. Обработка PvP-убийства
                     weapon_raw = str(kill.get("weapon") or "").strip()
                     killer_safe = html.escape(killer_raw)
