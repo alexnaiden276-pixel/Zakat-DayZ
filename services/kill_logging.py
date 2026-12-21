@@ -93,6 +93,8 @@ async def _send_telegram_safe(
             logger.error("[KILL_LOG] Непредвиденная ошибка при отправке килл-лога: %s", err)
             return False
     return False
+
+
 def _calculate_kill_reward(
     victim_rank: int | None,
     victim_streak: int,
@@ -135,8 +137,6 @@ def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -
         except (TypeError, ValueError):
             continue
     return hz_mult
-
-
 async def _record_battle_stats(
     db: Database,
     killer_raw: str,
@@ -256,8 +256,6 @@ async def _process_pending_registrations(
                 reply_markup=main_menu(role == "admin"),
                 parse_mode="HTML",
             )
-
-
 async def start_kill_logging(
     bot: Bot,
     db: Database,
@@ -267,7 +265,7 @@ async def start_kill_logging(
     poll_interval: int = 60,
     hotzone_service: HotzoneService | None = None,
 ) -> None:
-    """Фовое отслеживание убийств, смертей, охоты и отложенных регистраций по логам DayZ."""
+    """Фовое отслеживание убийств, смертей и отложенных регистраций по логам DayZ."""
     logger.info(
         "[KILL_LOG] Задача логирования убийств запущена (chat_id=%s, thread_id=%s).",
         chat_id,
@@ -318,43 +316,10 @@ async def start_kill_logging(
                 eco = await db.get_economy_config()
                 for kill in new_kills:
                     event_type = kill.get("type") or kill.get("event_type") or "pvp_kill"
-                    killer_raw = str(kill.get("killer") or "").strip()
-
-                    # 0. Добыча дикого/домашнего животного (Охота)
                     if event_type == "animal_kill":
-                        animal_cls = str(kill.get("animal_classname") or "").strip()
-                        if killer_raw and animal_cls:
-                            try:
-                                hunt_list = await db.get_hunting_animals()
-                                sorted_animals = sorted(
-                                    hunt_list,
-                                    key=lambda r: len(str(r["class_prefix"])),
-                                    reverse=True,
-                                )
-                                matched_row = None
-                                animal_cls_low = animal_cls.lower()
-                                for row in sorted_animals:
-                                    pref = str(row["class_prefix"]).strip().lower()
-                                    if pref and animal_cls_low.startswith(pref):
-                                        matched_row = row
-                                        break
-
-                                if matched_row and int(matched_row["reward"] or 0) > 0:
-                                    reward_val = int(matched_row["reward"])
-                                    display_animal = str(matched_row["display_name"])
-                                    res = await db.reward_animal_hunt(killer_raw, reward_val, display_animal)
-                                    if res:
-                                        target_tg_id, new_bal = res
-                                        pm_notifications.append((
-                                            target_tg_id,
-                                            reward_val,
-                                            f"🏹 Охота: добыт {display_animal}",
-                                            new_bal,
-                                        ))
-                            except Exception as hunt_err:
-                                logger.error("[KILL_LOG] Ошибка начисления за охоту (%s): %s", animal_cls, hunt_err)
                         continue
 
+                    killer_raw = str(kill.get("killer") or "").strip()
                     victim_raw = str(kill.get("victim") or "").strip()
                     if not victim_raw:
                         continue
@@ -405,7 +370,6 @@ async def start_kill_logging(
                         dist = float(kill.get("distance") or 0.0)
                     except (TypeError, ValueError):
                         dist = 0.0
-
                     reward_line = ""
                     bounty_announcement = None
 
