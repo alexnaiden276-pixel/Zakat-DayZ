@@ -15,6 +15,8 @@ from config.settings import load_settings
 from database.db import Database
 from handlers import (
     ban_admin,
+    bounty,
+    bounty_admin,
     common,
     economy,
     economy_admin,
@@ -177,8 +179,10 @@ async def main() -> None:
             season_admin.router,
             hotzone_admin.router,
             economy_admin.router,
+            bounty_admin.router,
             groups_admin.router,
             economy.router,
+            bounty.router,
             groups.router,
             summary.router,
             common.router,
@@ -194,8 +198,10 @@ async def main() -> None:
         root_router.include_router(season_admin.router)
         root_router.include_router(hotzone_admin.router)
         root_router.include_router(economy_admin.router)
+        root_router.include_router(bounty_admin.router)
         root_router.include_router(groups_admin.router)
         root_router.include_router(economy.router)
+        root_router.include_router(bounty.router)
         root_router.include_router(groups.router)
         root_router.include_router(support.router)
         root_router.include_router(summary.router)
