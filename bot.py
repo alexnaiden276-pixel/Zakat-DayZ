@@ -122,7 +122,11 @@ async def _supervised_worker(
     while True:
         try:
             await coro_factory()
-            logger.warning("[SUPERVISOR] Служба %s завершилась самостоятельно, перезапуск через %s сек...", service_name, restart_delay)
+            logger.warning(
+                "[SUPERVISOR] Служба %s завершилась самостоятельно, перезапуск через %s сек...",
+                service_name,
+                restart_delay,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as err:
@@ -243,11 +247,12 @@ async def main() -> None:
     )
     dp = Dispatcher(storage=MemoryStorage())
 
-    # Прокидываем общие зависимости во все хендлеры
+    # Прокидываем общие зависимости во все хендлеры (включая алиас nitrado_api)
     dp.workflow_data.update(
         db=db,
         settings=settings,
         nitrado=nitrado,
+        nitrado_api=nitrado,
         hotzone_service=hotzone_service,
         terrain_map=terrain_map,
     )
