@@ -11,6 +11,7 @@ router = Router()
 def _summary_markup() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🟢 Онлайн сервера", callback_data="summary:online")],
+        [InlineKeyboardButton(text="🎯 Цели в розыске (Bounty)", callback_data="summary:bounty")],
         [InlineKeyboardButton(text="🏆 Лидеры группировок", callback_data="summary:groups")],
         [InlineKeyboardButton(text="🔪 Убийства", callback_data="summary:kills")],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu")],
@@ -39,11 +40,55 @@ async def _safe_edit_or_answer(
 
 
 @router.callback_query(F.data == "summary")
-async def summary_menu(callback: CallbackQuery):
+async def summary_menu(callback: CallbackQuery, db):
+    overview = await db.get_global_bounty_overview(top_limit=3)
+    total_bank = overview["total_bank"]
+    total_targets = overview["total_targets"]
+    top_targets = overview["top_targets"]
+
+    bounty_lines = [
+        "\n🎯 <b>Активная охота (Bounty):</b>",
+        f"• Целей в розыске: <b>{total_targets}</b> | Общий банк: <b>{total_bank} 🪙</b>",
+    ]
+    if top_targets:
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        for idx, t in enumerate(top_targets, start=1):
+            nick = html.escape(str(t["target_nick"]))
+            rew = int(t["total_reward"] or 0)
+            sys_tag = " 🚨" if int(t["has_system"] or 0) == 1 else ""
+            bounty_lines.append(f"  {medals.get(idx, f'{idx}.')} <code>{nick}</code> — <b>{rew} 🪙</b>{sys_tag}")
+
+    text = "📊 <b>Сводка сервера</b>\n" + "\n".join(bounty_lines) + "\n\nВыберите раздел для подробностей:"
     await _safe_edit_or_answer(
         callback,
-        text="📊 <b>Выберите раздел сводки:</b>",
+        text=text,
         markup=_summary_markup(),
+    )
+
+
+@router.callback_query(F.data == "summary:bounty")
+async def summary_bounty(callback: CallbackQuery, db):
+    targets = await db.get_active_bounty_targets()
+    if not targets:
+        text = "🎯 <b>Цели в розыске (Bounty):</b>\n\n<i>Сейчас на сервере нет активных заказов на головы.</i>"
+    else:
+        total_bank = sum(int(t["total_reward"] or 0) for t in targets)
+        lines = [
+            f"🎯 <b>Цели в розыске ({len(targets)}):</b>",
+            f"💰 Общий призовой фонд: <b>{total_bank} 🪙</b>\n",
+        ]
+        for idx, t in enumerate(targets[:15], start=1):
+            nick = html.escape(str(t["target_nick"]))
+            rew = int(t["total_reward"] or 0)
+            cnt = int(t["contracts_count"] or 1)
+            sys_tag = " 🚨 <i>[Синдикат]</i>" if int(t["has_system"] or 0) == 1 else ""
+            lines.append(f"{idx}. <code>{nick}</code> — <b>{rew} 🪙</b> (контрактов: {cnt}){sys_tag}")
+        text = "\n".join(lines)
+
+    await _safe_edit_or_answer(
+        callback,
+        text=text,
+        markup=_back_to_summary_markup(),
     )
 
 
@@ -103,6 +148,8 @@ async def group_leaders(callback: CallbackQuery, db):
         text="🏆 <b>Лидеры группировок:</b>\n" + ("\n".join(lines) or "<i>Данных пока нет.</i>"),
         markup=_back_to_summary_markup(),
     )
+
+
 @router.callback_query(F.data == "summary:kills")
 async def kill_leaders(callback: CallbackQuery, db):
     rows = await db.fetchall(
