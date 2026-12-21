@@ -481,7 +481,6 @@ async def start_kill_logging(
                                             ),
                                             parse_mode="HTML",
                                         )
-
                         # 4. Авто-розыск от Синдиката за высокую серию убийств
                         auto_streak = int(eco.get("eco_bounty_auto_streak", 0))
                         auto_reward = int(eco.get("eco_bounty_auto_reward", 0))
@@ -496,13 +495,19 @@ async def start_kill_logging(
                                 target_nick=killer_raw,
                                 reward=auto_reward,
                             )
-                            if ok_auto and auto_info:
-                                messages_to_send.append(
-                                    f"🚨 <b>СИНДИКАТ ОБЪЯВИЛ РОЗЫСК!</b>\n\n"
-                                    f"Игрок <b>{killer_safe}</b> совершил серию из <b>{new_streak}</b> убийств!\n"
-                                    f"💰 Награда за его голову: <b>{auto_reward} 🪙</b>\n"
-                                    f"📊 Общий банк за цель: <b>{auto_info['total_pool']} 🪙</b>"
+                            if ok_auto and auto_info and getattr(settings, "bounty_chat_id", 0):
+                                await _send_telegram_safe(
+                                    bot=bot,
+                                    chat_id=settings.bounty_chat_id,
+                                    thread_id=settings.bounty_thread_id,
+                                    text=(
+                                        f"🚨 <b>СИНДИКАТ ОБЪЯВИЛ РОЗЫСК!</b>\n\n"
+                                        f"Игрок <b>{killer_safe}</b> совершил серию из <b>{new_streak}</b> убийств!\n"
+                                        f"💰 Награда за его голову: <b>{auto_reward} 🪙</b>\n"
+                                        f"📊 Общий банк за цель: <b>{auto_info['total_pool']} 🪙</b>"
+                                    ),
                                 )
+
                     except Exception as pvp_err:
                         logger.error("[KILL_LOG] Ошибка обработки PvP-экономики: %s", pvp_err)
                     raw_time = str(kill.get("time") or "")
