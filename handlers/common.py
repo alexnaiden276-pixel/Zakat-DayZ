@@ -138,7 +138,6 @@ async def cmd_publish_top_now(message: Message, bot: Bot, db, settings):
         parse_mode="HTML",
     )
 
-
 @router.message(Command("top"))
 async def cmd_view_top(message: Message, db):
     """Показывает актуальную таблицу лидеров игроку в ответ на команду /top."""
@@ -174,7 +173,8 @@ async def profile(callback: CallbackQuery, db):
                 "player": "Боец",
             }.get(user["role"], html.escape(str(user["role"])))
 
-    nick_safe = html.escape(str(user["game_nick"] or "Не указан"))
+    raw_nick = str(user["game_nick"] or "").strip()
+    nick_safe = html.escape(raw_nick or "Не указан")
     kills = user["kills"] or 0
     deaths = user["deaths"] or 0
     headshots = user["headshots"] or 0
@@ -182,6 +182,20 @@ async def profile(callback: CallbackQuery, db):
 
     kd_ratio = round(kills / deaths, 2) if deaths > 0 else float(kills)
     hs_percent = round((headshots / kills) * 100, 1) if kills > 0 else 0.0
+
+    # Сводка по заказам на головы (Bounty)
+    bounty_info = await db.get_player_bounty_summary(raw_nick)
+    active_bounty = bounty_info["active_bounty"]
+    active_contracts = bounty_info["active_contracts"]
+    completed_hunts = bounty_info["completed_hunts"]
+    earned_bounties = bounty_info["earned_from_bounties"]
+
+    if active_bounty > 0:
+        wanted_line = f"🚨 <b>Статус розыска:</b> В РОЗЫСКЕ — <b>{active_bounty} 🪙</b> (контрактов: {active_contracts})"
+    else:
+        wanted_line = "🛡 <b>Статус розыска:</b> Чист (заказов нет)"
+
+    hunter_line = f"🎯 <b>Охота за головами:</b> выполнено <b>{completed_hunts}</b> (заработано <b>{earned_bounties} 🪙</b>)"
 
     text_content = (
         "📁 <b>Досье</b>\n\n"
@@ -191,6 +205,9 @@ async def profile(callback: CallbackQuery, db):
         f"Макс. дистанция убийства: <code>{max_dist} м</code>\n"
         f"Баланс: <b>{user['balance']}</b> 🪙\n"
         f"Группировка: {group_text}\n"
-        f"Должность: {position}"
+        f"Должность: {position}\n\n"
+        f"{wanted_line}\n"
+        f"{hunter_line}"
     )
     await _send_or_edit_common(callback, text_content, back_button())
+
