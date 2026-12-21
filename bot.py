@@ -1,369 +1,366 @@
-import contextlib
+import asyncio
 import html
+import importlib
+import inspect
 import logging
+import sys
+import traceback
+from typing import Any, Awaitable, Callable
 
-from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import BotCommand, BotCommandScopeDefault, ErrorEvent
 
-from keyboards.menus import MenuBtn
-from utils.ui import cancel_kb, safe_render_menu
+from config.settings import Settings, load_settings
+from database.db import Database
+from middlewares.registration import RegistrationMiddleware
+from services.hotzone_service import HotzoneService, start_hotzone_scheduler
+from services.monitoring import start_server_monitoring
+from services.nitrado_api import NitradoAPI
+from services.terrain_map import TerrainHeightMap
 
-router = Router(name="bounty")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    stream=sys.stdout,
+    force=True,
+)
 logger = logging.getLogger(__name__)
 
+# Все активные модули роутеров из handlers/ (common.py всегда последним как fallback)
+HANDLER_MODULES: tuple[str, ...] = (
+    "start",
+    "economy",
+    "economy_admin",
+    "bounty",
+    "bounty_admin",
+    "groups",
+    "groups_admin",
+    "hotzone_admin",
+    "raid_admin",
+    "season_admin",
+    "wipe_admin",
+    "ban_admin",
+    "summary",
+    "support",
+    "common",
+)
 
-class CreateBountyFSM(StatesGroup):
-    wait_target = State()
-    wait_reward = State()
-    wait_anonymity = State()
-
-
-def _resolve_bounty_destination(settings) -> tuple[int, int | None]:
-    """Определяет чат и тему для анонсов Bounty с приоритетом BOUNTY_* -> TARGET_* -> KILL_*."""
-    bounty_chat = getattr(settings, "bounty_chat_id", None)
-    bounty_thread = getattr(settings, "bounty_thread_id", None)
-    if bounty_chat:
-        return int(bounty_chat), int(bounty_thread) if bounty_thread is not None else None
-    if bounty_thread is not None:
-        base_chat = getattr(settings, "target_chat_id", None) or getattr(settings, "kill_chat_id", 0)
-        return int(base_chat), int(bounty_thread)
-
-    target_chat = getattr(settings, "target_chat_id", None)
-    if target_chat:
-        target_thread = getattr(settings, "target_thread_id", None)
-        return int(target_chat), int(target_thread) if target_thread is not None else None
-
-    kill_chat = getattr(settings, "kill_chat_id", 0)
-    kill_thread = getattr(settings, "kill_thread_id", None)
-    return int(kill_chat or 0), int(kill_thread) if kill_thread is not None else None
-
-
-def _bounty_main_kb(enabled: bool = True) -> InlineKeyboardMarkup:
-    rows: list[list[InlineKeyboardButton]] = []
-    if enabled:
-        rows.append([InlineKeyboardButton(text="➕ Назначить награду за голову", callback_data="bounty:new")])
-    rows.append([
-        InlineKeyboardButton(text="📜 Мои заказы", callback_data="bounty:mine"),
-        InlineKeyboardButton(text="🔄 Обновить", callback_data="bounty:menu"),
-    ])
-    rows.append([InlineKeyboardButton(text="⬅️ В главное меню", callback_data="menu")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+# Фоновые службы из services/ (monitoring и hotzone_service запускаются явно с точными параметрами)
+BACKGROUND_SERVICE_MODULES: tuple[str, ...] = (
+    "kill_logging",
+    "online_salary",
+    "autoban_service",
+    "raid_scheduler",
+    "season_scheduler",
+    "wipe_scheduler",
+    "leaderboard",
+    "support_cleanup",
+)
 
 
-async def _build_bounty_board_text(db) -> tuple[str, bool]:
-    eco = await db.get_economy_config()
-    enabled = int(eco.get("eco_bounty_enabled", 1)) == 1
-    min_rew = int(eco.get("eco_bounty_min_reward", 200))
-    fee_pct = int(eco.get("eco_bounty_fee_percent", 10))
-    expire_hrs = int(eco.get("eco_bounty_expire_hours", 72))
+def _register_routers(dp: Dispatcher) -> int:
+    """Импортирует и регистрирует все роутеры из handlers/."""
+    loaded = 0
+    for mod_name in HANDLER_MODULES:
+        full_name = f"handlers.{mod_name}"
+        try:
+            module = importlib.import_module(full_name)
+            router = getattr(module, "router", None)
+            if router is None:
+                logger.warning("[BOOT] В %s не найден объект router — пропущен.", full_name)
+                continue
+            dp.include_router(router)
+            loaded += 1
+        except Exception as err:
+            logger.error("[BOOT] Ошибка загрузки роутера %s: %s", full_name, err, exc_info=True)
 
-    targets = await db.get_active_bounty_targets()
-    lines = ["🎯 <b>ДОСКА ЗАКАЗОВ ЗА ГОЛОВЫ (BOUNTY)</b>\n"]
-    if not enabled:
-        lines.append("⚠️ <i>Приём новых заказов временно приостановлен администрацией.</i>\n")
+    logger.info("[BOOT] Подключено роутеров: %d/%d", loaded, len(HANDLER_MODULES))
+    return loaded
 
-    if not targets:
-        lines.append("🕊 <i>Активных контрактов сейчас нет. Станьте первым заказчиком!</i>")
+
+def _find_service_entrypoint(module: Any) -> Callable[..., Awaitable[Any]] | None:
+    """Находит главную корутину запуска цикла внутри модуля сервиса."""
+    preferred_prefixes = ("start_", "run_", "monitor_", "watch_", "loop_", "process_")
+    candidates = [
+        fn
+        for name, fn in inspect.getmembers(module, inspect.iscoroutinefunction)
+        if not name.startswith("_") and fn.__module__ == module.__name__
+    ]
+    for prefix in preferred_prefixes:
+        for fn in candidates:
+            if fn.__name__.startswith(prefix):
+                return fn
+    return candidates[0] if candidates else None
+
+
+def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[str, Any]:
+    """Сопоставляет сигнатуру функции с доступными зависимостями из context_pool."""
+    sig = inspect.signature(fn)
+    kwargs: dict[str, Any] = {}
+    for param_name, param in sig.parameters.items():
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            continue
+        if param_name in context_pool:
+            kwargs[param_name] = context_pool[param_name]
+        elif param.default is inspect.Parameter.empty:
+            raise TypeError(f"Неизвестный обязательный параметр '{param_name}' у {fn.__name__}")
+    return kwargs
+
+
+async def _supervised_worker(
+    service_name: str,
+    coro_factory: Callable[[], Awaitable[Any]],
+    restart_delay: float = 10.0,
+) -> None:
+    """
+    Обёртка-супервизор для фоновых служб:
+    при неожиданном исключении логирует сбой и перезапускает задачу через restart_delay сек.
+    """
+    while True:
+        try:
+            await coro_factory()
+            logger.warning("[SUPERVISOR] Служба %s завершилась самостоятельно, перезапуск через %s сек...", service_name, restart_delay)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            logger.error(
+                "[SUPERVISOR] Служба %s упала с ошибкой: %s. Перезапуск через %s сек...",
+                service_name,
+                err,
+                restart_delay,
+                exc_info=True,
+            )
+        await asyncio.sleep(restart_delay)
+
+
+def _spawn_supervised_task(
+    tasks: set[asyncio.Task],
+    name: str,
+    coro_factory: Callable[[], Awaitable[Any]],
+) -> None:
+    """Создаёт фоновую задачу под контролем супервизора и регистрирует её в общем пуле."""
+    task = asyncio.create_task(_supervised_worker(name, coro_factory), name=name)
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
+def _spawn_background_services(
+    tasks: set[asyncio.Task],
+    context_pool: dict[str, Any],
+) -> int:
+    """Запускает все фоновые службы из BACKGROUND_SERVICE_MODULES под контролем супервизора."""
+    started = 0
+    for mod_name in BACKGROUND_SERVICE_MODULES:
+        full_name = f"services.{mod_name}"
+        try:
+            module = importlib.import_module(full_name)
+            entry_fn = _find_service_entrypoint(module)
+            if entry_fn is None:
+                logger.info("[BOOT] В %s нет фонового цикла — пропущен.", full_name)
+                continue
+
+            kwargs = _build_kwargs_for_callable(entry_fn, context_pool)
+            _spawn_supervised_task(
+                tasks=tasks,
+                name=f"svc_{mod_name}",
+                coro_factory=lambda fn=entry_fn, kw=kwargs: fn(**kw),
+            )
+            started += 1
+            logger.info("[BOOT] Запущена служба %s.%s", full_name, entry_fn.__name__)
+        except Exception as err:
+            logger.error("[BOOT] Не удалось запустить службу %s: %s", full_name, err, exc_info=True)
+    return started
+async def _setup_bot_commands(bot: Bot) -> None:
+    """Устанавливает стандартное меню команд Telegram в личных сообщениях."""
+    commands = [
+        BotCommand(command="start", description="Главное меню / Регистрация"),
+        BotCommand(command="menu", description="Открыть панель игрока"),
+        BotCommand(command="cancel", description="Отменить текущее действие"),
+    ]
+    try:
+        await bot.set_my_commands(commands=commands, scope=BotCommandScopeDefault())
+    except Exception as err:
+        logger.warning("[BOOT] Не удалось обновить список команд бота: %s", err)
+
+
+async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
+    """Безопасно отправляет служебное уведомление в админ-чат."""
+    if not admin_chat_id:
+        return
+    try:
+        await bot.send_message(chat_id=admin_chat_id, text=text, parse_mode="HTML")
+    except Exception as err:
+        logger.warning("[BOOT] Не удалось отправить уведомление в admin_chat_id=%s: %s", admin_chat_id, err)
+
+
+def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> None:
+    """Регистрирует глобальный обработчик необработанных исключений в хендлерах."""
+
+    @dp.errors()
+    async def on_dispatcher_error(event: ErrorEvent) -> bool:
+        exc = event.exception
+        logger.error("Необработанное исключение при обработке апдейта: %s", exc, exc_info=exc)
+
+        if settings.admin_chat_id:
+            tb_lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
+            short_tb = "".join(tb_lines[-4:])[-1500:]
+            alert_text = (
+                "⚠️ <b>Ошибка в работе бота</b>\n\n"
+                f"<code>{html.escape(short_tb)}</code>"
+            )
+            await _notify_admin(bot, settings.admin_chat_id, alert_text)
+        return True
+
+
+async def main() -> None:
+    logger.info("Запуск Zakat DayZ Bot...")
+    settings: Settings = load_settings()
+
+    db = Database(settings.db_path)
+    await db.init()
+    logger.info("База данных инициализирована: %s", settings.db_path)
+
+    # Загружаем карту высот Черноруси в отдельном потоке, чтобы не блокировать event loop
+    terrain_map = TerrainHeightMap()
+    terrain_loaded = await asyncio.to_thread(terrain_map.load)
+    if terrain_loaded:
+        logger.info("Карта высот (TerrainHeightMap) успешно загружена.")
     else:
-        lines.append(f"🔥 <b>Разыскиваемые цели ({len(targets)}):</b>\n")
-        for idx, t in enumerate(targets[:20], start=1):
-            nick = html.escape(str(t["target_nick"]))
-            pool = int(t["total_reward"] or 0)
-            cnt = int(t["contracts_count"] or 1)
-            sys_badge = " 👑 <i>(Синдикат)</i>" if int(t["has_system"] or 0) == 1 else ""
-            cnt_note = f" • {cnt} контр." if cnt > 1 else ""
-            lines.append(f"{idx}. <b>{nick}</b> — 💰 <b>{pool} 🪙</b>{cnt_note}{sys_badge}")
+        logger.warning("Карта высот не загружена — спавн заказов будет использовать высоту по умолчанию.")
 
-    expire_str = f"{expire_hrs} ч." if expire_hrs > 0 else "бессрочно"
-    lines.append(
-        f"\nℹ️ <i>Условия: мин. награда <b>{min_rew} 🪙</b> • комиссия <b>{fee_pct}%</b> • срок <b>{expire_str}</b>.\n"
-        "Устраните цель в PvP на сервере, чтобы автоматически забрать весь банк!</i>"
+    nitrado = NitradoAPI(
+        token=settings.nitrado_token,
+        server_id=settings.nitrado_server_id,
     )
-    return "\n".join(lines), enabled
+    hotzone_service = HotzoneService(db)
 
-
-@router.message(F.text == MenuBtn.BOUNTY)
-async def bounty_menu_msg(message: Message, db, state: FSMContext):
-    await state.set_state(None)
-    text, enabled = await _build_bounty_board_text(db)
-    await message.answer(text, reply_markup=_bounty_main_kb(enabled), parse_mode="HTML")
-
-
-@router.callback_query(F.data == "bounty:menu")
-async def bounty_menu_cb(callback: CallbackQuery, db, state: FSMContext):
-    await state.set_state(None)
-    text, enabled = await _build_bounty_board_text(db)
-    await safe_render_menu(callback, text, _bounty_main_kb(enabled))
-    await callback.answer()
-# ==================== СОЗДАНИЕ КОНТРАКТА (FSM) ====================
-
-
-@router.callback_query(F.data == "bounty:new")
-async def bounty_new_start(callback: CallbackQuery, db, state: FSMContext):
-    eco = await db.get_economy_config()
-    if int(eco.get("eco_bounty_enabled", 1)) != 1:
-        await callback.answer("Система заказов временно отключена.", show_alert=True)
-        return
-
-    user = await db.get_user(callback.from_user.id)
-    if not user:
-        await callback.answer("Сначала завершите регистрацию.", show_alert=True)
-        return
-
-    await state.set_state(CreateBountyFSM.wait_target)
-    await safe_render_menu(
-        callback,
-        "🎯 <b>Новый заказ на голову (Шаг 1/3)</b>\n\n"
-        "Введите точный игровой никнейм цели (PSN / ник на сервере):",
-        cancel_kb("bounty:menu"),
+    bot = Bot(
+        token=settings.bot_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
-    await callback.answer()
+    dp = Dispatcher(storage=MemoryStorage())
 
-
-@router.message(CreateBountyFSM.wait_target)
-async def bounty_new_target(message: Message, db, state: FSMContext):
-    raw_nick = (message.text or "").strip()
-    if raw_nick.lower() == "/cancel":
-        await state.set_state(None)
-        await message.answer("❌ Создание заказа отменено.")
-        return
-
-    canonical = await db.resolve_bounty_target_nick(raw_nick)
-    if not canonical:
-        await message.answer(
-            "❌ Игрок с таким ником не найден на сервере.\n"
-            "Проверьте правильность написания ника и попробуйте снова:",
-            reply_markup=cancel_kb("bounty:menu"),
-        )
-        return
-
-    user = await db.get_user(message.from_user.id)
-    if user and str(user["game_nick"]).lower() == canonical.lower():
-        await message.answer(
-            "❌ Нельзя назначить награду за самого себя! Введите ник другого игрока:",
-            reply_markup=cancel_kb("bounty:menu"),
-        )
-        return
-
-    eco = await db.get_economy_config()
-    min_rew = int(eco.get("eco_bounty_min_reward", 200))
-    max_rew = int(eco.get("eco_bounty_max_reward", 50000))
-    fee_pct = int(eco.get("eco_bounty_fee_percent", 10))
-    bal = int(user["balance"] or 0) if user else 0
-
-    await state.update_data(target_nick=canonical)
-    await state.set_state(CreateBountyFSM.wait_reward)
-    await message.answer(
-        f"🎯 Цель: <b>{html.escape(canonical)}</b>\n"
-        f"💰 Ваш баланс: <b>{bal} 🪙</b>\n\n"
-        f"<b>Шаг 2/3.</b> Введите сумму награды для охотника (от <b>{min_rew}</b> до <b>{max_rew}</b> 🪙).\n"
-        f"<i>Сверх награды будет удержана комиссия сервера: {fee_pct}%.</i>",
-        reply_markup=cancel_kb("bounty:menu"),
-        parse_mode="HTML",
+    # Прокидываем общие зависимости во все хендлеры
+    dp.workflow_data.update(
+        db=db,
+        settings=settings,
+        nitrado=nitrado,
+        hotzone_service=hotzone_service,
+        terrain_map=terrain_map,
     )
 
+    # Глобальный обработчик ошибок
+    _register_error_handler(dp, bot, settings)
 
-@router.message(CreateBountyFSM.wait_reward)
-async def bounty_new_reward(message: Message, db, state: FSMContext):
-    raw = (message.text or "").strip()
-    if raw.lower() == "/cancel":
-        await state.set_state(None)
-        await message.answer("❌ Создание заказа отменено.")
-        return
+    # Регистрация middleware проверки профиля
+    reg_mw = RegistrationMiddleware(db)
+    dp.message.middleware(reg_mw)
+    dp.callback_query.middleware(reg_mw)
+
+    # Подключение роутеров
+    routers_count = _register_routers(dp)
+
+    # Запуск фоновых служб под контролем супервизора
+    bg_tasks: set[asyncio.Task] = set()
+
+    _spawn_supervised_task(
+        tasks=bg_tasks,
+        name="svc_monitoring",
+        coro_factory=lambda: start_server_monitoring(
+            bot=bot,
+            db=db,
+            nitrado=nitrado,
+            chat_id=settings.target_chat_id,
+            thread_id=settings.target_thread_id,
+        ),
+    )
+    _spawn_supervised_task(
+        tasks=bg_tasks,
+        name="svc_hotzone",
+        coro_factory=lambda: start_hotzone_scheduler(
+            bot=bot,
+            db=db,
+            nitrado=nitrado,
+            hotzone_service=hotzone_service,
+            chat_id=settings.hotzone_chat_id,
+            thread_id=settings.hotzone_thread_id,
+        ),
+    )
+
+    context_pool: dict[str, Any] = {
+        "bot": bot,
+        "db": db,
+        "database": db,
+        "nitrado": nitrado,
+        "nitrado_api": nitrado,
+        "hotzone_service": hotzone_service,
+        "terrain_map": terrain_map,
+        "settings": settings,
+        "cfg": settings,
+        "config": settings,
+        "chat_id": settings.target_chat_id,
+        "thread_id": settings.target_thread_id,
+        "public_chat_id": settings.raid_chat_id,
+        "public_thread_id": settings.raid_thread_id,
+        "kill_chat_id": settings.kill_chat_id,
+        "kill_thread_id": settings.kill_thread_id,
+        "leaderboard_chat_id": settings.leaderboard_chat_id,
+        "leaderboard_thread_id": settings.leaderboard_thread_id,
+        "groups_chat_id": settings.groups_chat_id,
+        "groups_thread_id": settings.groups_thread_id,
+        "raid_chat_id": settings.raid_chat_id,
+        "raid_thread_id": settings.raid_thread_id,
+        "hotzone_chat_id": settings.hotzone_chat_id,
+        "hotzone_thread_id": settings.hotzone_thread_id,
+        "bounty_chat_id": settings.bounty_chat_id,
+        "bounty_thread_id": settings.bounty_thread_id,
+        "ban_chat_id": settings.ban_chat_id,
+        "ban_thread_id": settings.ban_thread_id,
+        "admin_chat_id": settings.admin_chat_id,
+        "admin_ids": settings.admin_ids,
+    }
+    extra_services = _spawn_background_services(bg_tasks, context_pool)
+    total_services = 2 + extra_services
+
+    await _setup_bot_commands(bot)
+    await _notify_admin(
+        bot,
+        settings.admin_chat_id,
+        (
+            f"🟢 <b>Бот запущен</b>\n"
+            f"• Роутеров: <code>{routers_count}/{len(HANDLER_MODULES)}</code>\n"
+            f"• Фоновых служб: <code>{total_services}</code>\n"
+            f"• Карта высот: <code>{'загружена' if terrain_loaded else 'не найдена'}</code>"
+        ),
+    )
 
     try:
-        reward = int(raw)
-    except ValueError:
-        await message.answer(
-            "❌ Введите целое число монет:",
-            reply_markup=cancel_kb("bounty:menu"),
-        )
-        return
-
-    eco = await db.get_economy_config()
-    min_rew = int(eco.get("eco_bounty_min_reward", 200))
-    max_rew = int(eco.get("eco_bounty_max_reward", 50000))
-    fee_pct = max(0, int(eco.get("eco_bounty_fee_percent", 10)))
-
-    if reward < min_rew or reward > max_rew:
-        await message.answer(
-            f"❌ Сумма награды должна быть от <b>{min_rew}</b> до <b>{max_rew}</b> 🪙. Попробуйте снова:",
-            reply_markup=cancel_kb("bounty:menu"),
-            parse_mode="HTML",
-        )
-        return
-
-    fee = (reward * fee_pct + 99) // 100 if fee_pct > 0 else 0
-    total_cost = reward + fee
-
-    user = await db.get_user(message.from_user.id)
-    bal = int(user["balance"] or 0) if user else 0
-    if bal < total_cost:
-        await message.answer(
-            f"❌ Недостаточно монет!\n"
-            f"Награда: <b>{reward}</b> + комиссия ({fee_pct}%): <b>{fee}</b> = <b>{total_cost} 🪙</b>.\n"
-            f"Ваш баланс: <b>{bal} 🪙</b>. Введите меньшую сумму:",
-            reply_markup=cancel_kb("bounty:menu"),
-            parse_mode="HTML",
-        )
-        return
-
-    data = await state.get_data()
-    target_nick = str(data.get("target_nick", ""))
-
-    await state.update_data(reward=reward)
-    await state.set_state(CreateBountyFSM.wait_anonymity)
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="👤 Публично (указать мой ник)", callback_data="bounty:confirm:0")],
-        [InlineKeyboardButton(text="🕵️ Анонимно (скрыть заказчика)", callback_data="bounty:confirm:1")],
-        [InlineKeyboardButton(text="❌ Отмена", callback_data="bounty:menu")],
-    ])
-    await message.answer(
-        f"📋 <b>Подтверждение контракта (Шаг 3/3)</b>\n\n"
-        f"• Цель: <b>{html.escape(target_nick)}</b>\n"
-        f"• Награда охотнику: <b>{reward} 🪙</b>\n"
-        f"• Комиссия сервера ({fee_pct}%): <b>{fee} 🪙</b>\n"
-        f"• Итого к списанию: <b>{total_cost} 🪙</b>\n\n"
-        f"Как опубликовать заказ в общем канале?",
-        reply_markup=kb,
-        parse_mode="HTML",
-    )
-@router.callback_query(CreateBountyFSM.wait_anonymity, F.data.startswith("bounty:confirm:"))
-async def bounty_new_confirm(callback: CallbackQuery, bot: Bot, db, settings, state: FSMContext):
-    is_anon = callback.data.split(":")[2] == "1"
-    data = await state.get_data()
-    await state.set_state(None)
-
-    target_nick = str(data.get("target_nick", ""))
-    reward = int(data.get("reward", 0))
-
-    ok, msg_text, info = await db.create_player_bounty(
-        issuer_tg_id=callback.from_user.id,
-        target_nick=target_nick,
-        reward=reward,
-        is_anonymous=is_anon,
-    )
-    if not ok or not info:
-        await safe_render_menu(
-            callback,
-            msg_text,
-            InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="⬅️ К доске заказов", callback_data="bounty:menu")]
-            ]),
-        )
-        await callback.answer()
-        return
-
-    dest_chat, dest_thread = _resolve_bounty_destination(settings)
-    if dest_chat:
-        issuer_label = "🕵️ <i>Анонимный заказчик</i>" if is_anon else f"<b>{html.escape(info['issuer_nick'])}</b>"
-        announce_text = (
-            f"🎯 <b>НОВЫЙ ЗАКАЗ НА ГОЛОВУ!</b>\n\n"
-            f"👤 <b>Цель:</b> {html.escape(info['target_nick'])}\n"
-            f"💰 <b>Награда по контракту:</b> +{info['reward']} 🪙\n"
-            f"🏦 <b>Общий банк за цель:</b> {info['total_pool']} 🪙\n"
-            f"📝 <b>Заказчик:</b> {issuer_label}"
-        )
-        with contextlib.suppress(TelegramAPIError):
-            await bot.send_message(
-                chat_id=dest_chat,
-                message_thread_id=dest_thread,
-                text=announce_text,
-                parse_mode="HTML",
-            )
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📜 Мои заказы", callback_data="bounty:mine")],
-        [InlineKeyboardButton(text="⬅️ К доске заказов", callback_data="bounty:menu")],
-    ])
-    await safe_render_menu(
-        callback,
-        f"{msg_text}\n\n"
-        f"• Списано: <b>{info['total_cost']} 🪙</b> (вкл. комиссию {info['fee']} 🪙)\n"
-        f"• Остаток на балансе: <b>{info['new_balance']} 🪙</b>\n"
-        f"• Общий банк за голову <b>{html.escape(info['target_nick'])}</b>: <b>{info['total_pool']} 🪙</b>",
-        kb,
-    )
-    await callback.answer("✅ Контракт размещён!")
+        await bot.delete_webhook(drop_pending_updates=False)
+        logger.info("Polling запущен. Ожидаем события Telegram...")
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    except Exception as fatal_err:
+        logger.critical("Критическая ошибка в работе бота: %s", fatal_err, exc_info=True)
+        raise
+    finally:
+        logger.info("Завершение работы: останавливаем фоновые задачи и закрываем соединения...")
+        for task in list(bg_tasks):
+            task.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+        await nitrado.close()
+        await db.close()
+        await bot.session.close()
+        logger.info("Бот корректно остановлен.")
 
 
-# ==================== МОИ ЗАКАЗЫ И ОТМЕНА ====================
-
-
-@router.callback_query(F.data == "bounty:mine")
-async def bounty_my_list(callback: CallbackQuery, db):
-    rows = await db.get_user_active_bounties(callback.from_user.id)
-    if not rows:
-        await safe_render_menu(
-            callback,
-            "📜 <b>Мои активные заказы</b>\n\n<i>У вас сейчас нет активных контрактов.</i>",
-            InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="➕ Назначить награду", callback_data="bounty:new")],
-                [InlineKeyboardButton(text="⬅️ К доске заказов", callback_data="bounty:menu")],
-            ]),
-        )
-        await callback.answer()
-        return
-
-    lines = ["📜 <b>Мои активные заказы</b>\n"]
-    kb_rows: list[list[InlineKeyboardButton]] = []
-    for r in rows:
-        bid = int(r["id"])
-        tnick = html.escape(str(r["target_nick"]))
-        rew = int(r["reward"] or 0)
-        anon_tag = " (Анонимно)" if int(r["is_anonymous"] or 0) == 1 else ""
-        lines.append(f"• <b>#{bid}</b> на <b>{tnick}</b> — <b>{rew} 🪙</b>{anon_tag}")
-        kb_rows.append([
-            InlineKeyboardButton(
-                text=f"❌ Отозвать #{bid} ({r['target_nick']} — {rew} 🪙)",
-                callback_data=f"bounty:cancel_ask:{bid}",
-            )
-        ])
-
-    lines.append("\n<i>При отзыве заказа возвращается сумма награды (комиссия сервера не возвращается).</i>")
-    kb_rows.append([InlineKeyboardButton(text="⬅️ К доске заказов", callback_data="bounty:menu")])
-
-    await safe_render_menu(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows))
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("bounty:cancel_ask:"))
-async def bounty_cancel_ask(callback: CallbackQuery, db):
-    bid = int(callback.data.split(":")[2])
-    b = await db.get_bounty_by_id(bid)
-    if not b or str(b["status"]) != "active" or int(b["issuer_tg_id"] or 0) != callback.from_user.id:
-        await callback.answer("Контракт не найден или уже закрыт.", show_alert=True)
-        return
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"✅ Да, отозвать (+{b['reward']} 🪙)", callback_data=f"bounty:cancel_yes:{bid}")],
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data="bounty:mine")],
-    ])
-    await safe_render_menu(
-        callback,
-        f"⚠️ Отозвать контракт <b>#{bid}</b> на игрока <b>{html.escape(str(b['target_nick']))}</b>?\n\n"
-        f"На ваш баланс вернётся <b>{b['reward']} 🪙</b>.",
-        kb,
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("bounty:cancel_yes:"))
-async def bounty_cancel_yes(callback: CallbackQuery, db):
-    bid = int(callback.data.split(":")[2])
-    b = await db.get_bounty_by_id(bid)
-    if not b or str(b["status"]) != "active" or int(b["issuer_tg_id"] or 0) != callback.from_user.id:
-        await callback.answer("Контракт не найден или уже закрыт.", show_alert=True)
-        return
-
-    ok, msg_text, info = await db.cancel_bounty(bid, refund_issuer=True, reason_status="cancelled")
-    if ok and info:
-        await callback.answer(f"Возвращено +{info['refunded_amount']} 🪙", show_alert=True)
-    else:
-        await callback.answer(msg_text, show_alert=True)
-
-    await bounty_my_list(callback, db)
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        logger.critical("Фатальный сбой при старте: %s", e, exc_info=True)
+        sys.exit(1)
