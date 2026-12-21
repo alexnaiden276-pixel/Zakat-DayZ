@@ -11,6 +11,8 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from filters.admin import is_user_admin
+from handlers.bounty import bounty_menu_msg
+from handlers.bounty_admin import admin_bounty_msg
 from handlers.common import profile, rules
 from handlers.economy import terminal, wallet
 from handlers.economy_admin import admin_finance_menu, admin_shop_menu
@@ -108,15 +110,21 @@ async def process_support(message: Message, db, state: FSMContext):
 
 
 @router.message(F.text == MenuBtn.SUMMARY)
-async def process_summary(message: Message, state: FSMContext):
+async def process_summary(message: Message, db, state: FSMContext):
     await state.set_state(None)
-    await summary_menu(get_fake_callback(message, "summary"))
+    await summary_menu(get_fake_callback(message, "summary"), db=db)
 
 
 @router.message(F.text == MenuBtn.GROUP)
 async def process_group(message: Message, db, state: FSMContext):
     await state.set_state(None)
     await group_menu(get_fake_callback(message, "group"), db, state)
+
+
+@router.message(F.text == MenuBtn.BOUNTY)
+async def process_bounty(message: Message, db, state: FSMContext):
+    await state.set_state(None)
+    await bounty_menu_msg(message, db=db, state=state)
 
 
 @router.message(F.text == MenuBtn.DOSSIER)
@@ -174,6 +182,15 @@ async def process_admin_shop(message: Message, db, settings, state: FSMContext):
         return
     await state.set_state(None)
     await admin_shop_menu(message, db=db, state=state)
+
+
+@router.message(F.text == MenuBtn.ADMIN_BOUNTY)
+async def process_admin_bounty(message: Message, db, settings, state: FSMContext):
+    user = await db.get_user(message.from_user.id)
+    if not is_user_admin(user, settings, message.from_user.id):
+        return
+    await state.set_state(None)
+    await admin_bounty_msg(message, db=db, state=state)
 
 
 @router.message(F.text == MenuBtn.ADMIN_CLANS)
