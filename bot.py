@@ -27,7 +27,6 @@ def _resolve_bounty_destination(settings) -> tuple[int, int | None]:
     bounty_thread = getattr(settings, "bounty_thread_id", None)
     if bounty_chat:
         return int(bounty_chat), int(bounty_thread) if bounty_thread is not None else None
-
     if bounty_thread is not None:
         base_chat = getattr(settings, "target_chat_id", None) or getattr(settings, "kill_chat_id", 0)
         return int(base_chat), int(bounty_thread)
@@ -62,7 +61,6 @@ async def _build_bounty_board_text(db) -> tuple[str, bool]:
     expire_hrs = int(eco.get("eco_bounty_expire_hours", 72))
 
     targets = await db.get_active_bounty_targets()
-
     lines = ["🎯 <b>ДОСКА ЗАКАЗОВ ЗА ГОЛОВЫ (BOUNTY)</b>\n"]
     if not enabled:
         lines.append("⚠️ <i>Приём новых заказов временно приостановлен администрацией.</i>\n")
@@ -89,14 +87,14 @@ async def _build_bounty_board_text(db) -> tuple[str, bool]:
 
 @router.message(F.text == MenuBtn.BOUNTY)
 async def bounty_menu_msg(message: Message, db, state: FSMContext):
-    await state.set_state(None)
+    await state.clear()
     text, enabled = await _build_bounty_board_text(db)
     await message.answer(text, reply_markup=_bounty_main_kb(enabled), parse_mode="HTML")
 
 
 @router.callback_query(F.data == "bounty:menu")
 async def bounty_menu_cb(callback: CallbackQuery, db, state: FSMContext):
-    await state.set_state(None)
+    await state.clear()
     text, enabled = await _build_bounty_board_text(db)
     await safe_render_menu(callback, text, _bounty_main_kb(enabled))
     await callback.answer()
@@ -115,6 +113,7 @@ async def bounty_new_start(callback: CallbackQuery, db, state: FSMContext):
         await callback.answer("Сначала завершите регистрацию.", show_alert=True)
         return
 
+    await state.clear()
     await state.set_state(CreateBountyFSM.wait_target)
     await safe_render_menu(
         callback,
@@ -129,8 +128,13 @@ async def bounty_new_start(callback: CallbackQuery, db, state: FSMContext):
 async def bounty_new_target(message: Message, db, state: FSMContext):
     raw_nick = (message.text or "").strip()
     if raw_nick.lower() == "/cancel":
-        await state.set_state(None)
-        await message.answer("❌ Создание заказа отменено.")
+        await state.clear()
+        text, enabled = await _build_bounty_board_text(db)
+        await message.answer(
+            f"❌ Создание заказа отменено.\n\n{text}",
+            reply_markup=_bounty_main_kb(enabled),
+            parse_mode="HTML",
+        )
         return
 
     canonical = await db.resolve_bounty_target_nick(raw_nick)
@@ -139,14 +143,21 @@ async def bounty_new_target(message: Message, db, state: FSMContext):
             "❌ Игрок с таким ником не найден на сервере.\n"
             "Проверьте правильность написания ника и попробуйте снова:",
             reply_markup=cancel_kb("bounty:menu"),
+            parse_mode="HTML",
         )
         return
 
     user = await db.get_user(message.from_user.id)
-    if user and str(user["game_nick"]).lower() == canonical.lower():
+    if not user:
+        await state.clear()
+        await message.answer("❌ Профиль не найден. Нажмите /start.")
+        return
+
+    if str(user["game_nick"]).lower() == canonical.lower():
         await message.answer(
             "❌ Нельзя назначить награду за самого себя! Введите ник другого игрока:",
             reply_markup=cancel_kb("bounty:menu"),
+            parse_mode="HTML",
         )
         return
 
@@ -154,7 +165,7 @@ async def bounty_new_target(message: Message, db, state: FSMContext):
     min_rew = int(eco.get("eco_bounty_min_reward", 200))
     max_rew = int(eco.get("eco_bounty_max_reward", 50000))
     fee_pct = int(eco.get("eco_bounty_fee_percent", 10))
-    bal = int(user["balance"] or 0) if user else 0
+    bal = int(user["balance"] or 0)
 
     await state.update_data(target_nick=canonical)
     await state.set_state(CreateBountyFSM.wait_reward)
@@ -172,8 +183,13 @@ async def bounty_new_target(message: Message, db, state: FSMContext):
 async def bounty_new_reward(message: Message, db, state: FSMContext):
     raw = (message.text or "").strip()
     if raw.lower() == "/cancel":
-        await state.set_state(None)
-        await message.answer("❌ Создание заказа отменено.")
+        await state.clear()
+        text, enabled = await _build_bounty_board_text(db)
+        await message.answer(
+            f"❌ Создание заказа отменено.\n\n{text}",
+            reply_markup=_bounty_main_kb(enabled),
+            parse_mode="HTML",
+        )
         return
 
     try:
@@ -182,6 +198,7 @@ async def bounty_new_reward(message: Message, db, state: FSMContext):
         await message.answer(
             "❌ Введите целое число монет:",
             reply_markup=cancel_kb("bounty:menu"),
+            parse_mode="HTML",
         )
         return
 
@@ -202,7 +219,12 @@ async def bounty_new_reward(message: Message, db, state: FSMContext):
     total_cost = reward + fee
 
     user = await db.get_user(message.from_user.id)
-    bal = int(user["balance"] or 0) if user else 0
+    if not user:
+        await state.clear()
+        await message.answer("❌ Профиль не найден. Нажмите /start.")
+        return
+
+    bal = int(user["balance"] or 0)
     if bal < total_cost:
         await message.answer(
             f"❌ Недостаточно монет!\n"
@@ -214,7 +236,11 @@ async def bounty_new_reward(message: Message, db, state: FSMContext):
         return
 
     data = await state.get_data()
-    target_nick = str(data.get("target_nick", ""))
+    target_nick = str(data.get("target_nick", "")).strip()
+    if not target_nick:
+        await state.clear()
+        await message.answer("❌ Данные сессии устарели. Начните создание заказа заново.")
+        return
 
     await state.update_data(reward=reward)
     await state.set_state(CreateBountyFSM.wait_anonymity)
@@ -238,10 +264,13 @@ async def bounty_new_reward(message: Message, db, state: FSMContext):
 async def bounty_new_confirm(callback: CallbackQuery, bot: Bot, db, settings, state: FSMContext):
     is_anon = callback.data.split(":")[2] == "1"
     data = await state.get_data()
-    await state.set_state(None)
+    await state.clear()
 
-    target_nick = str(data.get("target_nick", ""))
+    target_nick = str(data.get("target_nick", "")).strip()
     reward = int(data.get("reward", 0))
+    if not target_nick or reward <= 0:
+        await callback.answer("Данные заказа устарели. Начните заново.", show_alert=True)
+        return
 
     ok, msg_text, info = await db.create_player_bounty(
         issuer_tg_id=callback.from_user.id,
@@ -335,7 +364,12 @@ async def bounty_my_list(callback: CallbackQuery, db):
 
 @router.callback_query(F.data.startswith("bounty:cancel_ask:"))
 async def bounty_cancel_ask(callback: CallbackQuery, db):
-    bid = int(callback.data.split(":")[2])
+    try:
+        bid = int(callback.data.split(":")[2])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректный ID контракта.", show_alert=True)
+        return
+
     b = await db.get_bounty_by_id(bid)
     if not b or str(b["status"]) != "active" or int(b["issuer_tg_id"] or 0) != callback.from_user.id:
         await callback.answer("Контракт не найден или уже закрыт.", show_alert=True)
@@ -356,7 +390,12 @@ async def bounty_cancel_ask(callback: CallbackQuery, db):
 
 @router.callback_query(F.data.startswith("bounty:cancel_yes:"))
 async def bounty_cancel_yes(callback: CallbackQuery, db):
-    bid = int(callback.data.split(":")[2])
+    try:
+        bid = int(callback.data.split(":")[2])
+    except (IndexError, ValueError):
+        await callback.answer("Некорректный ID контракта.", show_alert=True)
+        return
+
     b = await db.get_bounty_by_id(bid)
     if not b or str(b["status"]) != "active" or int(b["issuer_tg_id"] or 0) != callback.from_user.id:
         await callback.answer("Контракт не найден или уже закрыт.", show_alert=True)
