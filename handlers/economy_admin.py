@@ -9,13 +9,11 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from database.db import DEFAULT_ECONOMY_CONFIG
 from filters.admin import IsAdmin
-from handlers import hunting_admin
 from utils.ui import cancel_kb, chunk_buttons, notify_balance_change, safe_render_menu
 
 router = Router(name="economy_admin")
 router.message.filter(IsAdmin())
 router.callback_query.filter(IsAdmin())
-router.include_router(hunting_admin.router)
 
 logger = logging.getLogger(__name__)
 
@@ -63,23 +61,39 @@ class AdminEcoSettings(StatesGroup):
 # 1. АДМИН-МЕНЮ УПРАВЛЕНИЯ МАГАЗИНОМ
 # ==========================================
 
+
 @router.callback_query(F.data == "admin_shop")
-async def admin_shop_menu(event: Message | CallbackQuery, db, state: FSMContext | None = None):
+async def admin_shop_menu(
+    event: Message | CallbackQuery, db, state: FSMContext | None = None
+):
     if state:
         await state.set_state(None)
 
     cats = await db.get_shop_categories()
     first_slug = str(cats[0]["slug"]) if cats else "weapon"
 
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="➕ Добавить товар", callback_data="ashop:add")],
-        [InlineKeyboardButton(text="📋 Товары и редактирование", callback_data=f"ashop:list:{first_slug}:0")],
-        [
-            InlineKeyboardButton(text="🗂 Категории", callback_data="acat:menu"),
-            InlineKeyboardButton(text="📁 Подкатегории", callback_data="asub:menu"),
-        ],
-        [InlineKeyboardButton(text="⬅️ Назад в админ-панель", callback_data="menu")],
-    ])
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Добавить товар", callback_data="ashop:add")],
+            [
+                InlineKeyboardButton(
+                    text="📋 Товары и редактирование",
+                    callback_data=f"ashop:list:{first_slug}:0",
+                )
+            ],
+            [
+                InlineKeyboardButton(text="🗂 Категории", callback_data="acat:menu"),
+                InlineKeyboardButton(
+                    text="📁 Подкатегории", callback_data="asub:menu"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="⬅️ Назад в админ-панель", callback_data="menu"
+                )
+            ],
+        ]
+    )
     text = "🛠 <b>Управление магазином</b>\nВыберите раздел:"
 
     if isinstance(event, Message):
@@ -93,15 +107,22 @@ async def admin_shop_menu(event: Message | CallbackQuery, db, state: FSMContext 
 
 # ---------- 1.1 УПРАВЛЕНИЕ КАТЕГОРИЯМИ ----------
 
+
 async def _render_acat_menu(callback: CallbackQuery, db) -> None:
     cats = await db.get_shop_categories()
     cat_btns = [
-        InlineKeyboardButton(text=str(c["title"]), callback_data=f"acat:view:{c['id']}")
+        InlineKeyboardButton(
+            text=str(c["title"]), callback_data=f"acat:view:{c['id']}"
+        )
         for c in cats
     ]
     rows = chunk_buttons(cat_btns, cols=2)
-    rows.append([InlineKeyboardButton(text="➕ Создать категорию", callback_data="acat:add")])
-    rows.append([InlineKeyboardButton(text="⬅️ В меню магазина", callback_data="admin_shop")])
+    rows.append(
+        [InlineKeyboardButton(text="➕ Создать категорию", callback_data="acat:add")]
+    )
+    rows.append(
+        [InlineKeyboardButton(text="⬅️ В меню магазина", callback_data="admin_shop")]
+    )
 
     text = (
         f"🗂 <b>Управление категориями</b> (всего: {len(cats)})\n"
@@ -148,13 +169,17 @@ async def acat_add_save(message: Message, db, state: FSMContext):
     await state.set_state(None)
     await message.answer(
         f"✅ Категория <b>{html.escape(title)}</b> создана!",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🗂 К списку категорий", callback_data="acat:menu")]
-        ]),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🗂 К списку категорий", callback_data="acat:menu"
+                    )
+                ]
+            ]
+        ),
         parse_mode="HTML",
     )
-
-
 async def _render_acat_detail(callback: CallbackQuery, db, cat_id: int) -> bool:
     cat = await db.get_shop_category_by_id(cat_id)
     if not cat:
@@ -209,6 +234,8 @@ async def acat_rename_start(callback: CallbackQuery, state: FSMContext):
         cancel_kb(f"acat:view:{cat_id}"),
     )
     await callback.answer()
+
+
 @router.message(AdminShop.cat_rename_title)
 async def acat_rename_save(message: Message, db, state: FSMContext):
     data = await state.get_data()
@@ -276,9 +303,8 @@ async def acat_delete_confirm(callback: CallbackQuery, db):
         return
     await callback.answer("🗑 Категория удалена", show_alert=True)
     await _render_acat_menu(callback, db)
-
-
 # ---------- 1.2 УПРАВЛЕНИЕ ПОДКАТЕГОРИЯМИ ----------
+
 
 @router.callback_query(F.data == "asub:menu")
 async def asub_menu(callback: CallbackQuery, db, state: FSMContext):
@@ -286,11 +312,15 @@ async def asub_menu(callback: CallbackQuery, db, state: FSMContext):
 
     cats = await db.get_shop_categories()
     btns = [
-        InlineKeyboardButton(text=str(c["title"]), callback_data=f"asub:cat:{c['slug']}")
+        InlineKeyboardButton(
+            text=str(c["title"]), callback_data=f"asub:cat:{c['slug']}"
+        )
         for c in cats
     ]
     rows = chunk_buttons(btns, cols=2)
-    rows.append([InlineKeyboardButton(text="⬅️ В меню магазина", callback_data="admin_shop")])
+    rows.append(
+        [InlineKeyboardButton(text="⬅️ В меню магазина", callback_data="admin_shop")]
+    )
     await safe_render_menu(
         callback,
         "📁 <b>Управление подкатегориями</b>\nВыберите категорию:",
@@ -305,12 +335,22 @@ async def _render_asub_cat(callback: CallbackQuery, db, slug: str) -> None:
     subs = await db.get_subcategories(slug)
 
     sub_btns = [
-        InlineKeyboardButton(text=f"📁 {s['name']}", callback_data=f"asub:view:{s['id']}")
+        InlineKeyboardButton(
+            text=f"📁 {s['name']}", callback_data=f"asub:view:{s['id']}"
+        )
         for s in subs
     ]
     rows = chunk_buttons(sub_btns, cols=2)
-    rows.append([InlineKeyboardButton(text="➕ Создать подкатегорию", callback_data=f"asub:add:{slug}")])
-    rows.append([InlineKeyboardButton(text="⬅️ Выбор категории", callback_data="asub:menu")])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="➕ Создать подкатегорию", callback_data=f"asub:add:{slug}"
+            )
+        ]
+    )
+    rows.append(
+        [InlineKeyboardButton(text="⬅️ Выбор категории", callback_data="asub:menu")]
+    )
 
     text = f"📁 <b>Подкатегории в «{cat_title}»</b>"
     if not subs:
@@ -337,6 +377,8 @@ async def asub_add_start(callback: CallbackQuery, state: FSMContext):
         cancel_kb(f"asub:cat:{slug}"),
     )
     await callback.answer()
+
+
 @router.message(AdminShop.sub_create_title)
 async def asub_add_save(message: Message, db, state: FSMContext):
     data = await state.get_data()
@@ -358,9 +400,15 @@ async def asub_add_save(message: Message, db, state: FSMContext):
     await state.set_state(None)
     await message.answer(
         f"✅ Подкатегория <b>{html.escape(name)}</b> добавлена!",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⬅️ К подкатегориям", callback_data=f"asub:cat:{slug}")]
-        ]),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ К подкатегориям", callback_data=f"asub:cat:{slug}"
+                    )
+                ]
+            ]
+        ),
         parse_mode="HTML",
     )
 
@@ -374,11 +422,22 @@ async def asub_detail(callback: CallbackQuery, db):
         return
 
     slug = str(sub["category"])
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="✏️ Переименовать", callback_data=f"asub:rename:{sub_id}")],
-        [InlineKeyboardButton(text="🗑 Удалить (товары останутся)", callback_data=f"asub:del:{sub_id}:{slug}")],
-        [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"asub:cat:{slug}")],
-    ])
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✏️ Переименовать", callback_data=f"asub:rename:{sub_id}"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🗑 Удалить (товары останутся)",
+                    callback_data=f"asub:del:{sub_id}:{slug}",
+                )
+            ],
+            [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"asub:cat:{slug}")],
+        ]
+    )
     await safe_render_menu(
         callback,
         f"📁 <b>Подкатегория: {html.escape(str(sub['name']))}</b>",
@@ -421,9 +480,15 @@ async def asub_rename_save(message: Message, db, state: FSMContext):
     await state.set_state(None)
     await message.answer(
         f"✅ Подкатегория переименована в <b>{html.escape(name)}</b>!",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⬅️ К подкатегории", callback_data=f"asub:view:{sub_id}")]
-        ]),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="⬅️ К подкатегории", callback_data=f"asub:view:{sub_id}"
+                    )
+                ]
+            ]
+        ),
         parse_mode="HTML",
     )
 
@@ -434,7 +499,6 @@ async def asub_delete(callback: CallbackQuery, db):
     await db.delete_subcategory(int(sub_id_str))
     await callback.answer("🗑 Подкатегория удалена", show_alert=True)
     await _render_asub_cat(callback, db, slug)
-
 
 # ---------- 1.3 ДОБАВЛЕНИЕ ТОВАРА ----------
 
@@ -454,6 +518,8 @@ async def ashop_add_start(callback: CallbackQuery, db, state: FSMContext):
         InlineKeyboardMarkup(inline_keyboard=rows),
     )
     await callback.answer()
+
+
 @router.callback_query(AdminShop.add_category, F.data.startswith("ashop_cat:"))
 async def ashop_add_category(callback: CallbackQuery, db, state: FSMContext):
     _, cat = callback.data.split(":", 1)
@@ -531,8 +597,6 @@ async def ashop_add_subcategory(callback: CallbackQuery, state: FSMContext):
         cancel_kb("admin_shop"),
     )
     await callback.answer()
-
-
 @router.message(AdminShop.add_display_name)
 async def ashop_display_name(message: Message, state: FSMContext):
     name = (message.text or "").strip()
@@ -605,6 +669,7 @@ async def ashop_price(message: Message, state: FSMContext):
         parse_mode="HTML",
     )
 
+
 async def _finish_create_item(target: Message | CallbackQuery, db, state: FSMContext, photo_file_id: str | None) -> None:
     data = await state.get_data()
     await state.set_state(None)
@@ -660,20 +725,27 @@ async def ashop_add_photo_save(message: Message, db, state: FSMContext):
 
     photo_id = message.photo[-1].file_id
     await _finish_create_item(message, db, state, photo_file_id=photo_id)
-
-
 # ---------- 1.4 СПИСОК ТОВАРОВ С ПАГИНАЦИЕЙ ----------
 
-async def _render_ashop_list(callback: CallbackQuery, db, cat: str, page: int = 0) -> None:
+
+async def _render_ashop_list(
+    callback: CallbackQuery, db, cat: str, page: int = 0
+) -> None:
     cats = await db.get_shop_categories()
     if not cats:
         await safe_render_menu(
             callback,
             "📋 <b>Список товаров</b>\n\n<i>Сначала создайте хотя бы одну категорию.</i>",
-            InlineKeyboardMarkup(inline_keyboard=[
-                [InlineKeyboardButton(text="🗂 Создать категорию", callback_data="acat:add")],
-                [InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_shop")],
-            ]),
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="🗂 Создать категорию", callback_data="acat:add"
+                        )
+                    ],
+                    [InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_shop")],
+                ]
+            ),
         )
         return
 
@@ -687,26 +759,40 @@ async def _render_ashop_list(callback: CallbackQuery, db, cat: str, page: int = 
     page = max(0, min(page, total_pages - 1))
 
     start_idx = page * ITEMS_PER_PAGE
-    page_items = all_cat_items[start_idx:start_idx + ITEMS_PER_PAGE]
+    page_items = all_cat_items[start_idx : start_idx + ITEMS_PER_PAGE]
 
     rows = []
     for it in page_items:
         pic_icon = "🖼 " if it["photo_file_id"] else ""
         sub_prefix = f"[{it['sub_name']}] " if it["sub_name"] else ""
-        rows.append([
-            InlineKeyboardButton(
-                text=f"{pic_icon}{sub_prefix}{it['display_name']} — {it['price']} 🪙",
-                callback_data=f"ashop:edit:{it['id']}:{page}",
-            )
-        ])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{pic_icon}{sub_prefix}{it['display_name']} — {it['price']} 🪙",
+                    callback_data=f"ashop:edit:{it['id']}:{page}",
+                )
+            ]
+        )
 
     if total_pages > 1:
         nav_row = []
         if page > 0:
-            nav_row.append(InlineKeyboardButton(text="⬅️ Пред.", callback_data=f"ashop:list:{cat}:{page - 1}"))
-        nav_row.append(InlineKeyboardButton(text=f"📄 {page + 1}/{total_pages}", callback_data="cart:noop"))
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="⬅️ Пред.", callback_data=f"ashop:list:{cat}:{page - 1}"
+                )
+            )
+        nav_row.append(
+            InlineKeyboardButton(
+                text=f"📄 {page + 1}/{total_pages}", callback_data="cart:noop"
+            )
+        )
         if page < total_pages - 1:
-            nav_row.append(InlineKeyboardButton(text="След. ➡️", callback_data=f"ashop:list:{cat}:{page + 1}"))
+            nav_row.append(
+                InlineKeyboardButton(
+                    text="След. ➡️", callback_data=f"ashop:list:{cat}:{page + 1}"
+                )
+            )
         rows.append(nav_row)
 
     cat_tabs = [
@@ -717,10 +803,14 @@ async def _render_ashop_list(callback: CallbackQuery, db, cat: str, page: int = 
         for c in cats
     ]
     rows.extend(chunk_buttons(cat_tabs, cols=2))
-    rows.append([
-        InlineKeyboardButton(text="➕ Добавить сюда", callback_data=f"ashop_cat_quick:{cat}"),
-        InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_shop"),
-    ])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="➕ Добавить сюда", callback_data=f"ashop_cat_quick:{cat}"
+            ),
+            InlineKeyboardButton(text="⬅️ Назад", callback_data="admin_shop"),
+        ]
+    )
 
     text = f"📋 <b>Товары — {html.escape(cat_map[cat])}</b> (всего: {total_items})"
     if not all_cat_items:
@@ -748,7 +838,10 @@ async def ashop_list(callback: CallbackQuery, db):
     await callback.answer()
 # ---------- 1.5 КАРТОЧКА РЕДАКТИРОВАНИЯ, ДУБЛИРОВАНИЕ И СМЕНА ГРУППЫ ----------
 
-async def _render_admin_item_detail(callback: CallbackQuery, db, item_id: int, page: int = 0) -> bool:
+
+async def _render_admin_item_detail(
+    callback: CallbackQuery, db, item_id: int, page: int = 0
+) -> bool:
     item = await db.get_shop_item(item_id)
     if not item:
         await callback.answer("Товар не найден", show_alert=True)
@@ -775,26 +868,53 @@ async def _render_admin_item_detail(callback: CallbackQuery, db, item_id: int, p
     )
     rows = [
         [
-            InlineKeyboardButton(text="✏️ Название", callback_data=f"ashop_fld:display_name:{item_id}:{page}"),
-            InlineKeyboardButton(text="🏷 Classname", callback_data=f"ashop_fld:game_classname:{item_id}:{page}"),
+            InlineKeyboardButton(
+                text="✏️ Название",
+                callback_data=f"ashop_fld:display_name:{item_id}:{page}",
+            ),
+            InlineKeyboardButton(
+                text="🏷 Classname",
+                callback_data=f"ashop_fld:game_classname:{item_id}:{page}",
+            ),
         ],
         [
-            InlineKeyboardButton(text="💰 Цена", callback_data=f"ashop_fld:price:{item_id}:{page}"),
-            InlineKeyboardButton(text="📁 Сменить группу", callback_data=f"ashop_move:{item_id}:{page}"),
+            InlineKeyboardButton(
+                text="💰 Цена", callback_data=f"ashop_fld:price:{item_id}:{page}"
+            ),
+            InlineKeyboardButton(
+                text="📁 Сменить группу", callback_data=f"ashop_move:{item_id}:{page}"
+            ),
         ],
         [
-            InlineKeyboardButton(text="🖼 Заменить фото", callback_data=f"ashop_photo:{item_id}:{page}"),
-            InlineKeyboardButton(text="📋 Дублировать", callback_data=f"ashop_dup:{item_id}:{page}"),
+            InlineKeyboardButton(
+                text="🖼 Заменить фото", callback_data=f"ashop_photo:{item_id}:{page}"
+            ),
+            InlineKeyboardButton(
+                text="📋 Дублировать", callback_data=f"ashop_dup:{item_id}:{page}"
+            ),
         ],
     ]
     if item["photo_file_id"]:
-        rows.append([
-            InlineKeyboardButton(text="🧹 Удалить фото товара", callback_data=f"ashop_del_photo:{item_id}:{page}")
-        ])
-    rows.append([
-        InlineKeyboardButton(text="🗑 Удалить", callback_data=f"ashop_del_ask:{item_id}:{item['category']}:{page}"),
-        InlineKeyboardButton(text="⬅️ К списку", callback_data=f"ashop:list:{item['category']}:{page}"),
-    ])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🧹 Удалить фото товара",
+                    callback_data=f"ashop_del_photo:{item_id}:{page}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🗑 Удалить",
+                callback_data=f"ashop_del_ask:{item_id}:{item['category']}:{page}",
+            ),
+            InlineKeyboardButton(
+                text="⬅️ К списку",
+                callback_data=f"ashop:list:{item['category']}:{page}",
+            ),
+        ]
+    )
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
     await safe_render_menu(callback, text, kb, photo_id=item["photo_file_id"])
     return True
@@ -832,13 +952,20 @@ async def ashop_move_group_menu(callback: CallbackQuery, db):
     cats = await db.get_shop_categories()
     cat_btns = [
         InlineKeyboardButton(
-            text=("• " if str(c["slug"]) == str(item["category"]) else "") + str(c["title"]),
+            text=("• " if str(c["slug"]) == str(item["category"]) else "")
+            + str(c["title"]),
             callback_data=f"ashop_mv_cat:{item_id}:{c['slug']}:{page}",
         )
         for c in cats
     ]
     rows = chunk_buttons(cat_btns, cols=2)
-    rows.append([InlineKeyboardButton(text="⬅️ Назад к товару", callback_data=f"ashop:edit:{item_id}:{page}")])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад к товару", callback_data=f"ashop:edit:{item_id}:{page}"
+            )
+        ]
+    )
     await safe_render_menu(
         callback,
         "📁 <b>Перенос товара</b>\nВыберите целевую категорию:",
@@ -861,8 +988,21 @@ async def ashop_move_select_sub(callback: CallbackQuery, db):
         for s in subs
     ]
     rows = chunk_buttons(sub_btns, cols=2)
-    rows.append([InlineKeyboardButton(text="⏭ В корень категории (без группы)", callback_data=f"ashop_mv_set:{item_id}:{new_slug}:0:{page}")])
-    rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"ashop_move:{item_id}:{page}")])
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⏭ В корень категории (без группы)",
+                callback_data=f"ashop_mv_set:{item_id}:{new_slug}:0:{page}",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️ Назад", callback_data=f"ashop_move:{item_id}:{page}"
+            )
+        ]
+    )
     await safe_render_menu(
         callback,
         "Выберите подкатегорию назначения:",
@@ -877,10 +1017,11 @@ async def ashop_move_apply(callback: CallbackQuery, db):
     item_id, sub_id, page = int(item_id_str), int(sub_id_str), int(page_str)
 
     await db.update_shop_item_field(item_id, "category", new_slug)
-    await db.update_shop_item_field(item_id, "subcategory_id", sub_id if sub_id > 0 else None)
+    await db.update_shop_item_field(
+        item_id, "subcategory_id", sub_id if sub_id > 0 else None
+    )
     await callback.answer("✅ Товар перемещён!", show_alert=True)
     await _render_admin_item_detail(callback, db, item_id, page)
-
 
 @router.callback_query(F.data.startswith("ashop_fld:"))
 async def ashop_field_prompt(callback: CallbackQuery, state: FSMContext):
@@ -899,6 +1040,8 @@ async def ashop_field_prompt(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminShop.edit_value)
     await safe_render_menu(callback, prompts[field], cancel_kb(f"ashop:edit:{item_id}:{page}"))
     await callback.answer()
+
+
 @router.message(AdminShop.edit_value)
 async def ashop_field_save(message: Message, db, state: FSMContext):
     raw = (message.text or "").strip()
@@ -1005,8 +1148,6 @@ async def ashop_delete_photo(callback: CallbackQuery, db):
     await db.update_shop_item_field(item_id, "photo_file_id", None)
     await callback.answer("🧹 Фотография удалена с товара", show_alert=True)
     await _render_admin_item_detail(callback, db, item_id, page)
-
-
 @router.callback_query(F.data.startswith("ashop_del_ask:"))
 async def ashop_delete_ask(callback: CallbackQuery, db):
     _, item_id_str, cat, page_str = callback.data.split(":", 3)
@@ -1038,7 +1179,7 @@ async def ashop_delete_item(callback: CallbackQuery, db):
 
 
 # ==========================================
-# 2. АДМИН-МЕНЮ ФИНАНСОВ (РУЧНОЙ ВВОД НИКА, ОХОТА И ОПАСНЫЕ ЗОНЫ)
+# 2. АДМИН-МЕНЮ ФИНАНСОВ (РУЧНОЙ ВВОД НИКА И ОПАСНЫЕ ЗОНЫ)
 # ==========================================
 
 @router.callback_query(F.data == "admin_finance")
@@ -1049,7 +1190,6 @@ async def admin_finance_menu(event: Message | CallbackQuery, state: FSMContext |
     markup = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="💳 Изменить баланс игрока (ввести ник)", callback_data="afin:by_nick")],
         [InlineKeyboardButton(text="⚙️ Настройки экономики (бонусы, киллы, штрафы)", callback_data="aeco:menu")],
-        [InlineKeyboardButton(text="🏹 Охота на зверей (награды по видам)", callback_data="ahunt:menu")],
         [InlineKeyboardButton(text="☢️ Опасные зоны (Буст x2/x3)", callback_data="hzadm:menu")],
     ])
     text = (
@@ -1064,8 +1204,6 @@ async def admin_finance_menu(event: Message | CallbackQuery, state: FSMContext |
     else:
         await safe_render_menu(event, text, markup)
         await event.answer()
-
-
 @router.callback_query(F.data == "afin:by_nick")
 async def afin_ask_nick(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminFinance.wait_for_nick)
@@ -1171,8 +1309,6 @@ async def afin_apply_balance(message: Message, db, state: FSMContext):
         reply_markup=kb,
         parse_mode="HTML",
     )
-
-
 # ==========================================
 # 3. НАСТРОЙКИ ЭКОНОМИКИ (БОНУСЫ, КИЛЛЫ, ШТРАФЫ)
 # ==========================================
