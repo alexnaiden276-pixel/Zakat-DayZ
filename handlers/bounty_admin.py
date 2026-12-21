@@ -27,10 +27,12 @@ BOUNTY_SETTING_LABELS: dict[str, tuple[str, str, int, int]] = {
     "eco_bounty_auto_reward": ("👑 Награда авто-розыска", "монет от Синдиката (≥ 10)", 10, 1_000_000),
 }
 
+
 class AdminBountyFSM(StatesGroup):
     wait_sys_nick = State()
     wait_sys_reward = State()
     wait_setting_val = State()
+
 
 async def _render_admin_bounty_menu(target: Message | CallbackQuery, db) -> None:
     eco = await db.get_economy_config()
@@ -92,16 +94,19 @@ async def _render_admin_bounty_menu(target: Message | CallbackQuery, db) -> None
     else:
         await safe_render_menu(target, text, kb)
 
+
 @router.message(F.text == MenuBtn.ADMIN_BOUNTY)
 async def admin_bounty_msg(message: Message, db, state: FSMContext):
     await state.set_state(None)
     await _render_admin_bounty_menu(message, db)
+
 
 @router.callback_query(F.data == "abounty:menu")
 async def admin_bounty_cb(callback: CallbackQuery, db, state: FSMContext):
     await state.set_state(None)
     await _render_admin_bounty_menu(callback, db)
     await callback.answer()
+
 
 @router.callback_query(F.data.startswith("abounty:toggle:"))
 async def admin_bounty_toggle(callback: CallbackQuery, db):
@@ -116,6 +121,7 @@ async def admin_bounty_toggle(callback: CallbackQuery, db):
     await _render_admin_bounty_menu(callback, db)
     await callback.answer("✅ Настройка обновлена")
 # ==================== ИЗМЕНЕНИЕ ЧИСЛОВЫХ НАСТРОЕК ====================
+
 
 @router.callback_query(F.data.startswith("abounty:set:"))
 async def admin_bounty_set_start(callback: CallbackQuery, db, state: FSMContext):
@@ -139,6 +145,7 @@ async def admin_bounty_set_start(callback: CallbackQuery, db, state: FSMContext)
         cancel_kb("abounty:menu"),
     )
     await callback.answer()
+
 
 @router.message(AdminBountyFSM.wait_setting_val)
 async def admin_bounty_set_save(message: Message, db, state: FSMContext):
@@ -191,7 +198,9 @@ async def admin_bounty_set_save(message: Message, db, state: FSMContext):
         parse_mode="HTML",
     )
 
+
 # ==================== СИСТЕМНЫЙ ЗАКАЗ ОТ АДМИНИСТРАЦИИ ====================
+
 
 @router.callback_query(F.data == "abounty:sys_add")
 async def admin_bounty_sys_start(callback: CallbackQuery, state: FSMContext):
@@ -203,6 +212,7 @@ async def admin_bounty_sys_start(callback: CallbackQuery, state: FSMContext):
         cancel_kb("abounty:menu"),
     )
     await callback.answer()
+
 
 @router.message(AdminBountyFSM.wait_sys_nick)
 async def admin_bounty_sys_nick(message: Message, db, state: FSMContext):
@@ -252,11 +262,11 @@ async def admin_bounty_sys_save(message: Message, bot: Bot, db, settings, state:
     await state.set_state(None)
 
     ok, msg_text, info = await db.create_system_bounty(target_nick=target_nick, reward=reward)
-    if ok and info and getattr(settings, "kill_chat_id", 0):
+    if ok and info and getattr(settings, "bounty_chat_id", 0):
         with contextlib.suppress(TelegramAPIError):
             await bot.send_message(
-                chat_id=settings.kill_chat_id,
-                message_thread_id=getattr(settings, "kill_thread_id", None) or None,
+                chat_id=settings.bounty_chat_id,
+                message_thread_id=settings.bounty_thread_id or None,
                 text=(
                     f"👑 <b>ОСОБЫЙ КОНТРАКТ ОТ СИНДИКАТА!</b>\n\n"
                     f"👤 <b>Цель:</b> {html.escape(info['target_nick'])}\n"
@@ -274,7 +284,9 @@ async def admin_bounty_sys_save(message: Message, bot: Bot, db, settings, state:
         parse_mode="HTML",
     )
 
+
 # ==================== МОДЕРАЦИЯ АКТИВНЫХ КОНТРАКТОВ ====================
+
 
 @router.callback_query(F.data == "abounty:list")
 async def admin_bounty_list(callback: CallbackQuery, db):
@@ -309,6 +321,7 @@ async def admin_bounty_list(callback: CallbackQuery, db):
     kb_rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="abounty:menu")])
     await safe_render_menu(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=kb_rows))
     await callback.answer()
+
 
 @router.callback_query(F.data.startswith("abounty:view:"))
 async def admin_bounty_view(callback: CallbackQuery, db):
@@ -353,6 +366,7 @@ async def admin_bounty_view(callback: CallbackQuery, db):
 
     await safe_render_menu(callback, text, InlineKeyboardMarkup(inline_keyboard=kb_rows))
     await callback.answer()
+
 
 @router.callback_query(F.data.startswith("abounty:del:"))
 async def admin_bounty_delete(callback: CallbackQuery, bot: Bot, db):
