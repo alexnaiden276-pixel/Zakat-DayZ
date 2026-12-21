@@ -61,18 +61,6 @@ HIT_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Паттерн добивания животного игроком в DayZ PS4 .ADM логах
-ANIMAL_KILL_PATTERN = re.compile(
-    r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*(?P<animal_raw>Animal_[A-Za-z0-9_<>-]+)'
-    r'(?:\s*\([^)]*\))?'
-    r'(?:\s*\[HP:\s*(?P<hp_before>-?\d+(?:\.\d+)?)\])?\s*'
-    r'(?:hit|killed)\s+by\s+Player\s+"(?P<killer>[^"]+)"'
-    r'(?:\s*\(id=(?P<killer_id>[^,\s)]+)'
-    r'(?:\s*,?\s*pos=<(?P<kx>-?\d+(?:\.\d+)?)\s*,\s*(?P<kz>-?\d+(?:\.\d+)?)\s*,\s*(?P<ky>-?\d+(?:\.\d+)?)>)?\))?'
-    r'(?:.*?\binto\s+(?P<zone>[^(]+)\([^)]*\)\s+for\s+(?P<dmg>\d+(?:\.\d+)?)\s+damage)?',
-    re.IGNORECASE,
-)
-
 # Паттерн постройки/установки объектов игроком (с поддержкой слитного ")Built" и "has built/placed/deployed")
 BUILD_ACTION_PATTERN = re.compile(
     r'^(?P<time>\d{2}:\d{2}:\d{2})\s*\|\s*Player\s+"(?P<nick>[^"]+)"'
@@ -173,7 +161,7 @@ def parse_adm_kills_and_deaths(
     stop_at_hash: str | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """
-    Парсит один .ADM файл, возвращает список событий (pvp_kill, pve_death, animal_kill)
+    Парсит один .ADM файл, возвращает список событий (pvp_kill, pve_death)
     в хронологическом порядке и хэш самой последней (нижней) непустой строки файла.
     """
     lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
@@ -186,7 +174,6 @@ def parse_adm_kills_and_deaths(
     events: list[dict[str, Any]] = []
     last_headshots: dict[tuple[str, str], str] = {}
     recent_pvp_deaths: dict[str, str] = {}
-    recent_animal_kills: dict[str, str] = {}
 
     for line in new_lines:
         hit_match = HIT_PATTERN.match(line)
@@ -200,40 +187,6 @@ def parse_adm_kills_and_deaths(
                 last_headshots[key] = hit_match.group("time")
             continue
 
-        animal_match = ANIMAL_KILL_PATTERN.match(line)
-        if animal_match:
-            ad = animal_match.groupdict()
-            low_line = line.lower()
-
-            is_dead_line = " killed by " in f" {low_line} " or "(dead)" in low_line
-            hp_before = float(ad["hp_before"]) if ad.get("hp_before") is not None else None
-            dmg = float(ad["dmg"]) if ad.get("dmg") is not None else None
-
-            is_lethal_hit = (
-                hp_before is not None
-                and dmg is not None
-                and (hp_before - dmg) <= 0.05
-            )
-
-            if is_dead_line or is_lethal_hit:
-                raw_entity = ad["animal_raw"].strip()
-                clean_classname = raw_entity.split("\x3c", 1)[0].strip()
-                dedup_key = raw_entity.lower()
-
-                prev_t = recent_animal_kills.get(dedup_key)
-                if not (prev_t and is_within_seconds(prev_t, ad["time"], max_diff=2)):
-                    recent_animal_kills[dedup_key] = ad["time"]
-                    events.append({
-                        "type": "animal_kill",
-                        "file": file_name,
-                        "time": ad["time"],
-                        "killer": ad["killer"].strip(),
-                        "killer_id": ad.get("killer_id"),
-                        "animal_classname": clean_classname,
-                        "kx": float(ad["kx"]) if ad.get("kx") is not None else None,
-                        "kz": float(ad["kz"]) if ad.get("kz") is not None else None,
-                    })
-            continue
         match = KILL_PATTERN.match(line)
         if match:
             data = match.groupdict()
@@ -287,8 +240,6 @@ def parse_adm_kills_and_deaths(
             })
 
     return events, newest_hash
-
-
 def parse_adm_autoban_events(
     file_name: str,
     content: str,
