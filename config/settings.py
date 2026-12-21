@@ -89,6 +89,9 @@ class Settings:
     # Поля для публикации уведомлений о банах в отдельную тему группы
     ban_chat_id: int
     ban_thread_id: int | None
+    # Поля для публикации анонсов заказов на головы (Bounty) в отдельную тему
+    bounty_chat_id: int
+    bounty_thread_id: int | None
     server_display_name: str
 
 
@@ -133,6 +136,9 @@ def load_settings() -> Settings:
     ban_chat_id, ban_thread_id = _parse_chat_target(
         "BAN_CHAT_ID", "BAN_THREAD_ID", target_chat_id
     )
+    bounty_chat_id, bounty_thread_id = _parse_chat_target(
+        "BOUNTY_CHAT_ID", "BOUNTY_THREAD_ID", target_chat_id, target_thread_id, inherit_thread_on_same_chat=True
+    )
 
     server_display_name = os.getenv(
         "SERVER_DISPLAY_NAME",
@@ -167,5 +173,7 @@ def load_settings() -> Settings:
         cabinet_thread_id=cabinet_thread_id,
         ban_chat_id=ban_chat_id,
         ban_thread_id=ban_thread_id,
+        bounty_chat_id=bounty_chat_id,
+        bounty_thread_id=bounty_thread_id,
         server_display_name=server_display_name,
     )
