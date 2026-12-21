@@ -37,6 +37,16 @@ DEFAULT_ECONOMY_CONFIG: dict[str, int] = {
     "eco_group_sec_min_clan_dist": 250,          # Мин. дистанция до охраны другого клана (метров)
     "eco_group_sec_min_zone_dist": 300,          # Мин. дистанция до запретных/опасных зон сервера (метров)
     "eco_group_sec_max_allies": 5,               # Макс. записей в белом списке союзников
+
+    # Настройки системы заказов на головы (Bounty)
+    "eco_bounty_enabled": 1,                     # Система контрактов: 1 = вкл, 0 = выкл
+    "eco_bounty_min_reward": 200,                # Минимальная награда за голову (монет)
+    "eco_bounty_max_reward": 50000,              # Максимальная награда за один контракт
+    "eco_bounty_fee_percent": 10,                # Комиссия сервера при создании заказа (%)
+    "eco_bounty_expire_hours": 72,               # Срок действия контракта в часах (0 = бессрочно)
+    "eco_bounty_block_clan": 1,                  # Запрещать соклановцам забирать награду друг за друга: 1/0
+    "eco_bounty_auto_streak": 5,                 # Серия киллов для авто-контракта от Синдиката (0 = выкл)
+    "eco_bounty_auto_reward": 500,               # Сумма авто-контракта от Синдиката
 }
 
 DEFAULT_HOTZONE_PRESETS: list[tuple[str, float, float, float]] = [
@@ -331,6 +341,23 @@ CREATE TABLE IF NOT EXISTS pending_registrations (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS bounties (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_nick TEXT NOT NULL COLLATE NOCASE,
+    issuer_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    issuer_tg_id INTEGER,
+    issuer_nick TEXT,
+    is_anonymous INTEGER NOT NULL DEFAULT 0,
+    is_system INTEGER NOT NULL DEFAULT 0,
+    reward INTEGER NOT NULL CHECK(reward > 0),
+    fee_paid INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    hunter_nick TEXT,
+    expires_at TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id);
 CREATE INDEX IF NOT EXISTS idx_users_top ON users(kills DESC, deaths ASC);
 CREATE INDEX IF NOT EXISTS idx_known_players_nick ON known_players(game_nick COLLATE NOCASE, updated_at DESC);
@@ -345,4 +372,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_user_status ON tickets(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_tickets_admin_card ON tickets(admin_card_message_id);
 CREATE INDEX IF NOT EXISTS idx_ticket_messages_admin_msg ON ticket_messages(admin_message_id);
 CREATE INDEX IF NOT EXISTS idx_group_alarm_logs_gid ON group_alarm_logs(group_id, id);
+CREATE INDEX IF NOT EXISTS idx_bounties_status_target ON bounties(status, target_nick COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_bounties_issuer_status ON bounties(issuer_user_id, status);
 """
