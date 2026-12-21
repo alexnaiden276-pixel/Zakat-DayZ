@@ -9,6 +9,7 @@ class MenuBtn(StrEnum):
     WALLET = "💰 Кошелек"
     DOSSIER = "📁 Досье"
     GROUP = "👥 Группировка"
+    BOUNTY = "🎯 Охота (Bounty)"
     SUPPORT = "🆘 Поддержка"
     RULES = "📜 Правила"
     SUMMARY = "📊 Сводка"
@@ -26,6 +27,7 @@ class MenuBtn(StrEnum):
     ADMIN_RESTART = "🔄 Рестарт сервера"
     ADMIN_WIPE = "🔥 Вайп сервера"
     ADMIN_SEASONS = "🌦 Сезоны"
+    ADMIN_BOUNTY = "🎯 Заказы на головы"
 
 
 def main_menu(is_admin: bool = False) -> ReplyKeyboardMarkup:
@@ -34,17 +36,17 @@ def main_menu(is_admin: bool = False) -> ReplyKeyboardMarkup:
     user_buttons = [
         MenuBtn.TERMINAL, MenuBtn.WALLET,
         MenuBtn.DOSSIER, MenuBtn.GROUP,
+        MenuBtn.BOUNTY, MenuBtn.SUMMARY,
         MenuBtn.SUPPORT, MenuBtn.RULES,
-        MenuBtn.SUMMARY,
     ]
     for btn in user_buttons:
         builder.button(text=btn)
 
     if is_admin:
         builder.button(text=MenuBtn.ADMIN_PANEL)
-        builder.adjust(2, 2, 2, 1, 1)
+        builder.adjust(2, 2, 2, 2, 1)
     else:
-        builder.adjust(2, 2, 2, 1)
+        builder.adjust(2, 2, 2, 2)
 
     return builder.as_markup(
         resize_keyboard=True,
@@ -62,12 +64,12 @@ def admin_menu() -> ReplyKeyboardMarkup:
         MenuBtn.ADMIN_CLANS, MenuBtn.ADMIN_RAID,
         MenuBtn.ADMIN_BANS, MenuBtn.ADMIN_RESTART,
         MenuBtn.ADMIN_WIPE, MenuBtn.ADMIN_SEASONS,
-        MenuBtn.BACK_TO_MAIN,
+        MenuBtn.ADMIN_BOUNTY, MenuBtn.BACK_TO_MAIN,
     ]
     for btn in admin_buttons:
         builder.button(text=btn)
 
-    builder.adjust(2, 2, 2, 2, 1)
+    builder.adjust(2, 2, 2, 2, 2)
 
     return builder.as_markup(
         resize_keyboard=True,
