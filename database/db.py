@@ -7,6 +7,7 @@ from datetime import timedelta, timezone
 import aiosqlite
 
 from database.mixins.admin import AdminMixin
+from database.mixins.bounty import BountyMixin
 from database.mixins.groups import GroupsMixin
 from database.mixins.shop import ShopMixin
 from database.mixins.users import UsersMixin
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 MSK_TZ = timezone(timedelta(hours=3))
 
 
-class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin):
+class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin):
     def __init__(self, path: str):
         self.path = path
         parent = os.path.dirname(path)
@@ -104,6 +105,7 @@ class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin):
                 )
 
             await db.commit()
+
     async def _migrate_legacy_tables(self, db: aiosqlite.Connection) -> None:
         """Декларативное добавление недостающих колонок в существующие таблицы."""
         for table, columns in COLUMN_MIGRATIONS.items():
