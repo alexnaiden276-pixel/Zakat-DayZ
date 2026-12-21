@@ -93,8 +93,6 @@ async def _send_telegram_safe(
             logger.error("[KILL_LOG] Непредвиденная ошибка при отправке килл-лога: %s", err)
             return False
     return False
-
-
 def _calculate_kill_reward(
     victim_rank: int | None,
     victim_streak: int,
@@ -137,6 +135,8 @@ def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -
         except (TypeError, ValueError):
             continue
     return hz_mult
+
+
 async def _record_battle_stats(
     db: Database,
     killer_raw: str,
@@ -186,8 +186,6 @@ async def _record_battle_stats(
         except Exception:
             await conn.rollback()
             raise
-
-
 async def _process_pending_registrations(
     bot: Bot,
     db: Database,
@@ -199,6 +197,7 @@ async def _process_pending_registrations(
     recent_players = await nitrado.collect_recent_players_from_adm(limit=2)
     if recent_players:
         await db.cache_known_players_batch(recent_players)
+
     # 2. Проверяем очередь игроков, которые ждут появления своего ID в логах
     await db.cleanup_expired_pending_registrations(hours=24)
     pending_rows = await db.get_all_pending_registrations()
@@ -265,7 +264,7 @@ async def start_kill_logging(
     poll_interval: int = 60,
     hotzone_service: HotzoneService | None = None,
 ) -> None:
-    """Фовое отслеживание убийств, смертей и отложенных регистраций по логам DayZ."""
+    """Фовое отслеживание убийств, смертей, контрактов Bounty и отложенных регистраций."""
     logger.info(
         "[KILL_LOG] Задача логирования убийств запущена (chat_id=%s, thread_id=%s).",
         chat_id,
@@ -289,6 +288,7 @@ async def start_kill_logging(
 
     cached_server_name = "Zakat Dayz"
     last_name_fetch = 0.0
+
     while True:
         try:
             new_kills, updated_file, updated_hash = await nitrado.get_new_kills(
@@ -358,7 +358,6 @@ async def start_kill_logging(
                         except Exception as pve_err:
                             logger.error("[KILL_LOG] Ошибка обработки PvE-смерти в БД: %s", pve_err)
                         continue
-
                     # 2. Обработка PvP-убийства
                     weapon_raw = str(kill.get("weapon") or "").strip()
                     killer_safe = html.escape(killer_raw)
@@ -370,6 +369,7 @@ async def start_kill_logging(
                         dist = float(kill.get("distance") or 0.0)
                     except (TypeError, ValueError):
                         dist = 0.0
+
                     reward_line = ""
                     bounty_announcement = None
 
@@ -447,9 +447,64 @@ async def start_kill_logging(
 
                         if is_top_target and reward_amount > 0:
                             bounty_announcement = f"\n🏆 <b>ОХОТА ЗА ГОЛОВАМИ:</b> повержена {tier_title}!"
+
+                        # 3. Проверяем и выплачиваем контракты на голову жертвы (Bounty)
+                        block_same_clan = int(eco.get("eco_bounty_block_clan", 1)) == 1
+                        bounty_res = await db.process_bounty_kill(
+                            killer_nick=killer_raw,
+                            victim_nick=victim_raw,
+                            block_same_clan=block_same_clan,
+                        )
+                        if bounty_res:
+                            b_payout = int(bounty_res["total_payout"])
+                            b_cnt = int(bounty_res["contracts_closed"])
+                            bounty_announcement = (
+                                f"\n🎯 <b>КОНТРАКТ ВЫПОЛНЕН:</b> охотник забрал награду "
+                                f"<b>+{b_payout} 🪙</b> (закрыто заказов: {b_cnt})!"
+                            )
+                            if bounty_res.get("killer_tg_id"):
+                                pm_notifications.append((
+                                    int(bounty_res["killer_tg_id"]),
+                                    b_payout,
+                                    f"Выполнен заказ на голову игрока {bounty_res['victim_nick']}",
+                                    int(bounty_res["killer_new_balance"]),
+                                ))
+                            for issuer_tg_id, t_nick, c_rew in bounty_res.get("issuers_to_notify", []):
+                                if issuer_tg_id != bounty_res.get("killer_tg_id"):
+                                    with contextlib.suppress(TelegramAPIError):
+                                        await bot.send_message(
+                                            chat_id=issuer_tg_id,
+                                            text=(
+                                                f"🎯 <b>Ваш заказ выполнен!</b>\n"
+                                                f"Охотник <b>{killer_safe}</b> устранил цель <b>{html.escape(t_nick)}</b> "
+                                                f"и забрал награду <b>{c_rew} 🪙</b>."
+                                            ),
+                                            parse_mode="HTML",
+                                        )
+
+                        # 4. Авто-розыск от Синдиката за высокую серию убийств
+                        auto_streak = int(eco.get("eco_bounty_auto_streak", 0))
+                        auto_reward = int(eco.get("eco_bounty_auto_reward", 0))
+                        if (
+                            int(eco.get("eco_bounty_enabled", 1)) == 1
+                            and auto_streak > 0
+                            and auto_reward > 0
+                            and new_streak >= auto_streak
+                            and not await db.has_active_system_bounty(killer_raw)
+                        ):
+                            ok_auto, _, auto_info = await db.create_system_bounty(
+                                target_nick=killer_raw,
+                                reward=auto_reward,
+                            )
+                            if ok_auto and auto_info:
+                                messages_to_send.append(
+                                    f"🚨 <b>СИНДИКАТ ОБЪЯВИЛ РОЗЫСК!</b>\n\n"
+                                    f"Игрок <b>{killer_safe}</b> совершил серию из <b>{new_streak}</b> убийств!\n"
+                                    f"💰 Награда за его голову: <b>{auto_reward} 🪙</b>\n"
+                                    f"📊 Общий банк за цель: <b>{auto_info['total_pool']} 🪙</b>"
+                                )
                     except Exception as pvp_err:
                         logger.error("[KILL_LOG] Ошибка обработки PvP-экономики: %s", pvp_err)
-
                     raw_time = str(kill.get("time") or "")
                     source_file = str(kill.get("file") or updated_file or last_file_name or "")
                     msk_time, msk_date = _convert_kill_dt_to_msk(raw_time, source_file)
@@ -469,7 +524,7 @@ async def start_kill_logging(
                     )
                     messages_to_send.append(card)
 
-            # Отправляем карточки убийств в группу киллфида
+            # Отправляем карточки убийств и анонсы в группу киллфида
             for msg_text in messages_to_send:
                 sent = await _send_telegram_safe(
                     bot=bot,
@@ -507,6 +562,18 @@ async def start_kill_logging(
                 nitrado=nitrado,
                 admin_ids=admin_ids,
             )
+
+            # Закрываем просроченные контракты Bounty и возвращаем награды заказчикам
+            expired_bounties = await db.expire_outdated_bounties()
+            for exp_b in expired_bounties:
+                if exp_b.get("issuer_tg_id") and int(exp_b.get("refunded_amount") or 0) > 0:
+                    await notify_balance_change(
+                        bot=bot,
+                        telegram_id=int(exp_b["issuer_tg_id"]),
+                        delta=int(exp_b["refunded_amount"]),
+                        reason=f"Истёк срок контракта #{exp_b['bounty_id']} на {exp_b['target_nick']} (возврат)",
+                        new_balance=int(exp_b["new_balance"] or 0),
+                    )
 
         except asyncio.CancelledError:
             logger.info("[KILL_LOG] Задача логирования убийств остановлена.")
