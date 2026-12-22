@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
     """Единый клиент для работы с REST API и FTP игрового сервера Nitrado."""
 
-    BASE_URL = "https://api.nitrado.net"
+    BASE_URL = "https://nitrado.net"
     _FALLBACK_MESSAGES_PATHS = (
         "/dayzps_missions/dayzOffline.chernarusplus/db/messages.xml",
         "/dayzps/mpmissions/dayzOffline.chernarusplus/db/messages.xml",
@@ -134,6 +134,16 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
                     online_nicks.append(name)
         return online_nicks
 
+    async def get_online_players(self) -> tuple[int, list[str]]:
+        """Возвращает кортеж (количество_онлайн, список_ников_онлайн)."""
+        status_data, nicks = await asyncio.gather(
+            self.get_server_status(),
+            self.get_nitrado_online_player_names(),
+        )
+        query_count = int((status_data or {}).get("query", {}).get("player_current") or 0)
+        count = max(query_count, len(nicks))
+        return count, nicks
+
     async def restart_server(self, message: str | None = None) -> bool:
         ok, _ = await self._request(
             "POST",
@@ -142,6 +152,7 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
             action_label="рестарт сервера",
         )
         return ok
+
     async def stop_server(self) -> bool:
         """Останавливает игровой сервер через Nitrado API."""
         ok, _ = await self._request(
@@ -161,7 +172,6 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
         if gs and str(gs.get("status", "")).lower() == "stopped":
             return await self.restart_server()
         return True
-
     async def get_settings(self) -> dict[str, Any] | None:
         """Возвращает словарь настроек Nitrado (category -> key -> value)."""
         gs = await self.get_server_status()
