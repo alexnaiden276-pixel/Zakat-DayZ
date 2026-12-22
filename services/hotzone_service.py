@@ -201,6 +201,7 @@ async def start_hotzone_scheduler(
                 hotzone_service.active_zone = None
                 eco = await db.get_economy_config()
                 if int(eco.get("eco_hotzone_enabled", 1)) == 1:
+                    allowed_days = await db.get_hotzone_days()
                     announce_min = max(0, int(eco.get("eco_hotzone_announce_min", 15)))
                     duration_min = max(1, int(eco.get("eco_hotzone_duration_min", 60)))
                     salary_mult = float(eco.get("eco_hotzone_salary_mult", 3))
@@ -222,6 +223,9 @@ async def start_hotzone_scheduler(
                             target_start = (now + timedelta(days=day_offset)).replace(
                                 hour=hour, minute=0, second=0, microsecond=0
                             )
+                            if target_start.weekday() not in allowed_days:
+                                continue
+
                             if announce_min > 0:
                                 window_start = target_start - timedelta(minutes=announce_min)
                                 window_end = target_start
