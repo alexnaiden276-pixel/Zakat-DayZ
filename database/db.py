@@ -161,6 +161,10 @@ class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin):
                 pass
         return cfg
 
+    async def update_economy_setting(self, key: str, value: int | float | str) -> None:
+        """Обновляет параметр экономики в таблице settings."""
+        await self.set_setting(str(key), str(value))
+
     async def get_hotzone_hours(self) -> list[int]:
         raw = await self.get_setting("hotzone_prime_hours")
         if not raw:
