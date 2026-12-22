@@ -17,6 +17,7 @@ from config.settings import Settings, load_settings
 from database.db import Database
 from middlewares.registration import RegistrationMiddleware
 from services.hotzone_service import HotzoneService, start_hotzone_scheduler
+from services.kill_logging import start_kill_logging
 from services.monitoring import start_server_monitoring
 from services.nitrado_api import NitradoAPI
 from services.terrain_map import TerrainHeightMap
@@ -48,9 +49,8 @@ HANDLER_MODULES: tuple[str, ...] = (
     "common",
 )
 
-# Фоновые службы из services/ (monitoring и hotzone_service запускаются явно с точными параметрами)
+# Фоновые службы из services/ (monitoring, hotzone_service и kill_logging запускаются явно с точными параметрами)
 BACKGROUND_SERVICE_MODULES: tuple[str, ...] = (
-    "kill_logging",
     "online_salary",
     "autoban_service",
     "raid_scheduler",
@@ -76,7 +76,6 @@ def _register_routers(dp: Dispatcher) -> int:
             loaded += 1
         except Exception as err:
             logger.error("[BOOT] Ошибка загрузки роутера %s: %s", full_name, err, exc_info=True)
-
     logger.info("[BOOT] Подключено роутеров: %d/%d", loaded, len(HANDLER_MODULES))
     return loaded
 
@@ -176,6 +175,8 @@ def _spawn_background_services(
         except Exception as err:
             logger.error("[BOOT] Не удалось запустить службу %s: %s", full_name, err, exc_info=True)
     return started
+
+
 async def _setup_bot_commands(bot: Bot) -> None:
     """Устанавливает стандартное меню команд Telegram в личных сообщениях."""
     commands = [
@@ -197,8 +198,6 @@ async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
         await bot.send_message(chat_id=admin_chat_id, text=text, parse_mode="HTML")
     except Exception as err:
         logger.warning("[BOOT] Не удалось отправить уведомление в admin_chat_id=%s: %s", admin_chat_id, err)
-
-
 def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> None:
     """Регистрирует глобальный обработчик необработанных исключений в хендлерах."""
 
@@ -273,7 +272,7 @@ async def main() -> None:
         # Подключение роутеров
         routers_count = _register_routers(dp)
 
-        # Запуск фоновых служб под контролем супервизора
+        # Запуск ключевых фоновых служб с явной привязкой к нужным чатам и топикам
         _spawn_supervised_task(
             tasks=bg_tasks,
             name="svc_monitoring",
@@ -295,6 +294,18 @@ async def main() -> None:
                 hotzone_service=hotzone_service,
                 chat_id=settings.hotzone_chat_id,
                 thread_id=settings.hotzone_thread_id,
+            ),
+        )
+        _spawn_supervised_task(
+            tasks=bg_tasks,
+            name="svc_kill_logging",
+            coro_factory=lambda: start_kill_logging(
+                bot=bot,
+                db=db,
+                nitrado=nitrado,
+                chat_id=settings.kill_chat_id,
+                thread_id=settings.kill_thread_id,
+                hotzone_service=hotzone_service,
             ),
         )
 
@@ -331,7 +342,7 @@ async def main() -> None:
             "admin_ids": settings.admin_ids,
         }
         extra_services = _spawn_background_services(bg_tasks, context_pool)
-        total_services = 2 + extra_services
+        total_services = 3 + extra_services
 
         await _setup_bot_commands(bot)
         await _notify_admin(
