@@ -65,9 +65,15 @@ class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin):
                 raise
 
     async def close(self) -> None:
-        if self._conn is not None:
-            await self._conn.close()
-            self._conn = None
+        """Безопасно завершает активную запись, сбрасывает WAL-журнал и закрывает соединение."""
+        async with self._write_lock:
+            if self._conn is not None:
+                try:
+                    await self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except Exception as err:
+                    logger.warning("Не удалось выполнить wal_checkpoint при закрытии БД: %s", err)
+                await self._conn.close()
+                self._conn = None
 
     async def init(self) -> None:
         async with self._write_lock:
