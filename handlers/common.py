@@ -138,6 +138,7 @@ async def cmd_publish_top_now(message: Message, bot: Bot, db, settings):
         parse_mode="HTML",
     )
 
+
 @router.message(Command("top"))
 async def cmd_view_top(message: Message, db):
     """Показывает актуальную таблицу лидеров игроку в ответ на команду /top."""
@@ -175,10 +176,16 @@ async def profile(callback: CallbackQuery, db):
 
     raw_nick = str(user["game_nick"] or "").strip()
     nick_safe = html.escape(raw_nick or "Не указан")
-    kills = user["kills"] or 0
-    deaths = user["deaths"] or 0
-    headshots = user["headshots"] or 0
-    max_dist = round(user["max_kill_distance"] or 0, 1)
+    kills = int(user["kills"] or 0)
+    deaths = int(user["deaths"] or 0)
+    headshots = int(user["headshots"] or 0)
+    max_dist = round(float(user["max_kill_distance"] or 0), 1)
+    cur_streak = int(user["killstreak"] or 0)
+    best_streak = max(cur_streak, int(user["best_killstreak"] or 0))
+    hz_kills = int(user["hotzone_kills"] or 0)
+    online_min = int(user["online_minutes"] or 0)
+    hours, mins = divmod(online_min, 60)
+    orders_cnt = int(user["orders_count"] or 0)
 
     kd_ratio = round(kills / deaths, 2) if deaths > 0 else float(kills)
     hs_percent = round((headshots / kills) * 100, 1) if kills > 0 else 0.0
@@ -197,17 +204,33 @@ async def profile(callback: CallbackQuery, db):
 
     hunter_line = f"🎯 <b>Охота за головами:</b> выполнено <b>{completed_hunts}</b> (заработано <b>{earned_bounties} 🪙</b>)"
 
+    all_ach = await db.get_user_achievements_detail(int(user["id"]))
+    unlocked_cnt = sum(1 for a in all_ach if a["unlocked_at"] is not None)
+
     text_content = (
         "📁 <b>Досье</b>\n\n"
         f"Ник: <code>{nick_safe}</code>\n"
         f"Убийства: <b>{kills}</b> | Смерти: <b>{deaths}</b> (K/D: {kd_ratio})\n"
         f"Хедшоты: <b>{headshots}</b> ({hs_percent}%)\n"
+        f"Серия убийств: <b>{cur_streak}</b> (рекорд: <b>{best_streak}</b>)\n"
         f"Макс. дистанция убийства: <code>{max_dist} м</code>\n"
+        f"Убийств в Опасных зонах ☢️: <b>{hz_kills}</b>\n"
+        f"Время на сервере: <b>{hours} ч. {mins} мин.</b>\n"
+        f"Заказов в магазине: <b>{orders_cnt}</b>\n"
         f"Баланс: <b>{user['balance']}</b> 🪙\n"
         f"Группировка: {group_text}\n"
         f"Должность: {position}\n\n"
         f"{wanted_line}\n"
-        f"{hunter_line}"
+        f"{hunter_line}\n"
+        f"🏆 <b>Достижения:</b> открыто <b>{unlocked_cnt} из {len(all_ach)}</b>"
     )
-    await _send_or_edit_common(callback, text_content, back_button())
-
+    profile_markup = InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(
+                text=f"🏆 Мои достижения ({unlocked_cnt}/{len(all_ach)})",
+                callback_data="ach:list:all:0",
+            )
+        ],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="menu")],
+    ])
+    await _send_or_edit_common(callback, text_content, profile_markup)
