@@ -165,7 +165,6 @@ def _spawn_background_services(
             if entry_fn is None:
                 logger.info("[BOOT] В %s нет фонового цикла — пропущен.", full_name)
                 continue
-
             kwargs = _build_kwargs_for_callable(entry_fn, context_pool)
             _spawn_supervised_task(
                 tasks=tasks,
@@ -203,7 +202,7 @@ async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
 def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> None:
     """Регистрирует глобальный обработчик необработанных исключений в хендлерах."""
 
-    @dp.errors()
+    @dp.error()
     async def on_dispatcher_error(event: ErrorEvent) -> bool:
         exc = event.exception
         logger.error("Необработанное исключение при обработке апдейта: %s", exc, exc_info=exc)
@@ -227,125 +226,129 @@ async def main() -> None:
     await db.init()
     logger.info("База данных инициализирована: %s", settings.db_path)
 
-    # Загружаем карту высот Черноруси в отдельном потоке, чтобы не блокировать event loop
-    terrain_map = TerrainHeightMap()
-    terrain_loaded = await asyncio.to_thread(terrain_map.load)
-    if terrain_loaded:
-        logger.info("Карта высот (TerrainHeightMap) успешно загружена.")
-    else:
-        logger.warning("Карта высот не загружена — спавн заказов будет использовать высоту по умолчанию.")
-
     nitrado = NitradoAPI(
         token=settings.nitrado_token,
         server_id=settings.nitrado_server_id,
     )
-    hotzone_service = HotzoneService(db)
-
     bot = Bot(
         token=settings.bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher(storage=MemoryStorage())
-
-    # Прокидываем общие зависимости во все хендлеры (включая алиас nitrado_api)
-    dp.workflow_data.update(
-        db=db,
-        settings=settings,
-        nitrado=nitrado,
-        nitrado_api=nitrado,
-        hotzone_service=hotzone_service,
-        terrain_map=terrain_map,
-    )
-
-    # Глобальный обработчик ошибок
-    _register_error_handler(dp, bot, settings)
-
-    # Регистрация middleware проверки профиля
-    reg_mw = RegistrationMiddleware(db)
-    dp.message.middleware(reg_mw)
-    dp.callback_query.middleware(reg_mw)
-
-    # Подключение роутеров
-    routers_count = _register_routers(dp)
-
-    # Запуск фоновых служб под контролем супервизора
     bg_tasks: set[asyncio.Task] = set()
 
-    _spawn_supervised_task(
-        tasks=bg_tasks,
-        name="svc_monitoring",
-        coro_factory=lambda: start_server_monitoring(
-            bot=bot,
-            db=db,
-            nitrado=nitrado,
-            chat_id=settings.target_chat_id,
-            thread_id=settings.target_thread_id,
-        ),
-    )
-    _spawn_supervised_task(
-        tasks=bg_tasks,
-        name="svc_hotzone",
-        coro_factory=lambda: start_hotzone_scheduler(
-            bot=bot,
-            db=db,
-            nitrado=nitrado,
-            hotzone_service=hotzone_service,
-            chat_id=settings.hotzone_chat_id,
-            thread_id=settings.hotzone_thread_id,
-        ),
-    )
-
-    context_pool: dict[str, Any] = {
-        "bot": bot,
-        "db": db,
-        "database": db,
-        "nitrado": nitrado,
-        "nitrado_api": nitrado,
-        "hotzone_service": hotzone_service,
-        "terrain_map": terrain_map,
-        "settings": settings,
-        "cfg": settings,
-        "config": settings,
-        "chat_id": settings.target_chat_id,
-        "thread_id": settings.target_thread_id,
-        "public_chat_id": settings.raid_chat_id,
-        "public_thread_id": settings.raid_thread_id,
-        "kill_chat_id": settings.kill_chat_id,
-        "kill_thread_id": settings.kill_thread_id,
-        "leaderboard_chat_id": settings.leaderboard_chat_id,
-        "leaderboard_thread_id": settings.leaderboard_thread_id,
-        "groups_chat_id": settings.groups_chat_id,
-        "groups_thread_id": settings.groups_thread_id,
-        "raid_chat_id": settings.raid_chat_id,
-        "raid_thread_id": settings.raid_thread_id,
-        "hotzone_chat_id": settings.hotzone_chat_id,
-        "hotzone_thread_id": settings.hotzone_thread_id,
-        "bounty_chat_id": settings.bounty_chat_id,
-        "bounty_thread_id": settings.bounty_thread_id,
-        "ban_chat_id": settings.ban_chat_id,
-        "ban_thread_id": settings.ban_thread_id,
-        "admin_chat_id": settings.admin_chat_id,
-        "admin_ids": settings.admin_ids,
-    }
-    extra_services = _spawn_background_services(bg_tasks, context_pool)
-    total_services = 2 + extra_services
-
-    await _setup_bot_commands(bot)
-    await _notify_admin(
-        bot,
-        settings.admin_chat_id,
-        (
-            f"🟢 <b>Бот запущен</b>\n"
-            f"• Роутеров: <code>{routers_count}/{len(HANDLER_MODULES)}</code>\n"
-            f"• Фоновых служб: <code>{total_services}</code>\n"
-            f"• Карта высот: <code>{'загружена' if terrain_loaded else 'не найдена'}</code>"
-        ),
-    )
-
     try:
+        # Загружаем карту высот Черноруси в отдельном потоке, чтобы не блокировать event loop
+        terrain_map = TerrainHeightMap()
+        terrain_loaded = await asyncio.to_thread(terrain_map.load)
+        if terrain_loaded:
+            logger.info("Карта высот (TerrainHeightMap) успешно загружена.")
+        else:
+            logger.warning("Карта высот не загружена — спавн заказов будет использовать высоту по умолчанию.")
+
+        hotzone_service = HotzoneService(db)
+
+        # Прокидываем общие зависимости во все хендлеры (включая алиасы)
+        dp.workflow_data.update(
+            db=db,
+            database=db,
+            settings=settings,
+            cfg=settings,
+            config=settings,
+            nitrado=nitrado,
+            nitrado_api=nitrado,
+            hotzone_service=hotzone_service,
+            terrain_map=terrain_map,
+            admin_ids=settings.admin_ids,
+        )
+
+        # Глобальный обработчик ошибок
+        _register_error_handler(dp, bot, settings)
+
+        # Регистрация outer_middleware проверки профиля до фильтров роутеров
+        reg_mw = RegistrationMiddleware(db)
+        dp.message.outer_middleware(reg_mw)
+        dp.callback_query.outer_middleware(reg_mw)
+
+        # Подключение роутеров
+        routers_count = _register_routers(dp)
+
+        # Запуск фоновых служб под контролем супервизора
+        _spawn_supervised_task(
+            tasks=bg_tasks,
+            name="svc_monitoring",
+            coro_factory=lambda: start_server_monitoring(
+                bot=bot,
+                db=db,
+                nitrado=nitrado,
+                chat_id=settings.target_chat_id,
+                thread_id=settings.target_thread_id,
+            ),
+        )
+        _spawn_supervised_task(
+            tasks=bg_tasks,
+            name="svc_hotzone",
+            coro_factory=lambda: start_hotzone_scheduler(
+                bot=bot,
+                db=db,
+                nitrado=nitrado,
+                hotzone_service=hotzone_service,
+                chat_id=settings.hotzone_chat_id,
+                thread_id=settings.hotzone_thread_id,
+            ),
+        )
+
+        context_pool: dict[str, Any] = {
+            "bot": bot,
+            "db": db,
+            "database": db,
+            "nitrado": nitrado,
+            "nitrado_api": nitrado,
+            "hotzone_service": hotzone_service,
+            "terrain_map": terrain_map,
+            "settings": settings,
+            "cfg": settings,
+            "config": settings,
+            "chat_id": settings.target_chat_id,
+            "thread_id": settings.target_thread_id,
+            "public_chat_id": settings.raid_chat_id,
+            "public_thread_id": settings.raid_thread_id,
+            "kill_chat_id": settings.kill_chat_id,
+            "kill_thread_id": settings.kill_thread_id,
+            "leaderboard_chat_id": settings.leaderboard_chat_id,
+            "leaderboard_thread_id": settings.leaderboard_thread_id,
+            "groups_chat_id": settings.groups_chat_id,
+            "groups_thread_id": settings.groups_thread_id,
+            "raid_chat_id": settings.raid_chat_id,
+            "raid_thread_id": settings.raid_thread_id,
+            "hotzone_chat_id": settings.hotzone_chat_id,
+            "hotzone_thread_id": settings.hotzone_thread_id,
+            "bounty_chat_id": settings.bounty_chat_id,
+            "bounty_thread_id": settings.bounty_thread_id,
+            "ban_chat_id": settings.ban_chat_id,
+            "ban_thread_id": settings.ban_thread_id,
+            "admin_chat_id": settings.admin_chat_id,
+            "admin_ids": settings.admin_ids,
+        }
+        extra_services = _spawn_background_services(bg_tasks, context_pool)
+        total_services = 2 + extra_services
+
+        await _setup_bot_commands(bot)
+        await _notify_admin(
+            bot,
+            settings.admin_chat_id,
+            (
+                f"🟢 <b>Бот запущен</b>\n"
+                f"• Роутеров: <code>{routers_count}/{len(HANDLER_MODULES)}</code>\n"
+                f"• Фоновых служб: <code>{total_services}</code>\n"
+                f"• Карта высот: <code>{'загружена' if terrain_loaded else 'не найдена'}</code>"
+            ),
+        )
+
         await bot.delete_webhook(drop_pending_updates=False)
         logger.info("Polling запущен. Ожидаем события Telegram...")
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
     except Exception as fatal_err:
         logger.critical("Критическая ошибка в работе бота: %s", fatal_err, exc_info=True)
         raise
@@ -355,9 +358,17 @@ async def main() -> None:
             task.cancel()
         if bg_tasks:
             await asyncio.gather(*bg_tasks, return_exceptions=True)
-        await nitrado.close()
-        await db.close()
-        await bot.session.close()
+
+        for name, closer in (
+            ("nitrado", nitrado.close),
+            ("db", db.close),
+            ("bot.session", bot.session.close),
+        ):
+            try:
+                await closer()
+            except Exception as close_err:
+                logger.warning("Ошибка при закрытии %s: %s", name, close_err)
+
         logger.info("Бот корректно остановлен.")
 
 
