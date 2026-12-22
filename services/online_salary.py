@@ -26,7 +26,7 @@ async def _commit_cursor(
     updated_file: str | None,
     updated_hash: str | None,
 ) -> tuple[str | None, str | None]:
-    """Сохраняет новую позицию чтения логов в БД только после успешной обработки тика."""
+    """Сохраняет новую позицию чтения логов в БД после успешной обработки тика."""
     if updated_file and updated_file != last_file:
         last_file = updated_file
         await db.set_setting("last_salary_log_file", last_file)
@@ -70,17 +70,10 @@ async def start_online_salary(
                 last_hash=last_hash,
             )
 
-            if not session_data:
-                last_file, last_hash = await _commit_cursor(
-                    db, last_file, last_hash, updated_file, updated_hash
-                )
-                logger.info("[ONLINE_SALARY] Проверка логов: новых минут онлайна пока нет.")
-                continue
-
-            # Проверка клановых сигнализаций по свежим координатам игроков
+            # Собираем свежие координаты и список игроков онлайн (даже если он пуст — для сброса тревог)
             live_coords: dict[str, tuple[float, float]] = {}
             active_nicks_lower: set[str] = set()
-            for nick, (_, coords) in session_data.items():
+            for nick, (_, coords) in (session_data or {}).items():
                 clean = (nick or "").strip()
                 if not clean:
                     continue
@@ -88,17 +81,23 @@ async def start_online_salary(
                 if coords is not None:
                     live_coords[clean] = (float(coords[0]), float(coords[1]))
 
-            if live_coords:
-                try:
-                    await check_group_alarms(
-                        bot=bot,
-                        db=db,
-                        settings=settings,
-                        player_coords=live_coords,
-                        online_nicks_lower=active_nicks_lower,
-                    )
-                except Exception:
-                    logger.exception("[ONLINE_SALARY] Ошибка при проверке клановых сигнализаций:")
+            try:
+                await check_group_alarms(
+                    bot=bot,
+                    db=db,
+                    settings=settings,
+                    player_coords=live_coords,
+                    online_nicks_lower=active_nicks_lower,
+                )
+            except Exception:
+                logger.exception("[ONLINE_SALARY] Ошибка при проверке клановых сигнализаций:")
+
+            if not session_data:
+                last_file, last_hash = await _commit_cursor(
+                    db, last_file, last_hash, updated_file, updated_hash
+                )
+                logger.info("[ONLINE_SALARY] Проверка логов: новых минут онлайна пока нет.")
+                continue
 
             if base_reward <= 0:
                 last_file, last_hash = await _commit_cursor(
@@ -126,7 +125,7 @@ async def start_online_salary(
             boosted_nicks: set[str] = set()
             processed_players = 0
 
-            # 1. Расчёт накопленных минут и выплат в памяти без мутации курсора
+            # 1. Расчёт накопленных минут и выплат в памяти
             for nick, (earned_mins, coords) in session_data.items():
                 clean_nick = nick.strip()
                 if not clean_nick or earned_mins <= 0:
@@ -171,11 +170,7 @@ async def start_online_salary(
                     cycles_map[clean_nick] = payout_cycles
 
                 pending_mins_updates[nick_key] = accumulated
-
-            # 2. Запись остатков минут и начисление монет в БД
-            for nick_key, new_mins in pending_mins_updates.items():
-                await db.set_setting(nick_key, f"{new_mins:.2f}")
-
+            # 2. Сначала начисляем монеты в БД, затем обновляем остатки минут (защита от потери минут при рестарте)
             if rewards_map:
                 rewarded_count = await db.reward_online_players_map(rewards_map)
                 logger.info(
@@ -192,12 +187,15 @@ async def start_online_salary(
                     int(PAYOUT_THRESHOLD_MINUTES),
                 )
 
+            for nick_key, new_mins in pending_mins_updates.items():
+                await db.set_setting(nick_key, f"{new_mins:.2f}")
+
             # 3. Фиксируем курсор логов строго ПОСЛЕ успешной записи всех изменений в БД
             last_file, last_hash = await _commit_cursor(
                 db, last_file, last_hash, updated_file, updated_hash
             )
 
-            # 4. Отправка уведомлений из локального кэша пользователей
+            # 4. Отправка персональных уведомлений игрокам в ЛС
             if bot and rewards_map:
                 for nick, reward in rewards_map.items():
                     if reward <= 0:
