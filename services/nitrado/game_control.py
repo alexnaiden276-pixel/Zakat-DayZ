@@ -16,9 +16,10 @@ logger = logging.getLogger(__name__)
 
 
 class NitradoControlMixin(NitradoFTPMixin):
-    """Управление сервером: бан-лист, JSON-спавны магазина, рейд-тайм, вайпы и погода."""
+    """Управление сервером: бан-лист, JSON-спавны магазина, арена битвы за территорию, рейд-тайм, вайпы и погода."""
 
     SHOP_JSON_FILENAME = "custom/shop_spawns.json"
+    TERRITORY_JSON_FILENAME = "custom/territory_event.json"
 
     backup_dir: Path
     _bans_lock: asyncio.Lock
@@ -261,6 +262,163 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при очистке %s: %s", self.SHOP_JSON_FILENAME, e)
             return False
+    # ==================== АРЕНА БИТВЫ ЗА ТЕРРИТОРИЮ (JSON) ====================
+
+    @staticmethod
+    def _ensure_spawner_in_cfggameplay(ftp: FTP, mission_dir: str, spawner_rel_path: str) -> None:
+        """Гарантирует, что путь к JSON-файлу ивента прописан в objectSpawnersArr внутри cfggameplay.json."""
+        try:
+            ftp.cwd("/")
+            ftp.cwd(mission_dir)
+            buf = BytesIO()
+            ftp.retrbinary("RETR cfggameplay.json", buf.write)
+            raw_json = buf.getvalue().decode("utf-8", errors="ignore")
+            data = json.loads(raw_json)
+            if not isinstance(data, dict):
+                return
+
+            worlds_data = data.setdefault("WorldsData", {})
+            spawners = worlds_data.get("objectSpawnersArr")
+            if not isinstance(spawners, list):
+                spawners = []
+                worlds_data["objectSpawnersArr"] = spawners
+
+            if spawner_rel_path not in spawners:
+                spawners.append(spawner_rel_path)
+                updated_bytes = json.dumps(data, ensure_ascii=False, indent=4).encode("utf-8")
+                NitradoFTPMixin._atomic_ftp_write(ftp, "cfggameplay.json", updated_bytes)
+                logger.info("[TERRITORY] Добавлен %s в objectSpawnersArr (cfggameplay.json)", spawner_rel_path)
+        except Exception as err:
+            logger.warning("[TERRITORY] Не удалось проверить/обновить cfggameplay.json: %s", err)
+
+    @staticmethod
+    def _write_territory_arena_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        x: float,
+        z: float,
+        y_fallback: float = 100.0,
+        terrain_map: Any = None,
+        clear_only: bool = False,
+    ) -> bool:
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=10)
+        try:
+            mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
+            custom_dir = NitradoFTPMixin._find_custom_dir_sync(ftp)
+            if not custom_dir:
+                return False
+
+            if mission_dir and not clear_only:
+                NitradoControlMixin._ensure_spawner_in_cfggameplay(
+                    ftp, mission_dir, NitradoControlMixin.TERRITORY_JSON_FILENAME
+                )
+
+            ftp.cwd("/")
+            ftp.cwd(custom_dir)
+
+            if clear_only:
+                payload = json.dumps({"Objects": []}, ensure_ascii=False, indent=4).encode("utf-8")
+                NitradoFTPMixin._atomic_ftp_write(ftp, "territory_event.json", payload)
+                logger.info("[TERRITORY] Файл %s/territory_event.json очищен.", custom_dir)
+                return True
+
+            def _get_y(px: float, pz: float, offset: float = 0.0) -> float:
+                if terrain_map is not None and getattr(terrain_map, "is_loaded", False):
+                    gy = terrain_map.get_height(px, pz)
+                    if gy is not None:
+                        return round(float(gy) + offset, 3)
+                return round(float(y_fallback) + offset, 3)
+
+            cx, cz = round(float(x), 3), round(float(z), 3)
+            objects: list[dict[str, Any]] = [
+                {
+                    "name": "TerritoryFlag",
+                    "pos": [cx, _get_y(cx, cz, 0.0), cz],
+                    "ypr": [0.0, 0.0, 0.0],
+                    "scale": 1.0,
+                    "enableCEPersistency": 0,
+                    "customString": "territory_war_flag",
+                },
+            ]
+
+            for deg in (0.0, 90.0, 180.0, -90.0):
+                rad = math.radians(deg)
+                bx = round(cx + math.cos(rad) * 4.5, 3)
+                bz = round(cz + math.sin(rad) * 4.5, 3)
+                objects.append({
+                    "name": "Land_Misc_Bagfence_3m",
+                    "pos": [bx, _get_y(bx, bz, 0.0), bz],
+                    "ypr": [round(deg + 90.0, 1), 0.0, 0.0],
+                    "scale": 1.0,
+                    "enableCEPersistency": 0,
+                    "customString": "",
+                })
+
+            payload = json.dumps({"Objects": objects}, ensure_ascii=False, indent=4).encode("utf-8")
+            NitradoFTPMixin._atomic_ftp_write(ftp, "territory_event.json", payload)
+            logger.info(
+                "[TERRITORY] Арена с флагштоком записана в %s/territory_event.json (X=%.1f, Z=%.1f)",
+                custom_dir,
+                cx,
+                cz,
+            )
+            return True
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def spawn_territory_arena(
+        self,
+        x: float,
+        z: float,
+        y_fallback: float = 100.0,
+        terrain_map: Any = None,
+    ) -> bool:
+        """Записывает флагшток и укрытия в custom/territory_event.json перед стартом Битвы за территорию."""
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return False
+        try:
+            async with self._xml_lock, self._ftp_semaphore:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._write_territory_arena_sync,
+                        *creds,
+                        x,
+                        z,
+                        y_fallback,
+                        terrain_map,
+                        False,
+                    ),
+                    timeout=15.0,
+                )
+        except Exception as err:
+            logger.error("[TERRITORY] Ошибка при спавне арены: %s", err)
+            return False
+
+    async def clear_territory_arena(self) -> bool:
+        """Очищает custom/territory_event.json после окончания Битвы за территорию."""
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return False
+        try:
+            async with self._xml_lock, self._ftp_semaphore:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._write_territory_arena_sync,
+                        *creds,
+                        0.0,
+                        0.0,
+                        0.0,
+                        None,
+                        True,
+                    ),
+                    timeout=15.0,
+                )
+        except Exception as err:
+            logger.error("[TERRITORY] Ошибка при очистке арены: %s", err)
+            return False
 
     # ==================== УПРАВЛЕНИЕ РЕЙД-ТАЙМОМ (cfggameplay.json) ====================
 
@@ -424,8 +582,6 @@ class NitradoControlMixin(NitradoFTPMixin):
             return True, f"Очищено файлов сохранения: {removed_files}."
         finally:
             NitradoFTPMixin._close_ftp(ftp)
-
-
     @staticmethod
     def _set_vehicles_nominal_sync(
         host: str,
@@ -507,6 +663,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при восстановлении бэкапа events.xml при старте: %s", e)
         return False
+
     async def _wipe_cars_via_events_xml(self) -> tuple[bool, str]:
         """Выполняет вайп автомобилей: обнуляет Vehicle-эвенты, перезапускает сервер и возвращает штатный events.xml."""
         creds = await self._get_ftp_credentials()
@@ -683,6 +840,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             f'    <storm density="{storm_density}" threshold="0.88" timeout="60"/>\n'
             "</weather>\n"
         )
+
     @staticmethod
     def _update_gameplay_cfg_in_ftp(ftp: FTP, temp_c: int, night_darkness: int) -> bool:
         """Обновляет температуру (все 12 месяцев) и lightingConfig в cfggameplay.json (DayZ 1.30)."""
@@ -716,7 +874,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         updated_json = json.dumps(data, ensure_ascii=False, indent=4)
         NitradoFTPMixin._atomic_ftp_write(ftp, "cfggameplay.json", updated_json.encode("utf-8"))
         return True
-
     @staticmethod
     def _apply_season_ftp_sync(
         host: str,
