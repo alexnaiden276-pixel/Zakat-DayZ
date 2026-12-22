@@ -47,6 +47,11 @@ DEFAULT_ECONOMY_CONFIG: dict[str, int] = {
     "eco_bounty_block_clan": 1,                  # Запрещать соклановцам забирать награду друг за друга: 1/0
     "eco_bounty_auto_streak": 5,                 # Серия киллов для авто-контракта от Синдиката (0 = выкл)
     "eco_bounty_auto_reward": 500,               # Сумма авто-контракта от Синдиката
+
+    # Настройки системы достижений (ачивок)
+    "eco_ach_enabled": 1,                        # Система достижений: 1 = вкл, 0 = выкл
+    "eco_ach_announce_enabled": 1,               # Публиковать поздравления в тему Разведсводка: 1/0
+    "eco_ach_reward_mult": 100,                  # Множитель наград за ачивки в % (100 = x1.0, 200 = x2.0)
 }
 
 DEFAULT_HOTZONE_PRESETS: list[tuple[str, float, float, float]] = [
@@ -76,11 +81,33 @@ DEFAULT_GROUP_FLAGS: list[str] = [
     "Белый",
 ]
 
+DEFAULT_ACHIEVEMENTS: list[tuple[str, str, str, str, str, str, int, int, int]] = [
+    ("pvp_first_blood", "pvp", "🩸", "Первая кровь", "Совершить первое PvP-убийство", "kills", 1, 100, 10),
+    ("pvp_fighter", "pvp", "🔫", "Боец пустоши", "Совершить 25 PvP-убийств", "kills", 25, 500, 20),
+    ("pvp_butcher", "pvp", "💀", "Мясник Черноруси", "Совершить 100 PvP-убийств", "kills", 100, 2000, 30),
+    ("sniper_300", "pvp", "🎯", "Длинная рука", "Убить игрока с дистанции 300+ метров", "max_kill_distance", 300, 750, 40),
+    ("sniper_600", "pvp", "🔭", "Призрак холмов", "Убить игрока с дистанции 600+ метров", "max_kill_distance", 600, 2000, 50),
+    ("streak_5", "pvp", "🔥", "Неудержимый", "Набить серию из 5 убийств без смертей", "best_killstreak", 5, 600, 60),
+    ("streak_10", "pvp", "⚡", "Машина смерти", "Набить серию из 10 убийств без смертей", "best_killstreak", 10, 1500, 70),
+    ("hotzone_1", "hotzone", "☢️", "Сталкер аномалии", "Убить врага внутри Опасной зоны", "hotzone_kills", 1, 250, 80),
+    ("hotzone_10", "hotzone", "☣️", "Хозяин Кровавого часа", "Совершить 10 убийств внутри Опасных зон", "hotzone_kills", 10, 1500, 90),
+    ("online_10h", "online", "⏱", "Выживший", "Провести на сервере 10 часов (600 мин.)", "online_minutes", 600, 300, 100),
+    ("online_50h", "online", "🏕", "Старожил", "Провести на сервере 50 часов (3000 мин.)", "online_minutes", 3000, 1200, 110),
+    ("shop_5", "economy", "🛒", "Снабженец", "Оформить 5 заказов в магазине", "orders_count", 5, 400, 120),
+    ("bounty_1", "bounty", "💰", "Охотник за головами", "Выполнить первый контракт на голову", "bounties_completed", 1, 500, 130),
+    ("bounty_5", "bounty", "🏴‍☠️", "Ликвидатор Синдиката", "Выполнить 5 контрактов на головы", "bounties_completed", 5, 2000, 140),
+]
+
 COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
     "users": [
         ("headshots", "INTEGER NOT NULL DEFAULT 0"),
         ("max_kill_distance", "REAL NOT NULL DEFAULT 0"),
         ("killstreak", "INTEGER NOT NULL DEFAULT 0"),
+        ("best_killstreak", "INTEGER NOT NULL DEFAULT 0"),
+        ("hotzone_kills", "INTEGER NOT NULL DEFAULT 0"),
+        ("online_minutes", "INTEGER NOT NULL DEFAULT 0"),
+        ("orders_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("bounties_completed", "INTEGER NOT NULL DEFAULT 0"),
         ("last_daily_bonus", "TEXT"),
     ],
     "groups": [
@@ -116,6 +143,7 @@ COLUMN_MIGRATIONS: dict[str, list[tuple[str, str]]] = {
         ("media_file_id", "TEXT"),
     ],
 }
+
 SCHEMA = """
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
@@ -199,6 +227,11 @@ CREATE TABLE IF NOT EXISTS users (
     headshots INTEGER NOT NULL DEFAULT 0,
     max_kill_distance REAL NOT NULL DEFAULT 0,
     killstreak INTEGER NOT NULL DEFAULT 0,
+    best_killstreak INTEGER NOT NULL DEFAULT 0,
+    hotzone_kills INTEGER NOT NULL DEFAULT 0,
+    online_minutes INTEGER NOT NULL DEFAULT 0,
+    orders_count INTEGER NOT NULL DEFAULT 0,
+    bounties_completed INTEGER NOT NULL DEFAULT 0,
     last_daily_bonus TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -246,6 +279,7 @@ CREATE TABLE IF NOT EXISTS transactions (
     kind TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
 CREATE TABLE IF NOT EXISTS tickets (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -358,6 +392,28 @@ CREATE TABLE IF NOT EXISTS bounties (
     completed_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS achievements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    category TEXT NOT NULL DEFAULT 'pvp',
+    icon TEXT NOT NULL DEFAULT '🏆',
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    metric TEXT NOT NULL,
+    target_value INTEGER NOT NULL CHECK(target_value > 0),
+    reward_coins INTEGER NOT NULL DEFAULT 0 CHECK(reward_coins >= 0),
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 100,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS user_achievements (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    achievement_id INTEGER NOT NULL REFERENCES achievements(id) ON DELETE CASCADE,
+    unlocked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, achievement_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_users_group_id ON users(group_id);
 CREATE INDEX IF NOT EXISTS idx_users_top ON users(kills DESC, deaths ASC);
 CREATE INDEX IF NOT EXISTS idx_known_players_nick ON known_players(game_nick COLLATE NOCASE, updated_at DESC);
@@ -374,4 +430,7 @@ CREATE INDEX IF NOT EXISTS idx_ticket_messages_admin_msg ON ticket_messages(admi
 CREATE INDEX IF NOT EXISTS idx_group_alarm_logs_gid ON group_alarm_logs(group_id, id);
 CREATE INDEX IF NOT EXISTS idx_bounties_status_target ON bounties(status, target_nick COLLATE NOCASE);
 CREATE INDEX IF NOT EXISTS idx_bounties_issuer_status ON bounties(issuer_user_id, status);
+CREATE INDEX IF NOT EXISTS idx_achievements_metric ON achievements(metric, is_enabled);
+CREATE INDEX IF NOT EXISTS idx_user_achievements_user ON user_achievements(user_id);
 """
+
