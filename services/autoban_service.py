@@ -15,6 +15,7 @@ from filters.admin import is_user_admin
 from services.alarm_service import check_group_alarms
 from services.nitrado_api import NitradoAPI
 from services.raid_scheduler import MSK, is_raid_active_at, load_raid_config
+from services.territory_war import TerritoryWarService
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,8 @@ async def _notify_clan_members(
             continue
         await _send_safe(bot=bot, chat_id=int(tg_id), text=text)
         await asyncio.sleep(0.05)
+
+
 async def _notify_logout_warning(
     bot: Bot,
     db: Database,
@@ -204,8 +207,6 @@ async def _notify_logout_cancelled(
                 f"📍 <b>Зона:</b> {html.escape(zone_name)}"
             ),
         )
-
-
 async def _check_clan_security_reminders(bot: Bot, db: Database) -> None:
     """Отправляет уведомление всем участникам клана за 24 ч. и 2 ч. до окончания охраны."""
     rows = await db.fetchall(
@@ -268,15 +269,18 @@ async def _check_clan_security_reminders(bot: Bot, db: Database) -> None:
                         ),
                         markup=markup,
                     )
+
+
 async def start_autoban_service(
     bot: Bot,
     db: Database,
     nitrado: NitradoAPI,
     settings: Settings,
+    territory_service: TerritoryWarService | None = None,
 ) -> None:
     """
     Фоновая служба гео-автобана, охраны клановых баз, сигнализации и авторазбана:
-    - Привязывает охрану базы при поднятии флага Главой клана.
+    - Привязывает охрану базы при поднятии флага Главой клана (или передаёт событие в Битву за территорию).
     - Банит нарушителей в админ-зонах (стройка, убийство, выход из игры).
     - Банит посторонних за разбор (демонтаж) и невозврат после выхода на клановых базах.
     - Автоматически отключает бан за разбор во время рейд-тайма.
@@ -388,6 +392,10 @@ async def start_autoban_service(
                     px, pz = float(ev["x"]), float(ev["z"])
                     if nick:
                         event_coords[nick] = (px, pz)
+
+                    # На время активной Битвы за территорию не баним за демонтаж в зоне арены
+                    if territory_service and territory_service.is_inside_arena(px, pz):
+                        continue
 
                     eco = await db.get_economy_config()
                     if (
@@ -503,6 +511,7 @@ async def start_autoban_service(
                             ),
                             markup=markup,
                         )
+
                 elif ev["type"] == "flag_raise":
                     nick = str(ev["nick"]).strip()
                     if ev.get("x") is None or ev.get("z") is None:
@@ -510,6 +519,27 @@ async def start_autoban_service(
                     px, pz = float(ev["x"]), float(ev["z"])
                     if nick:
                         event_coords[nick] = (px, pz)
+
+                    # Приоритет: если поднятие флага произошло рядом с флагштоком активной Битвы за территорию
+                    if territory_service:
+                        tw_chat = (
+                            getattr(settings, "hotzone_chat_id", None)
+                            or getattr(settings, "raid_chat_id", None)
+                        )
+                        tw_thread = (
+                            getattr(settings, "hotzone_thread_id", None)
+                            if getattr(settings, "hotzone_chat_id", None)
+                            else getattr(settings, "raid_thread_id", None)
+                        )
+                        if await territory_service.handle_flag_raise(
+                            bot=bot,
+                            nick=nick,
+                            x=px,
+                            z=pz,
+                            chat_id=tw_chat,
+                            thread_id=tw_thread,
+                        ):
+                            continue
 
                     pending_list = await db.get_all_pending_base_security()
                     if not pending_list:
@@ -605,7 +635,6 @@ async def start_autoban_service(
                         ),
                         markup=kb,
                     )
-
                     await _notify_clan_members(
                         bot=bot,
                         db=db,
@@ -705,11 +734,16 @@ async def start_autoban_service(
                             ),
                             markup=markup,
                         )
+
                 elif ev["type"] == "logout":
                     nick = str(ev["nick"]).strip()
                     if ev.get("x") is None or ev.get("z") is None:
                         continue
                     px, pz = float(ev["x"]), float(ev["z"])
+
+                    # На время активной Битвы за территорию не наказываем за выход/релог на арене
+                    if territory_service and territory_service.is_inside_arena(px, pz):
+                        continue
 
                     eco = await db.get_economy_config()
                     return_minutes = max(1, int(eco.get("eco_group_sec_return_min", LOGOUT_RETURN_MINUTES)))
@@ -834,6 +868,7 @@ async def start_autoban_service(
                                     f"⏳ Если не вернётся за <b>{return_minutes} мин.</b> — получит бан (<b>{dur_label}</b>)."
                                 ),
                             )
+
             if new_file:
                 await db.set_setting("autoban_last_adm_file", new_file)
             if new_hash:
@@ -924,7 +959,6 @@ async def start_autoban_service(
                                 event_type="ban_logout",
                                 details=f"Не вернулся в игру ({_format_ban_hours(ban_hours_val)})",
                             )
-
                         if ok:
                             if ban_hours_val > 0:
                                 await db.add_temp_ban(w_nick, reason_text, ban_hours_val)
