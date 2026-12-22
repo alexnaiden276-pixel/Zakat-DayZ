@@ -6,6 +6,7 @@ from datetime import timedelta, timezone
 
 import aiosqlite
 
+from database.mixins.achievements import AchievementsMixin
 from database.mixins.admin import AdminMixin
 from database.mixins.bounty import BountyMixin
 from database.mixins.groups import GroupsMixin
@@ -13,6 +14,7 @@ from database.mixins.shop import ShopMixin
 from database.mixins.users import UsersMixin
 from database.schema import (
     COLUMN_MIGRATIONS,
+    DEFAULT_ACHIEVEMENTS,
     DEFAULT_ECONOMY_CONFIG,
     DEFAULT_GROUP_FLAGS,
     DEFAULT_HOTZONE_PRESETS,
@@ -24,7 +26,7 @@ logger = logging.getLogger(__name__)
 MSK_TZ = timezone(timedelta(hours=3))
 
 
-class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin):
+class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin, AchievementsMixin):
     def __init__(self, path: str):
         self.path = path
         parent = os.path.dirname(path)
@@ -108,6 +110,18 @@ class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin):
                 await db.executemany(
                     "INSERT OR IGNORE INTO group_flags (name, photo_file_id) VALUES (?, NULL)",
                     [(name,) for name in DEFAULT_GROUP_FLAGS],
+                )
+
+            cur_a = await db.execute("SELECT COUNT(*) AS cnt FROM achievements")
+            row_a = await cur_a.fetchone()
+            if row_a and int(row_a["cnt"]) == 0:
+                await db.executemany(
+                    """
+                    INSERT OR IGNORE INTO achievements
+                    (code, category, icon, title, description, metric, target_value, reward_coins, is_enabled, sort_order)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    DEFAULT_ACHIEVEMENTS,
                 )
 
             await db.commit()
