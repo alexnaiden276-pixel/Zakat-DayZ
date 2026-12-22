@@ -24,6 +24,7 @@ from services.kill_logging import start_kill_logging
 from services.monitoring import start_server_monitoring
 from services.nitrado_api import NitradoAPI
 from services.terrain_map import TerrainHeightMap
+from services.territory_war import TerritoryWarService, start_territory_war_scheduler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -43,6 +44,7 @@ HANDLER_MODULES: tuple[str, ...] = (
     "groups",
     "groups_admin",
     "hotzone_admin",
+    "territory_admin",
     "raid_admin",
     "season_admin",
     "wipe_admin",
@@ -54,7 +56,7 @@ HANDLER_MODULES: tuple[str, ...] = (
     "common",
 )
 
-# Фоновые службы из services/ (monitoring, hotzone_service и kill_logging запускаются явно с точными параметрами)
+# Фоновые службы из services/ (monitoring, hotzone_service, territory_war и kill_logging запускаются явно)
 BACKGROUND_SERVICE_MODULES: tuple[str, ...] = (
     "online_salary",
     "autoban_service",
@@ -64,7 +66,6 @@ BACKGROUND_SERVICE_MODULES: tuple[str, ...] = (
     "leaderboard",
     "support_cleanup",
 )
-
 
 def _register_routers(dp: Dispatcher) -> int:
     """Импортирует и регистрирует все роутеры из handlers/."""
@@ -84,7 +85,6 @@ def _register_routers(dp: Dispatcher) -> int:
     logger.info("[BOOT] Подключено роутеров: %d/%d", loaded, len(HANDLER_MODULES))
     return loaded
 
-
 def _find_service_entrypoint(module: Any) -> Callable[..., Awaitable[Any]] | None:
     """Находит главную корутину запуска цикла внутри модуля сервиса."""
     preferred_prefixes = ("start_", "run_", "monitor_", "watch_", "loop_", "process_")
@@ -99,7 +99,6 @@ def _find_service_entrypoint(module: Any) -> Callable[..., Awaitable[Any]] | Non
                 return fn
     return candidates[0] if candidates else None
 
-
 def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[str, Any]:
     """Сопоставляет сигнатуру функции с доступными зависимостями из context_pool."""
     sig = inspect.signature(fn)
@@ -112,6 +111,7 @@ def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[st
         elif param.default is inspect.Parameter.empty:
             raise TypeError(f"Неизвестный обязательный параметр '{param_name}' у {fn.__name__}")
     return kwargs
+
 async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
     """Безопасно отправляет служебное уведомление в админ-чат с повтором при сетевом сбое."""
     if not admin_chat_id:
@@ -132,7 +132,6 @@ async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
         except Exception as err:
             logger.warning("[BOOT] Не удалось отправить уведомление в admin_chat_id=%s: %s", admin_chat_id, err)
             return
-
 
 async def _supervised_worker(
     service_name: str,
@@ -182,8 +181,7 @@ async def _supervised_worker(
                 restart_delay,
                 exc_info=True,
             )
-        await asyncio.sleep(restart_delay)
-
+            await asyncio.sleep(restart_delay)
 
 def _spawn_supervised_task(
     tasks: set[asyncio.Task],
@@ -199,8 +197,6 @@ def _spawn_supervised_task(
     )
     tasks.add(task)
     task.add_done_callback(tasks.discard)
-
-
 def _spawn_background_services(
     tasks: set[asyncio.Task],
     context_pool: dict[str, Any],
@@ -276,6 +272,8 @@ def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> Non
             )
             await _notify_admin(bot, settings.admin_chat_id, alert_text)
         return True
+
+
 async def main() -> None:
     logger.info("Запуск Zakat DayZ Bot...")
     settings: Settings = load_settings()
@@ -311,6 +309,7 @@ async def main() -> None:
             logger.warning("Карта высот не загружена — спавн заказов будет использовать высоту по умолчанию.")
 
         hotzone_service = HotzoneService(db)
+        territory_service = TerritoryWarService(db=db, nitrado=nitrado, terrain_map=terrain_map)
 
         # Прокидываем общие зависимости во все хендлеры (включая алиасы)
         dp.workflow_data.update(
@@ -322,6 +321,7 @@ async def main() -> None:
             nitrado=nitrado,
             nitrado_api=nitrado,
             hotzone_service=hotzone_service,
+            territory_service=territory_service,
             terrain_map=terrain_map,
             admin_ids=settings.admin_ids,
         )
@@ -367,6 +367,20 @@ async def main() -> None:
         )
         _spawn_supervised_task(
             tasks=bg_tasks,
+            name="svc_territory_war",
+            coro_factory=lambda: start_territory_war_scheduler(
+                bot=bot,
+                db=db,
+                nitrado=nitrado,
+                territory_service=territory_service,
+                chat_id=settings.hotzone_chat_id or settings.raid_chat_id,
+                thread_id=settings.hotzone_thread_id if settings.hotzone_chat_id else settings.raid_thread_id,
+            ),
+            bot=bot,
+            admin_chat_id=settings.admin_chat_id,
+        )
+        _spawn_supervised_task(
+            tasks=bg_tasks,
             name="svc_kill_logging",
             coro_factory=lambda: start_kill_logging(
                 bot=bot,
@@ -379,7 +393,6 @@ async def main() -> None:
             bot=bot,
             admin_chat_id=settings.admin_chat_id,
         )
-
         context_pool: dict[str, Any] = {
             "bot": bot,
             "db": db,
@@ -387,6 +400,7 @@ async def main() -> None:
             "nitrado": nitrado,
             "nitrado_api": nitrado,
             "hotzone_service": hotzone_service,
+            "territory_service": territory_service,
             "terrain_map": terrain_map,
             "settings": settings,
             "cfg": settings,
@@ -413,7 +427,7 @@ async def main() -> None:
             "admin_ids": settings.admin_ids,
         }
         extra_services = _spawn_background_services(bg_tasks, context_pool)
-        total_services = 3 + extra_services
+        total_services = 4 + extra_services
 
         await _setup_bot_commands(bot)
         await _notify_admin(
