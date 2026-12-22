@@ -118,13 +118,18 @@ async def start_online_salary(
             hz_r = float(hz["radius"]) if hz else 0.0
             zone_mult = float(hz.get("salary_mult", 3.0)) if hz else 1.0
 
+            # Проверяем текущий клан-владелец территории и его бонус к зарплате
+            owner_row = await db.get_territory_owner()
+            owner_gid = int(owner_row["group_id"]) if (owner_row and owner_row["group_id"]) else None
+            owner_bonus_pct = int(owner_row["bonus_salary_pct"]) if (owner_row and owner_row["bonus_salary_pct"]) else 0
+
             users_cache: dict[str, Any] = {}
             pending_mins_updates: dict[str, float] = {}
             rewards_map: dict[str, int] = {}
             cycles_map: dict[str, int] = {}
             boosted_nicks: set[str] = set()
+            owner_boosted_nicks: set[str] = set()
             processed_players = 0
-
             # 1. Расчёт накопленных минут и выплат в памяти
             for nick, (earned_mins, coords) in session_data.items():
                 clean_nick = nick.strip()
@@ -159,26 +164,32 @@ async def start_online_salary(
                         if math.hypot(px - hz_x, pz - hz_z) <= hz_r:
                             in_zone = True
 
+                    total_mult = 1.0
                     if in_zone and zone_mult > 1.0:
-                        rewards_map[clean_nick] = (
-                            int(round(base_reward * zone_mult)) * payout_cycles
-                        )
+                        total_mult *= zone_mult
                         boosted_nicks.add(clean_nick.lower())
-                    else:
-                        rewards_map[clean_nick] = base_reward * payout_cycles
 
+                    player_gid = int(user["group_id"]) if user["group_id"] else None
+                    if owner_gid is not None and player_gid == owner_gid and owner_bonus_pct > 0:
+                        total_mult *= 1.0 + (owner_bonus_pct / 100.0)
+                        owner_boosted_nicks.add(clean_nick.lower())
+
+                    rewards_map[clean_nick] = int(round(base_reward * total_mult)) * payout_cycles
                     cycles_map[clean_nick] = payout_cycles
 
                 pending_mins_updates[nick_key] = accumulated
+
             # 2. Сначала начисляем монеты в БД, затем обновляем остатки минут (защита от потери минут при рестарте)
             if rewards_map:
                 rewarded_count = await db.reward_online_players_map(rewards_map)
                 logger.info(
-                    "[ONLINE_SALARY] Начислена зарплата %d игрокам (база: %d 🪙, буст x%g: %d).",
+                    "[ONLINE_SALARY] Начислена зарплата %d игрокам (база: %d 🪙, буст зоны x%g: %d, бонус территории +%d%%: %d).",
                     rewarded_count,
                     base_reward,
                     zone_mult,
                     len(boosted_nicks),
+                    owner_bonus_pct,
+                    len(owner_boosted_nicks),
                 )
             else:
                 logger.info(
@@ -207,11 +218,19 @@ async def start_online_salary(
 
                     hours = cycles_map.get(nick, 1)
                     is_boosted = nick.lower() in boosted_nicks
-                    reason = (
-                        f"Зарплата за {hours} ч. онлайн в ☢️ Опасной зоне (x{zone_mult:g})"
-                        if is_boosted
-                        else f"Зарплата за {hours} ч. онлайн на сервере"
-                    )
+                    is_owner_boosted = nick.lower() in owner_boosted_nicks
+
+                    tags: list[str] = []
+                    if is_boosted:
+                        tags.append(f"☢️ Опасная зона x{zone_mult:g}")
+                    if is_owner_boosted:
+                        tags.append(f"👑 Хозяева территории +{owner_bonus_pct}%")
+
+                    if tags:
+                        reason = f"Зарплата за {hours} ч. онлайн ({', '.join(tags)})"
+                    else:
+                        reason = f"Зарплата за {hours} ч. онлайн на сервере"
+
                     updated_balance = int(user["balance"] or 0) + reward
 
                     try:
