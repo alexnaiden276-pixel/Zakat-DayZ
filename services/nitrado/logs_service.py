@@ -110,7 +110,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                 return self._api_adm_cache_files[:limit]
 
             session: aiohttp.ClientSession = await self._get_session()
-            base_url: str = getattr(self, "BASE_URL", "https://api.nitrado.net")
+            base_url: str = getattr(self, "BASE_URL", "https://nitrado.net")
             service_id: str = str(getattr(self, "service_id"))
 
             ni_user = await self._resolve_nitrado_username()
@@ -206,7 +206,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             self._api_adm_cache_limit = limit
             self._api_adm_cache_ts = time.monotonic()
             return result_files
-
     @staticmethod
     def _fetch_recent_adm_via_ftp_sync(
         host: str,
@@ -270,7 +269,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as ftp_err:
             logger.error("[%s] Критическая ошибка резервного чтения логов через FTP: %s", context, ftp_err)
             return []
-
 
     @staticmethod
     def _extract_players_from_texts(recent_files: list[tuple[str, str]]) -> dict[str, str]:
@@ -357,9 +355,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             if p_nick.lower() == target:
                 return full_id
         return None
-
-
-
     @staticmethod
     def _extract_online_from_texts(
         recent_files: list[tuple[str, str]],
@@ -437,9 +432,47 @@ class NitradoLogsMixin(NitradoFTPMixin):
         nicks, _ = await self.get_online_players_with_positions()
         return nicks
 
-
     @staticmethod
+    def _resolve_start_positions(
+        ordered: list[tuple[str, str]],
+        last_file_name: str | None,
+        last_line_hash: str | None,
+    ) -> tuple[int, int]:
+        """
+        Находит индекс файла и индекс строки в `ordered` (от старого к новому),
+        с которых нужно продолжать чтение.
+        Устойчиво к переименованию активного DayZServer_PS4_x64.ADM после рестарта!
+        """
+        if last_line_hash:
+            # 1. Приоритетный проход: проверяем файл с тем же именем
+            if last_file_name:
+                for file_idx, (fname, text) in enumerate(ordered):
+                    if fname != last_file_name:
+                        continue
+                    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                    for line_idx, ln in enumerate(lines):
+                        if line_hash(ln) == last_line_hash:
+                            return file_idx, line_idx + 1
+
+            # 2. Резервный проход: ищем хеш во всех скачанных файлах (если файл переименовался при рестарте)
+            for file_idx, (_, text) in enumerate(ordered):
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                for line_idx, ln in enumerate(lines):
+                    if line_hash(ln) == last_line_hash:
+                        return file_idx, line_idx + 1
+
+        # 3. Если хеш не найден, пробуем найти файл по имени
+        if last_file_name:
+            for file_idx, (fname, _) in enumerate(ordered):
+                if fname == last_file_name:
+                    return file_idx, 0
+
+        # 4. Если якорь полностью устарел — начинаем со свежего файла, чтобы не дублировать старую историю
+        return max(0, len(ordered) - 1), 0
+
+    @classmethod
     def _collect_new_items_from_texts(
+        cls,
         recent_files: list[tuple[str, str]],
         last_file_name: str | None,
         last_line_hash: str | None,
@@ -452,40 +485,29 @@ class NitradoLogsMixin(NitradoFTPMixin):
         if not recent_files:
             return [], last_file_name, last_line_hash
 
-        # recent_files отсортирован от нового к старому -> разворачиваем
         ordered = list(reversed(recent_files))
         newest_fname, newest_text = ordered[-1]
         newest_lines = [ln.strip() for ln in newest_text.splitlines() if ln.strip()]
         newest_hash = line_hash(newest_lines[-1]) if newest_lines else None
 
-        if not last_file_name:
+        if not last_file_name and not last_line_hash:
             return [], newest_fname, newest_hash
 
-        start_idx = 0
-        found_anchor_file = False
-        for i, (fname, _) in enumerate(ordered):
-            if fname == last_file_name:
-                start_idx = i
-                found_anchor_file = True
-                break
+        start_file_idx, start_line_idx = cls._resolve_start_positions(
+            ordered, last_file_name, last_line_hash
+        )
 
         collected: list[dict[str, Any]] = []
         final_file = last_file_name
         final_hash = last_line_hash
 
-        for i in range(start_idx, len(ordered)):
+        for i in range(start_file_idx, len(ordered)):
             fname, text = ordered[i]
             lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
             if not lines:
                 continue
 
-            begin_line = 0
-            if found_anchor_file and fname == last_file_name and last_line_hash:
-                for idx, ln in enumerate(lines):
-                    if line_hash(ln) == last_line_hash:
-                        begin_line = idx + 1
-                        break
-
+            begin_line = start_line_idx if i == start_file_idx else 0
             new_lines = lines[begin_line:]
             if new_lines:
                 res = line_parser(fname, "\n".join(new_lines))
@@ -534,10 +556,9 @@ class NitradoLogsMixin(NitradoFTPMixin):
             parse_adm_autoban_events,
         )
 
-
-
-    @staticmethod
+    @classmethod
     def _collect_salary_sessions_from_texts(
+        cls,
         recent_files: list[tuple[str, str]],
         last_file_name: str | None,
         last_line_hash: str | None,
@@ -559,16 +580,12 @@ class NitradoLogsMixin(NitradoFTPMixin):
         newest_lines = [ln.strip() for ln in newest_text.splitlines() if ln.strip()]
         newest_hash = line_hash(newest_lines[-1]) if newest_lines else None
 
-        if not last_file_name:
+        if not last_file_name and not last_line_hash:
             return {}, newest_fname, newest_hash
 
-        start_idx = 0
-        found_anchor_file = False
-        for i, (fname, _) in enumerate(ordered):
-            if fname == last_file_name:
-                start_idx = i
-                found_anchor_file = True
-                break
+        start_file_idx, start_line_idx = cls._resolve_start_positions(
+            ordered, last_file_name, last_line_hash
+        )
 
         seconds_by_nick: dict[str, int] = {}
         display_nick: dict[str, str] = {}
@@ -577,18 +594,13 @@ class NitradoLogsMixin(NitradoFTPMixin):
         final_file = last_file_name
         final_hash = last_line_hash
 
-        for i in range(start_idx, len(ordered)):
+        for i in range(start_file_idx, len(ordered)):
             fname, text = ordered[i]
             lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
             if not lines:
                 continue
 
-            begin_line = 0
-            if found_anchor_file and fname == last_file_name and last_line_hash:
-                for idx, ln in enumerate(lines):
-                    if line_hash(ln) == last_line_hash:
-                        begin_line = idx + 1
-                        break
+            begin_line = start_line_idx if i == start_file_idx else 0
 
             active_players: dict[str, tuple[str, int | None]] = {}
             last_sec_seen: int | None = None
@@ -634,8 +646,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         display_nick[key] = nick
                         active_players[key] = (nick, sec_prev)
                         break
-
-
 
             # 2. Обрабатываем новые строки и суммируем секунды по тикам лога
             for ln in lines[begin_line:]:
@@ -691,6 +701,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
 
             final_file = fname
             final_hash = line_hash(lines[-1])
+
         session_data: dict[str, tuple[float, tuple[float, float] | None]] = {}
         for key, total_secs in seconds_by_nick.items():
             mins = round(total_secs / 60.0, 2)
