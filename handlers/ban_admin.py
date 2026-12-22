@@ -10,6 +10,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from filters.admin import is_user_admin
 from keyboards.menus import MenuBtn
 
 router = Router()
@@ -27,8 +28,12 @@ class BanAdminStates(StatesGroup):
     wait_clan_sec_val = State()
 
 
-def _is_admin(user_id: int, settings) -> bool:
-    return user_id in settings.admin_ids
+async def _is_admin(db, user_id: int, settings) -> bool:
+    """Проверяет права администратора как по ADMIN_IDS из .env, так и по роли в базе данных."""
+    if user_id in getattr(settings, "admin_ids", ()):
+        return True
+    user = await db.fetchone("SELECT * FROM users WHERE telegram_id = ?", (user_id,))
+    return is_user_admin(user, settings, user_id) if user else False
 
 
 def parse_ban_hours_input(raw: str) -> int | None:
@@ -129,8 +134,8 @@ async def _notify_ban_everywhere(
 
 
 @router.message(F.text == MenuBtn.ADMIN_BANS)
-async def ban_admin_menu_msg(message: Message, settings, state: FSMContext):
-    if not _is_admin(message.from_user.id, settings):
+async def ban_admin_menu_msg(message: Message, db, settings, state: FSMContext):
+    if not await _is_admin(db, message.from_user.id, settings):
         return
     await state.set_state(None)
     await message.answer(
@@ -144,8 +149,8 @@ async def ban_admin_menu_msg(message: Message, settings, state: FSMContext):
 
 
 @router.callback_query(F.data == "ban:menu")
-async def ban_admin_menu(callback: CallbackQuery, settings, state: FSMContext):
-    if not _is_admin(callback.from_user.id, settings):
+async def ban_admin_menu(callback: CallbackQuery, db, settings, state: FSMContext):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     await state.set_state(None)
     with contextlib.suppress(TelegramBadRequest):
@@ -161,8 +166,8 @@ async def ban_admin_menu(callback: CallbackQuery, settings, state: FSMContext):
 # ==================== РУЧНОЙ БАН И РАЗБАН ====================
 
 @router.callback_query(F.data == "ban:add")
-async def ban_add_start(callback: CallbackQuery, settings, state: FSMContext):
-    if not _is_admin(callback.from_user.id, settings):
+async def ban_add_start(callback: CallbackQuery, db, settings, state: FSMContext):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     await state.set_state(BanAdminStates.wait_ban_nick)
     await callback.message.edit_text(
@@ -176,7 +181,7 @@ async def ban_add_start(callback: CallbackQuery, settings, state: FSMContext):
 
 @router.message(BanAdminStates.wait_ban_nick)
 async def ban_add_process(message: Message, db, settings, state: FSMContext):
-    if not _is_admin(message.from_user.id, settings):
+    if not await _is_admin(db, message.from_user.id, settings):
         await state.set_state(None)
         return
 
@@ -263,9 +268,11 @@ async def _execute_manual_ban(
     else:
         with contextlib.suppress(TelegramBadRequest):
             await target.message.edit_text(res_text, reply_markup=_main_ban_markup(), parse_mode="HTML")
+
+
 @router.callback_query(BanAdminStates.wait_manual_ban_hours, F.data.startswith("ban:mhours:"))
 async def ban_add_hours_cb(callback: CallbackQuery, db, nitrado_api, settings, state: FSMContext):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     hours = max(0, int(callback.data.split(":", 2)[2]))
     await _execute_manual_ban(callback, db, nitrado_api, settings, state, hours)
@@ -274,7 +281,7 @@ async def ban_add_hours_cb(callback: CallbackQuery, db, nitrado_api, settings, s
 
 @router.message(BanAdminStates.wait_manual_ban_hours)
 async def ban_add_hours_msg(message: Message, db, nitrado_api, settings, state: FSMContext):
-    if not _is_admin(message.from_user.id, settings):
+    if not await _is_admin(db, message.from_user.id, settings):
         await state.set_state(None)
         return
 
@@ -293,8 +300,6 @@ async def ban_add_hours_msg(message: Message, db, nitrado_api, settings, state: 
         return
 
     await _execute_manual_ban(message, db, nitrado_api, settings, state, hours)
-
-
 def _format_temp_ban_remaining(expires_at_str: str) -> str:
     try:
         exp_dt = datetime.fromisoformat(str(expires_at_str))
@@ -357,9 +362,10 @@ async def _render_ban_list(target: Message | CallbackQuery, db, nitrado_api, sta
         with contextlib.suppress(TelegramBadRequest):
             await target.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
 
+
 @router.callback_query(F.data == "ban:list")
 async def ban_list_show(callback: CallbackQuery, db, nitrado_api, settings, state: FSMContext):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     await callback.answer("Загружаю бан-лист...")
     await _render_ban_list(callback, db, nitrado_api, state)
@@ -367,7 +373,7 @@ async def ban_list_show(callback: CallbackQuery, db, nitrado_api, settings, stat
 
 @router.callback_query(F.data.startswith("ban:unban_idx:"))
 async def ban_unban_by_index(callback: CallbackQuery, db, nitrado_api, settings, state: FSMContext):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
 
     idx = int(callback.data.split(":", 2)[2])
@@ -399,7 +405,7 @@ async def ban_unban_by_index(callback: CallbackQuery, db, nitrado_api, settings,
 
 @router.callback_query(F.data.startswith("ban:unban_direct:"))
 async def ban_unban_direct(callback: CallbackQuery, db, nitrado_api, settings):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
 
     target = callback.data.split(":", 2)[2].strip()
@@ -419,7 +425,6 @@ async def ban_unban_direct(callback: CallbackQuery, db, nitrado_api, settings):
     else:
         await callback.answer(f"❌ Не удалось разбанить {target}.", show_alert=True)
 
-
 # ==================== ЗОНЫ ГЕО-АВТОБАНА ====================
 
 def _kind_title(kind: str) -> str:
@@ -436,6 +441,8 @@ def _default_zone_reason(kind: str) -> str:
         "kill": "PvP-убийство в запретной зоне",
         "logout": "Выход из игры в запретной зоне (не вернулся за 15 мин.)",
     }.get(kind, "Нарушение правил сервера")
+
+
 async def _render_zones_list(target: Message | CallbackQuery, db, kind: str) -> None:
     zones = await db.get_autoban_zones(kind)
     title = _kind_title(kind)
@@ -470,7 +477,7 @@ async def _render_zones_list(target: Message | CallbackQuery, db, kind: str) -> 
 
 @router.callback_query(F.data.startswith("aban:list:"))
 async def aban_list_zones(callback: CallbackQuery, db, settings, state: FSMContext):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     await state.set_state(None)
     kind = callback.data.split(":", 2)[2]
@@ -480,7 +487,7 @@ async def aban_list_zones(callback: CallbackQuery, db, settings, state: FSMConte
 
 @router.callback_query(F.data.startswith("aban:del:"))
 async def aban_delete_zone(callback: CallbackQuery, db, settings):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     _, _, kind, zone_id_str = callback.data.split(":", 3)
     await db.delete_autoban_zone(int(zone_id_str))
@@ -489,8 +496,8 @@ async def aban_delete_zone(callback: CallbackQuery, db, settings):
 
 
 @router.callback_query(F.data.startswith("aban:add:"))
-async def aban_add_start(callback: CallbackQuery, settings, state: FSMContext):
-    if not _is_admin(callback.from_user.id, settings):
+async def aban_add_start(callback: CallbackQuery, db, settings, state: FSMContext):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     kind = callback.data.split(":", 2)[2]
     await state.update_data(zone_kind=kind)
@@ -506,8 +513,8 @@ async def aban_add_start(callback: CallbackQuery, settings, state: FSMContext):
 
 
 @router.message(BanAdminStates.wait_zone_name)
-async def aban_process_name(message: Message, settings, state: FSMContext):
-    if not _is_admin(message.from_user.id, settings):
+async def aban_process_name(message: Message, db, settings, state: FSMContext):
+    if not await _is_admin(db, message.from_user.id, settings):
         await state.set_state(None)
         return
 
@@ -528,9 +535,11 @@ async def aban_process_name(message: Message, settings, state: FSMContext):
         "(например: <code>3715 5980</code>):",
         parse_mode="HTML",
     )
+
+
 @router.message(BanAdminStates.wait_zone_coords)
-async def aban_process_coords(message: Message, settings, state: FSMContext):
-    if not _is_admin(message.from_user.id, settings):
+async def aban_process_coords(message: Message, db, settings, state: FSMContext):
+    if not await _is_admin(db, message.from_user.id, settings):
         await state.set_state(None)
         return
 
@@ -559,9 +568,10 @@ async def aban_process_coords(message: Message, settings, state: FSMContext):
         parse_mode="HTML",
     )
 
+
 @router.message(BanAdminStates.wait_zone_radius)
-async def aban_process_radius(message: Message, settings, state: FSMContext):
-    if not _is_admin(message.from_user.id, settings):
+async def aban_process_radius(message: Message, db, settings, state: FSMContext):
+    if not await _is_admin(db, message.from_user.id, settings):
         await state.set_state(None)
         return
 
@@ -591,9 +601,10 @@ async def aban_process_radius(message: Message, settings, state: FSMContext):
         parse_mode="HTML",
     )
 
+
 @router.message(BanAdminStates.wait_zone_reason)
-async def aban_process_reason(message: Message, settings, state: FSMContext):
-    if not _is_admin(message.from_user.id, settings):
+async def aban_process_reason(message: Message, db, settings, state: FSMContext):
+    if not await _is_admin(db, message.from_user.id, settings):
         await state.set_state(None)
         return
 
@@ -631,6 +642,7 @@ async def aban_process_reason(message: Message, settings, state: FSMContext):
         reply_markup=markup,
         parse_mode="HTML",
     )
+
 async def _finalize_autoban_zone(target: Message | CallbackQuery, db, state: FSMContext, ban_hours: int) -> None:
     data = await state.get_data()
     kind = data["zone_kind"]
@@ -673,7 +685,7 @@ async def _finalize_autoban_zone(target: Message | CallbackQuery, db, state: FSM
 
 @router.callback_query(BanAdminStates.wait_zone_ban_hours, F.data.startswith("aban:bhours:"))
 async def aban_process_ban_hours_cb(callback: CallbackQuery, db, settings, state: FSMContext):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     hours = max(0, int(callback.data.split(":", 2)[2]))
     await _finalize_autoban_zone(callback, db, state, hours)
@@ -682,7 +694,7 @@ async def aban_process_ban_hours_cb(callback: CallbackQuery, db, settings, state
 
 @router.message(BanAdminStates.wait_zone_ban_hours)
 async def aban_process_ban_hours_msg(message: Message, db, settings, state: FSMContext):
-    if not _is_admin(message.from_user.id, settings):
+    if not await _is_admin(db, message.from_user.id, settings):
         await state.set_state(None)
         return
 
@@ -718,6 +730,8 @@ _CLAN_SEC_PARAMS: dict[str, tuple[str, int, int]] = {
     "eco_group_sec_min_zone_dist": ("Мин. дистанция до запретных/опасных зон сервера (в метрах, например 300)", 0, 5000),
     "eco_group_sec_max_allies": ("Макс. записей в белом списке союзников базы", 0, 50),
 }
+
+
 async def _render_clan_sec_admin(target: Message | CallbackQuery, db) -> None:
     eco = await db.get_economy_config()
     sec_on = int(eco.get("eco_group_sec_enabled", 1)) == 1
@@ -818,7 +832,7 @@ async def _render_clan_sec_admin(target: Message | CallbackQuery, db) -> None:
             await target.message.edit_text(text, reply_markup=markup, parse_mode="HTML")
 @router.callback_query(F.data == "ban:clan_sec")
 async def ban_clan_sec_menu(callback: CallbackQuery, db, settings, state: FSMContext):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     await state.set_state(None)
     await _render_clan_sec_admin(callback, db)
@@ -827,7 +841,7 @@ async def ban_clan_sec_menu(callback: CallbackQuery, db, settings, state: FSMCon
 
 @router.callback_query(F.data == "csec:ban_term")
 async def ban_clan_sec_ban_term_menu(callback: CallbackQuery, db, settings):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     eco = await db.get_economy_config()
     cur_hours = int(eco.get("eco_group_sec_ban_hours", 0))
@@ -866,7 +880,7 @@ async def ban_clan_sec_ban_term_menu(callback: CallbackQuery, db, settings):
 
 @router.callback_query(F.data.startswith("csec:set_banhours:"))
 async def ban_clan_sec_set_banhours(callback: CallbackQuery, db, settings):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     hours = max(0, int(callback.data.split(":", 2)[2]))
     await db.set_setting("eco_group_sec_ban_hours", str(hours))
@@ -876,7 +890,7 @@ async def ban_clan_sec_set_banhours(callback: CallbackQuery, db, settings):
 
 @router.callback_query(F.data.startswith("csec:toggle:"))
 async def ban_clan_sec_toggle(callback: CallbackQuery, db, settings):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     key = callback.data.split(":", 2)[2]
     allowed = {
@@ -896,8 +910,8 @@ async def ban_clan_sec_toggle(callback: CallbackQuery, db, settings):
 
 
 @router.callback_query(F.data.startswith("csec:edit:"))
-async def ban_clan_sec_edit_prompt(callback: CallbackQuery, settings, state: FSMContext):
-    if not _is_admin(callback.from_user.id, settings):
+async def ban_clan_sec_edit_prompt(callback: CallbackQuery, db, settings, state: FSMContext):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     key = callback.data.split(":", 2)[2]
     if key not in _CLAN_SEC_PARAMS:
@@ -919,9 +933,11 @@ async def ban_clan_sec_edit_prompt(callback: CallbackQuery, settings, state: FSM
         parse_mode="HTML",
     )
     await callback.answer()
+
+
 @router.message(BanAdminStates.wait_clan_sec_val)
 async def ban_clan_sec_edit_save(message: Message, db, settings, state: FSMContext):
-    if not _is_admin(message.from_user.id, settings):
+    if not await _is_admin(db, message.from_user.id, settings):
         await state.set_state(None)
         return
 
@@ -961,7 +977,7 @@ async def ban_clan_sec_edit_save(message: Message, db, settings, state: FSMConte
 
 @router.callback_query(F.data == "csec:bases")
 async def ban_clan_sec_bases_list(callback: CallbackQuery, db, settings):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
 
     bases = await db.get_all_group_alarms_admin()
@@ -996,7 +1012,7 @@ async def ban_clan_sec_bases_list(callback: CallbackQuery, db, settings):
 
 @router.callback_query(F.data.startswith("csec:del_base:"))
 async def ban_clan_sec_del_base(callback: CallbackQuery, db, settings):
-    if not _is_admin(callback.from_user.id, settings):
+    if not await _is_admin(db, callback.from_user.id, settings):
         return
     gid = int(callback.data.split(":", 2)[2])
     await db.delete_group_alarm(gid)
