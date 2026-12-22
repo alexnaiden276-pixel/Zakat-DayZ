@@ -201,7 +201,7 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
             clean_xml = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
             messages = re.findall(r"<message>(.*?)</message>", clean_xml, flags=re.DOTALL | re.IGNORECASE)
             for msg_block in messages:
-                if "shutdown" not in msg_block.lower():
+                if not re.search(r"<flags[^>]*shutdown", msg_block, flags=re.IGNORECASE):
                     continue
                 match = re.search(r"<delay>\s*(\d+)\s*</delay>", msg_block, flags=re.IGNORECASE)
                 if match and int(match.group(1)) > 0:
@@ -217,47 +217,52 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
         if self._cached_deadline_minutes is not None and (now - self._cached_deadline_ts) < cache_ttl:
             return self._cached_deadline_minutes
 
-        creds = await self._get_ftp_credentials()
-        if not creds:
-            return self._cached_deadline_minutes
+        async with self._xml_lock:
+            now = time.monotonic()
+            if self._cached_deadline_minutes is not None and (now - self._cached_deadline_ts) < cache_ttl:
+                return self._cached_deadline_minutes
 
-        def _worker() -> str | None:
-            ftp = self._open_ftp(*creds, timeout=8)
+            creds = await self._get_ftp_credentials()
+            if not creds:
+                return self._cached_deadline_minutes
+
+            def _worker() -> str | None:
+                ftp = self._open_ftp(*creds, timeout=8)
+                try:
+                    raw_paths: list[str] = []
+                    mission_dir = self._find_mission_dir_sync(ftp)
+                    if mission_dir:
+                        base = mission_dir.rstrip("/")
+                        raw_paths.extend([f"{base}/db/messages.xml", f"{base}/messages.xml"])
+                    raw_paths.extend(self._FALLBACK_MESSAGES_PATHS)
+
+                    for remote_path in dict.fromkeys(raw_paths):
+                        try:
+                            ftp.cwd("/")
+                            buf = BytesIO()
+                            ftp.retrbinary(f"RETR {remote_path}", buf.write)
+                            return buf.getvalue().decode("utf-8", errors="ignore")
+                        except Exception:
+                            continue
+                    return None
+                finally:
+                    self._close_ftp(ftp)
+
             try:
-                candidate_paths: list[str] = []
-                mission_dir = self._find_mission_dir_sync(ftp)
-                if mission_dir:
-                    base = mission_dir.rstrip("/")
-                    candidate_paths.extend([f"{base}/db/messages.xml", f"{base}/messages.xml"])
-                candidate_paths.extend(self._FALLBACK_MESSAGES_PATHS)
+                async with self._ftp_semaphore:
+                    xml_text = await asyncio.wait_for(asyncio.to_thread(_worker), timeout=10.0)
+            except Exception as err:
+                logger.warning("[NITRADO] Не удалось прочитать messages.xml по FTP: %r", err)
+                return self._cached_deadline_minutes
 
-                for remote_path in candidate_paths:
-                    try:
-                        ftp.cwd("/")
-                        buf = BytesIO()
-                        ftp.retrbinary(f"RETR {remote_path}", buf.write)
-                        return buf.getvalue().decode("utf-8", errors="ignore")
-                    except Exception:
-                        continue
-                return None
-            finally:
-                self._close_ftp(ftp)
+            if not xml_text:
+                return self._cached_deadline_minutes
 
-        try:
-            async with self._ftp_semaphore:
-                xml_text = await asyncio.wait_for(asyncio.to_thread(_worker), timeout=10.0)
-        except Exception as err:
-            logger.warning("[NITRADO] Не удалось прочитать messages.xml по FTP: %r", err)
+            found_minutes = self._parse_shutdown_delay_minutes(xml_text)
+            if found_minutes:
+                if self._cached_deadline_minutes != found_minutes:
+                    logger.info("[NITRADO] Из messages.xml прочитан интервал рестарта: %d мин.", found_minutes)
+                self._cached_deadline_minutes = found_minutes
+                self._cached_deadline_ts = time.monotonic()
+
             return self._cached_deadline_minutes
-
-        if not xml_text:
-            return self._cached_deadline_minutes
-
-        found_minutes = self._parse_shutdown_delay_minutes(xml_text)
-        if found_minutes:
-            if self._cached_deadline_minutes != found_minutes:
-                logger.info("[NITRADO] Из messages.xml прочитан интервал рестарта: %d мин.", found_minutes)
-            self._cached_deadline_minutes = found_minutes
-            self._cached_deadline_ts = now
-
-        return self._cached_deadline_minutes
