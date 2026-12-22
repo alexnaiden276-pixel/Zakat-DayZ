@@ -10,6 +10,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from database.db import DEFAULT_ECONOMY_CONFIG
+from services.achievements_service import track_achievement_metric
 from utils.ui import chunk_buttons, notify_balance_change, safe_render_menu
 
 router = Router(name="economy")
@@ -20,17 +21,14 @@ MAX_CART_ITEM_QTY = 20
 
 _checkout_locks: dict[int, asyncio.Lock] = {}
 
-
 class CheckoutOrder(StatesGroup):
     enter_manual_coords = State()
     confirm_position = State()
-
 
 class Transfer(StatesGroup):
     nick = State()
     amount = State()
     confirm = State()
-
 
 async def _check_shop_orders_allowed(db, nitrado_api) -> tuple[bool, str]:
     """
@@ -63,8 +61,6 @@ async def _check_shop_orders_allowed(db, nitrado_api) -> tuple[bool, str]:
             )
 
     return True, ""
-
-
 # ==========================================
 # 1. ТЕРМИНАЛ, ПОДКАТЕГОРИИ И КОРЗИНА ПОКУПАТЕЛЯ
 # ==========================================
@@ -125,6 +121,7 @@ async def _build_category_view(
         text = f"{header}\n\n<i>В этом разделе пока пусто.</i>"
 
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
 @router.callback_query(F.data == "terminal")
 async def terminal(callback: CallbackQuery, db, state: FSMContext | None = None):
     total_count = 0
@@ -152,7 +149,6 @@ async def terminal(callback: CallbackQuery, db, state: FSMContext | None = None)
         await safe_render_menu(callback, text, markup)
         await callback.answer()
 
-
 @router.callback_query(F.data.startswith("cat:"))
 async def open_category(callback: CallbackQuery, db, state: FSMContext):
     _, key = callback.data.split(":", 1)
@@ -165,7 +161,6 @@ async def open_category(callback: CallbackQuery, db, state: FSMContext):
     await safe_render_menu(callback, text, markup)
     await callback.answer()
 
-
 @router.callback_query(F.data.startswith("subcat:"))
 async def open_subcategory(callback: CallbackQuery, db, state: FSMContext):
     _, key, sub_id_str = callback.data.split(":", 2)
@@ -177,7 +172,6 @@ async def open_subcategory(callback: CallbackQuery, db, state: FSMContext):
     text, markup = await _build_category_view(db, state, key, sub_id=int(sub_id_str))
     await safe_render_menu(callback, text, markup)
     await callback.answer()
-
 
 @router.callback_query(F.data.startswith("item_view:"))
 async def view_shop_item(callback: CallbackQuery, db, state: FSMContext):
@@ -341,7 +335,6 @@ async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
         await safe_render_menu(callback, "\n".join(lines), kb)
         if action == "view":
             await callback.answer()
-
 # ==========================================
 # 1.1 ОФОРМЛЕНИЕ ЗАКАЗА (ТОЛЬКО РУЧНЫЕ КООРДИНАТЫ X Z)
 # ==========================================
@@ -414,7 +407,6 @@ async def checkout_manual_start(
         kb,
     )
     await callback.answer()
-
 
 @router.message(CheckoutOrder.enter_manual_coords)
 async def checkout_manual_receive(
@@ -514,12 +506,12 @@ async def checkout_manual_receive(
         reply_markup=kb,
         parse_mode="HTML",
     )
-
 @router.callback_query(CheckoutOrder.confirm_position, F.data == "checkout:confirm")
 async def checkout_confirm_order(
     callback: CallbackQuery,
     db,
     state: FSMContext,
+    settings=None,
     terrain_map=None,
     nitrado_api=None,
     nitrado=None,
@@ -590,7 +582,6 @@ async def checkout_confirm_order(
             )
             return
 
-        # Сразу отвечаем Telegram и убираем кнопку, чтобы избежать query is too old и дублей заказа
         await callback.answer("⏳ Отправляем заказ на сервер...")
         await safe_render_menu(
             callback,
@@ -674,6 +665,20 @@ async def checkout_confirm_order(
         )
         await state.update_data(cart={}, checkout_pos=None)
 
+        if settings and callback.bot:
+            try:
+                await track_achievement_metric(
+                    bot=callback.bot,
+                    db=db,
+                    settings=settings,
+                    user_id=int(user["id"]),
+                    metric="orders_count",
+                    value=1,
+                    mode="add",
+                )
+            except Exception:
+                logger.exception("[ECONOMY] Ошибка проверки достижений после покупки:")
+
         new_bal = current_bal - total_sum
         kb = InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="🖥 Вернуться в терминал", callback_data="terminal")],
@@ -687,8 +692,6 @@ async def checkout_confirm_order(
             f"🔄 Весь заказанный лут появится на этой точке после ближайшего рестарта сервера.",
             kb,
         )
-
-
 # ==========================================
 # 2. КОШЕЛЁК, ЕЖЕДНЕВНЫЙ БОНУС И ПЕРЕВОДЫ
 # ==========================================
@@ -728,7 +731,6 @@ async def wallet(callback: CallbackQuery, db, state: FSMContext | None = None):
         await safe_render_menu(callback, text, kb)
         await callback.answer()
 
-
 @router.callback_query(F.data == "daily_bonus")
 async def claim_daily(callback: CallbackQuery, db):
     user = await db.get_user(callback.from_user.id)
@@ -741,7 +743,6 @@ async def claim_daily(callback: CallbackQuery, db):
     if ok:
         await wallet(callback, db)
 
-
 @router.callback_query(F.data == "transfer:start")
 async def transfer_start(callback: CallbackQuery, state: FSMContext):
     await state.set_state(Transfer.nick)
@@ -750,7 +751,6 @@ async def transfer_start(callback: CallbackQuery, state: FSMContext):
         parse_mode="HTML",
     )
     await callback.answer()
-
 
 @router.message(Transfer.nick)
 async def transfer_nick(message: Message, db, state: FSMContext):
@@ -776,7 +776,6 @@ async def transfer_nick(message: Message, db, state: FSMContext):
         "Введите сумму перевода целым положительным числом:",
         parse_mode="HTML",
     )
-
 
 @router.message(Transfer.amount)
 async def transfer_amount(message: Message, db, state: FSMContext):
@@ -818,13 +817,11 @@ async def transfer_amount(message: Message, db, state: FSMContext):
         parse_mode="HTML",
     )
 
-
 @router.callback_query(Transfer.confirm, F.data == "transfer:no")
 async def transfer_no(callback: CallbackQuery, state: FSMContext):
     await state.set_state(None)
     await callback.message.edit_text("❌ Перевод отменён.")
     await callback.answer()
-
 
 @router.callback_query(Transfer.confirm, F.data == "transfer:yes")
 async def transfer_yes(callback: CallbackQuery, db, state: FSMContext):
