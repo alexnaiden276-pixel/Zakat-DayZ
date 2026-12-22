@@ -63,6 +63,8 @@ async def _check_shop_orders_allowed(db, nitrado_api) -> tuple[bool, str]:
             )
 
     return True, ""
+
+
 # ==========================================
 # 1. ТЕРМИНАЛ, ПОДКАТЕГОРИИ И КОРЗИНА ПОКУПАТЕЛЯ
 # ==========================================
@@ -123,8 +125,6 @@ async def _build_category_view(
         text = f"{header}\n\n<i>В этом разделе пока пусто.</i>"
 
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 @router.callback_query(F.data == "terminal")
 async def terminal(callback: CallbackQuery, db, state: FSMContext | None = None):
     total_count = 0
@@ -151,6 +151,8 @@ async def terminal(callback: CallbackQuery, db, state: FSMContext | None = None)
     else:
         await safe_render_menu(callback, text, markup)
         await callback.answer()
+
+
 @router.callback_query(F.data.startswith("cat:"))
 async def open_category(callback: CallbackQuery, db, state: FSMContext):
     _, key = callback.data.split(":", 1)
@@ -219,7 +221,6 @@ async def view_shop_item(callback: CallbackQuery, db, state: FSMContext):
         photo_id=item["photo_file_id"],
     )
     await callback.answer()
-
 @router.callback_query(F.data.startswith("cart:"))
 async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
     parts = callback.data.split(":")
@@ -514,7 +515,6 @@ async def checkout_manual_receive(
         parse_mode="HTML",
     )
 
-
 @router.callback_query(CheckoutOrder.confirm_position, F.data == "checkout:confirm")
 async def checkout_confirm_order(
     callback: CallbackQuery,
@@ -590,6 +590,16 @@ async def checkout_confirm_order(
             )
             return
 
+        # Сразу отвечаем Telegram и убираем кнопку, чтобы избежать query is too old и дублей заказа
+        await callback.answer("⏳ Отправляем заказ на сервер...")
+        await safe_render_menu(
+            callback,
+            f"⏳ <b>Оформляем ваш заказ ({total_sum} 🪙)...</b>\n\n"
+            f"📍 Точка: <code>X={round(x, 1)} / Z={round(z, 1)}</code>\n"
+            "Пожалуйста, подождите, идёт запись посылки на сервер DayZ (это может занять до 1 минуты).",
+            InlineKeyboardMarkup(inline_keyboard=[]),
+        )
+
         await state.set_state(None)
 
         async with db.connect() as conn:
@@ -600,9 +610,12 @@ async def checkout_confirm_order(
                 current_bal = int(row["balance"] or 0) if row else 0
                 if current_bal < total_sum:
                     await conn.rollback()
-                    await callback.answer(
-                        f"Недостаточно средств! Нужно {total_sum} 🪙, на балансе {current_bal} 🪙.",
-                        show_alert=True,
+                    await safe_render_menu(
+                        callback,
+                        f"❌ <b>Недостаточно средств!</b>\nНужно <b>{total_sum} 🪙</b>, на балансе <b>{current_bal} 🪙</b>.",
+                        InlineKeyboardMarkup(inline_keyboard=[
+                            [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="menu")],
+                        ]),
                     )
                     return
 
@@ -637,9 +650,14 @@ async def checkout_confirm_order(
                     user["telegram_id"],
                 )
             await state.set_state(CheckoutOrder.confirm_position)
-            await callback.answer(
-                "Ошибка записи заказа на сервер. Монеты возвращены, попробуйте ещё раз.",
-                show_alert=True,
+            await safe_render_menu(
+                callback,
+                "❌ <b>Ошибка записи заказа на сервер.</b>\n"
+                f"💰 <b>{total_sum} 🪙</b> возвращены на ваш баланс. Попробуйте оформить заказ ещё раз.",
+                InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text="🔄 Попробовать снова", callback_data="checkout:confirm")],
+                    [InlineKeyboardButton(text="⬅️ Вернуться в корзину", callback_data="cart:view")],
+                ]),
             )
             return
 
@@ -669,7 +687,6 @@ async def checkout_confirm_order(
             f"🔄 Весь заказанный лут появится на этой точке после ближайшего рестарта сервера.",
             kb,
         )
-        await callback.answer("Заказ принят!")
 
 
 # ==========================================
@@ -733,6 +750,8 @@ async def transfer_start(callback: CallbackQuery, state: FSMContext):
         parse_mode="HTML",
     )
     await callback.answer()
+
+
 @router.message(Transfer.nick)
 async def transfer_nick(message: Message, db, state: FSMContext):
     raw = (message.text or "").strip()
