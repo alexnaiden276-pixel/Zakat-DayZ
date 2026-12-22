@@ -3,14 +3,16 @@ import html
 import importlib
 import inspect
 import logging
+import socket
 import sys
 import traceback
 from typing import Any, Awaitable, Callable
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeDefault, ErrorEvent
 
@@ -110,17 +112,40 @@ def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[st
         elif param.default is inspect.Parameter.empty:
             raise TypeError(f"Неизвестный обязательный параметр '{param_name}' у {fn.__name__}")
     return kwargs
+async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
+    """Безопасно отправляет служебное уведомление в админ-чат с повтором при сетевом сбое."""
+    if not admin_chat_id:
+        return
+    for attempt in range(1, 4):
+        try:
+            await bot.send_message(chat_id=admin_chat_id, text=text, parse_mode="HTML")
+            return
+        except TelegramNetworkError as err:
+            if attempt == 3:
+                logger.warning(
+                    "[BOOT] Сетевой сбой при отправке в admin_chat_id=%s (3 попытки): %s",
+                    admin_chat_id,
+                    err,
+                )
+                return
+            await asyncio.sleep(2 * attempt)
+        except Exception as err:
+            logger.warning("[BOOT] Не удалось отправить уведомление в admin_chat_id=%s: %s", admin_chat_id, err)
+            return
 
 
 async def _supervised_worker(
     service_name: str,
     coro_factory: Callable[[], Awaitable[Any]],
+    bot: Bot | None = None,
+    admin_chat_id: int | None = None,
     restart_delay: float = 10.0,
 ) -> None:
     """
     Обёртка-супервизор для фоновых служб:
-    при неожиданном исключении логирует сбой и перезапускает задачу через restart_delay сек.
+    при неожиданном исключении логирует сбой, уведомляет админа и перезапускает задачу.
     """
+    fatal_notified = False
     while True:
         try:
             await coro_factory()
@@ -131,6 +156,24 @@ async def _supervised_worker(
             )
         except asyncio.CancelledError:
             raise
+        except (TypeError, AttributeError, ImportError, NameError) as code_err:
+            logger.critical(
+                "[SUPERVISOR] Критическая ошибка кода/конфигурации в %s: %s. Перезапуск остановлен.",
+                service_name,
+                code_err,
+                exc_info=True,
+            )
+            if not fatal_notified:
+                fatal_notified = True
+                await _notify_admin(
+                    bot,
+                    admin_chat_id,
+                    (
+                        f"🛑 <b>Остановлена служба {html.escape(service_name)}</b>\n"
+                        f"Ошибка конфигурации/кода: <code>{html.escape(str(code_err))}</code>"
+                    ),
+                )
+            return
         except Exception as err:
             logger.error(
                 "[SUPERVISOR] Служба %s упала с ошибкой: %s. Перезапуск через %s сек...",
@@ -146,9 +189,14 @@ def _spawn_supervised_task(
     tasks: set[asyncio.Task],
     name: str,
     coro_factory: Callable[[], Awaitable[Any]],
+    bot: Bot | None = None,
+    admin_chat_id: int | None = None,
 ) -> None:
     """Создаёт фоновую задачу под контролем супервизора и регистрирует её в общем пуле."""
-    task = asyncio.create_task(_supervised_worker(name, coro_factory), name=name)
+    task = asyncio.create_task(
+        _supervised_worker(name, coro_factory, bot=bot, admin_chat_id=admin_chat_id),
+        name=name,
+    )
     tasks.add(task)
     task.add_done_callback(tasks.discard)
 
@@ -159,6 +207,9 @@ def _spawn_background_services(
 ) -> int:
     """Запускает все фоновые службы из BACKGROUND_SERVICE_MODULES под контролем супервизора."""
     started = 0
+    bot = context_pool.get("bot")
+    admin_chat_id = context_pool.get("admin_chat_id")
+
     for mod_name in BACKGROUND_SERVICE_MODULES:
         full_name = f"services.{mod_name}"
         try:
@@ -172,6 +223,8 @@ def _spawn_background_services(
                 tasks=tasks,
                 name=f"svc_{mod_name}",
                 coro_factory=lambda fn=entry_fn, kw=kwargs: fn(**kw),
+                bot=bot,
+                admin_chat_id=admin_chat_id,
             )
             started += 1
             logger.info("[BOOT] Запущена служба %s.%s", full_name, entry_fn.__name__)
@@ -193,28 +246,24 @@ async def _setup_bot_commands(bot: Bot) -> None:
         logger.warning("[BOOT] Не удалось обновить список команд бота: %s", err)
 
 
-async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
-    """Безопасно отправляет служебное уведомление в админ-чат."""
-    if not admin_chat_id:
-        return
-    try:
-        await bot.send_message(chat_id=admin_chat_id, text=text, parse_mode="HTML")
-    except Exception as err:
-        logger.warning("[BOOT] Не удалось отправить уведомление в admin_chat_id=%s: %s", admin_chat_id, err)
-
-
 def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> None:
     """Регистрирует глобальный обработчик необработанных исключений в хендлерах."""
 
     @dp.error()
     async def on_dispatcher_error(event: ErrorEvent) -> bool:
         exc = event.exception
+
         # Игнорируем протухшие нажатия кнопок и повторное редактирование тем же текстом
         if isinstance(exc, TelegramBadRequest):
             err_msg = str(exc).lower()
             if "query is too old" in err_msg or "message is not modified" in err_msg:
                 logger.warning("Пропущена штатная ошибка Telegram API: %s", exc)
                 return True
+
+        # Игнорируем кратковременные обрывы связи с серверами Telegram
+        if isinstance(exc, TelegramNetworkError):
+            logger.warning("Временный сетевой сбой Telegram API: %s", exc)
+            return True
 
         logger.error("Необработанное исключение при обработке апдейта: %s", exc, exc_info=exc)
 
@@ -239,8 +288,14 @@ async def main() -> None:
         token=settings.nitrado_token,
         server_id=settings.nitrado_server_id,
     )
+
+    # Принудительный IPv4 и явный таймаут снижают риск Connection reset by peer до api.telegram.org
+    session = AiohttpSession(timeout=30.0)
+    session._connector_init["family"] = socket.AF_INET
+
     bot = Bot(
         token=settings.bot_token,
+        session=session,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
     dp = Dispatcher(storage=MemoryStorage())
@@ -293,6 +348,8 @@ async def main() -> None:
                 chat_id=settings.target_chat_id,
                 thread_id=settings.target_thread_id,
             ),
+            bot=bot,
+            admin_chat_id=settings.admin_chat_id,
         )
         _spawn_supervised_task(
             tasks=bg_tasks,
@@ -305,6 +362,8 @@ async def main() -> None:
                 chat_id=settings.hotzone_chat_id,
                 thread_id=settings.hotzone_thread_id,
             ),
+            bot=bot,
+            admin_chat_id=settings.admin_chat_id,
         )
         _spawn_supervised_task(
             tasks=bg_tasks,
@@ -317,6 +376,8 @@ async def main() -> None:
                 thread_id=settings.kill_thread_id,
                 hotzone_service=hotzone_service,
             ),
+            bot=bot,
+            admin_chat_id=settings.admin_chat_id,
         )
 
         context_pool: dict[str, Any] = {
