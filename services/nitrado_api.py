@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
     """Единый клиент для работы с REST API и FTP игрового сервера Nitrado."""
 
-    BASE_URL = "https://nitrado.net"
+    BASE_URL = "https://api.nitrado.net"
     _FALLBACK_MESSAGES_PATHS = (
         "/dayzps_missions/dayzOffline.chernarusplus/db/messages.xml",
         "/dayzps/mpmissions/dayzOffline.chernarusplus/db/messages.xml",
