@@ -3,6 +3,7 @@ import contextlib
 import html
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
@@ -110,6 +111,8 @@ def format_raid_block(raid_cfg: dict | None, now_msk: datetime | None = None) ->
         schedule_line = "📅 <b>Расписание рейдов:</b> <i>ручной режим администрации</i>"
 
     return f"{status_line}\n{schedule_line}\n"
+
+
 def format_wipe_block(wipe_cfg: dict | None) -> str:
     """Формирует блок со временем следующего вайпа сервера и транспорта."""
     cfg = wipe_cfg or {}
@@ -165,6 +168,40 @@ def format_season_block(season_cfg: dict | None, now_msk: datetime | None = None
         )
 
     return "\n".join(lines) + "\n"
+def format_territory_block(
+    territory_owner: dict[str, Any] | None,
+    territory_event: dict[str, Any] | None,
+) -> str:
+    """Формирует блок со статусом текущих хозяев территории и активной битвы."""
+    lines: list[str] = []
+
+    if territory_owner and territory_owner.get("group_name"):
+        gname = html.escape(str(territory_owner["group_name"]))
+        loc = html.escape(str(territory_owner.get("location_name") or ""))
+        bonus_pct = int(territory_owner.get("bonus_salary_pct") or 0)
+        bonus_tag = f" (бонус <b>+{bonus_pct}% ЗП</b>)" if bonus_pct > 0 else ""
+        loc_tag = f" — {loc}" if loc else ""
+        lines.append(f"👑 <b>Хозяева территории:</b> «{gname}»{loc_tag}{bonus_tag}")
+    else:
+        lines.append("👑 <b>Хозяева территории:</b> <i>не определены</i>")
+
+    if territory_event and territory_event.get("status") in ("announced", "active"):
+        ev_name = html.escape(str(territory_event["name"]))
+        ex = int(round(float(territory_event["x"])))
+        ez = int(round(float(territory_event["z"])))
+        if territory_event["status"] == "active":
+            holder = territory_event.get("holder_group_name")
+            holder_str = (
+                f" | Флаг держит: <b>«{html.escape(str(holder))}»</b>"
+                if holder
+                else " | Флаг пока не поднят"
+            )
+            lines.append(f"🔥 <b>Идёт битва:</b> {ev_name} (<code>X={ex}, Z={ez}</code>){holder_str}")
+        else:
+            start_hhmm = datetime.fromisoformat(str(territory_event["starts_at"])).strftime("%H:%M")
+            lines.append(f"📣 <b>Анонс битвы:</b> {ev_name} (<code>X={ex}, Z={ez}</code>) в <code>{start_hhmm} МСК</code>")
+
+    return ("\n".join(lines) + "\n") if lines else ""
 
 
 def format_server_info(
@@ -173,6 +210,8 @@ def format_server_info(
     raid_cfg: dict | None = None,
     wipe_cfg: dict | None = None,
     season_cfg: dict | None = None,
+    territory_owner: dict[str, Any] | None = None,
+    territory_event: dict[str, Any] | None = None,
 ) -> str:
     now_msk = datetime.now(MSK)
     now_str = now_msk.strftime("%H:%M:%S МСК")
@@ -205,6 +244,7 @@ def format_server_info(
     raid_block = format_raid_block(raid_cfg, now_msk).strip()
     season_block = format_season_block(season_cfg, now_msk).strip()
     wipe_block = format_wipe_block(wipe_cfg).strip()
+    territory_block = format_territory_block(territory_owner, territory_event).strip()
 
     sections: list[str] = [
         "🎮 <b>МОНИТОРИНГ СЕРВЕРА DAYZ (PS)</b>",
@@ -215,6 +255,7 @@ def format_server_info(
             f"👥 <b>Онлайн:</b> <code>{players_online}/{slots}</code>\n"
             f"{restart_line}"
         ),
+        f"🚩 <b>КОНТРОЛЬ ТЕРРИТОРИИ</b>\n{territory_block}",
         f"⚔️ <b>РЕЖИМ РЕЙДОВ</b>\n{raid_block}",
         f"🌍 <b>СЕЗОН И ПОГОДА</b>\n{season_block}",
     ]
@@ -225,6 +266,7 @@ def format_server_info(
     sections.append(f"🔄 <i>Обновлено: {now_str} (каждые {interval_min} мин.)</i>")
 
     return "\n\n".join(sections)
+
 
 async def _process_post_restart_orders(
     bot: Bot,
@@ -279,8 +321,6 @@ async def _process_post_restart_orders(
         raise
     except Exception as e:
         logger.error("[MONITOR] Ошибка при обработке заказов после рестарта: %s", e, exc_info=True)
-
-
 async def start_server_monitoring(
     bot: Bot,
     db: Database,
@@ -344,6 +384,11 @@ async def start_server_monitoring(
                 wipe_cfg = await load_wipe_config(db)
                 season_cfg = await load_season_config(db)
 
+                owner_row = await db.get_territory_owner()
+                territory_owner = dict(owner_row) if owner_row else None
+                event_row = await db.get_current_territory_event()
+                territory_event = dict(event_row) if event_row else None
+
                 xml_deadline = await nitrado.get_restart_deadline_minutes(cache_ttl=1800)
                 if xml_deadline and xml_deadline != deadline_minutes:
                     deadline_minutes = xml_deadline
@@ -352,7 +397,6 @@ async def start_server_monitoring(
                 if server_data:
                     current_status = str(server_data.get("status", "")).lower()
 
-                    # Блокируем приём новых заказов с первой секунды ухода сервера на рестарт
                     if current_status in {"restarting", "stopping", "stopped"} and last_status == "started":
                         await db.set_setting("monitor_pending_xml_cleanup", "1")
                         logger.info(
@@ -360,7 +404,6 @@ async def start_server_monitoring(
                             current_status,
                         )
 
-                    # 1. Фиксируем точный момент перехода из рестарта/остановки в активную работу
                     if current_status == "started" and last_status in {"restarting", "stopping", "stopped"}:
                         server_started_ts = now_utc.timestamp()
                         await db.set_setting("monitor_server_started_ts", str(server_started_ts))
@@ -369,7 +412,6 @@ async def start_server_monitoring(
                     if current_status == "started":
                         current_adm_file = await nitrado.get_latest_adm_filename()
 
-                        # 2. Если сменился .ADM файл (значит, сервер перезапустился)
                         if current_adm_file and current_adm_file != last_adm_file:
                             if last_adm_file is not None:
                                 server_started_ts = now_utc.timestamp()
@@ -406,6 +448,8 @@ async def start_server_monitoring(
                     raid_cfg=raid_cfg,
                     wipe_cfg=wipe_cfg,
                     season_cfg=season_cfg,
+                    territory_owner=territory_owner,
+                    territory_event=territory_event,
                 )
 
                 if message_id:
