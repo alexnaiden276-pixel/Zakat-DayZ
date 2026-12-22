@@ -25,10 +25,17 @@ class TerritoryAdminStates(StatesGroup):
 
 
 async def _check_admin(db: Database, settings: Settings, tg_id: int) -> bool:
-    user = await db.get_user_by_telegram_id(tg_id)
-    if not user:
-        return tg_id in getattr(settings, "admin_ids", ())
-    return is_user_admin(user, settings, tg_id)
+    if tg_id in getattr(settings, "admin_ids", ()):
+        return True
+    for method_name in ("get_user_by_telegram_id", "get_user_by_tg_id", "get_user"):
+        getter = getattr(db, method_name, None)
+        if callable(getter):
+            user = await getter(tg_id)
+            if user:
+                return is_user_admin(user, settings, tg_id)
+            break
+    user = await db.fetchone("SELECT * FROM users WHERE telegram_id = ?", (tg_id,))
+    return is_user_admin(user, settings, tg_id) if user else False
 
 
 def _format_days_label(days_raw: str) -> str:
@@ -40,8 +47,6 @@ def _format_days_label(days_raw: str) -> str:
     if not indices:
         return "не выбраны"
     return ", ".join(WEEKDAY_NAMES_SHORT[i] for i in indices)
-
-
 async def _render_main_menu(
     db: Database,
     territory_service: TerritoryWarService,
@@ -135,8 +140,6 @@ async def _render_main_menu(
         ],
     ])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
-
-
 @router.message(F.text == MenuBtn.ADMIN_TERRITORY)
 @router.message(Command("territory_admin"))
 async def cmd_territory_admin(
@@ -159,6 +162,8 @@ async def cb_tw_back_admin(call: CallbackQuery, state: FSMContext) -> None:
     await call.message.delete()
     await call.message.answer("⚙️ <b>Админ-панель</b>", reply_markup=admin_menu(), parse_mode="HTML")
     await call.answer()
+
+
 @router.callback_query(F.data == "tw:menu")
 async def cb_tw_menu(
     call: CallbackQuery,
@@ -208,7 +213,6 @@ async def cb_tw_toggle_crate(
     text, kb = await _render_main_menu(db, territory_service)
     await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
     await call.answer("Настройка ящика с лутом обновлена")
-
 
 # ==================== ВЫБОР ДНЕЙ НЕДЕЛИ (ПН-ВС) ====================
 
@@ -373,6 +377,8 @@ async def cb_tw_stop_now(
     text, kb = await _render_main_menu(db, territory_service)
     await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
     await call.answer("Битва остановлена, JSON арены очищен", show_alert=True)
+
+
 # ==================== УПРАВЛЕНИЕ ЛОКАЦИЯМИ (+/-) ====================
 
 @router.callback_query(F.data == "tw:presets")
