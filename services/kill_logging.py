@@ -13,6 +13,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from config.settings import load_settings
 from database.db import Database
 from keyboards.menus import main_menu
+from services.achievements_service import track_achievement_metric
 from services.hotzone_service import HotzoneService
 from services.nitrado_api import NitradoAPI
 from utils.ui import notify_balance_change
@@ -93,6 +94,8 @@ async def _send_telegram_safe(
             logger.error("[KILL_LOG] Непредвиденная ошибка при отправке килл-лога: %s", err)
             return False
     return False
+
+
 def _calculate_kill_reward(
     victim_rank: int | None,
     victim_streak: int,
@@ -135,8 +138,6 @@ def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -
         except (TypeError, ValueError):
             continue
     return hz_mult
-
-
 async def _record_battle_stats(
     db: Database,
     killer_raw: str,
@@ -186,6 +187,8 @@ async def _record_battle_stats(
         except Exception:
             await conn.rollback()
             raise
+
+
 async def _process_pending_registrations(
     bot: Bot,
     db: Database,
@@ -193,12 +196,10 @@ async def _process_pending_registrations(
     admin_ids: set[int],
 ) -> None:
     """Постоянно кэширует игроков из логов в БД и завершает ожидающие регистрации."""
-    # 1. Всегда обновляем локальный кэш known_players, даже если очередь ожидания пуста
     recent_players = await nitrado.collect_recent_players_from_adm(limit=2)
     if recent_players:
         await db.cache_known_players_batch(recent_players)
 
-    # 2. Проверяем очередь игроков, которые ждут появления своего ID в логах
     await db.cleanup_expired_pending_registrations(hours=24)
     pending_rows = await db.get_all_pending_registrations()
     if not pending_rows or not recent_players:
@@ -264,7 +265,7 @@ async def start_kill_logging(
     poll_interval: int = 60,
     hotzone_service: HotzoneService | None = None,
 ) -> None:
-    """Фовое отслеживание убийств, смертей, контрактов Bounty и отложенных регистраций."""
+    """Фовое отслеживание убийств, смертей, контрактов Bounty, ачивок и отложенных регистраций."""
     logger.info(
         "[KILL_LOG] Задача логирования убийств запущена (chat_id=%s, thread_id=%s).",
         chat_id,
@@ -274,7 +275,6 @@ async def start_kill_logging(
     settings = load_settings()
     admin_ids = set(settings.admin_ids)
 
-    # Разовый прогрев кэша игроков по последним 5 логам при старте бота
     try:
         initial_players = await nitrado.collect_recent_players_from_adm(limit=5)
         if initial_players:
@@ -358,6 +358,7 @@ async def start_kill_logging(
                         except Exception as pve_err:
                             logger.error("[KILL_LOG] Ошибка обработки PvE-смерти в БД: %s", pve_err)
                         continue
+
                     # 2. Обработка PvP-убийства
                     weapon_raw = str(kill.get("weapon") or "").strip()
                     killer_safe = html.escape(killer_raw)
@@ -403,7 +404,7 @@ async def start_kill_logging(
                             victim_raw,
                             hours=cooldown_hrs,
                         )
-
+                        hz_mult = 1
                         if is_farm_abuse:
                             reward_amount = 0
                             tier_title = f"Кулдаун фарма ({cooldown_hrs} ч.)"
@@ -447,7 +448,6 @@ async def start_kill_logging(
 
                         if is_top_target and reward_amount > 0:
                             bounty_announcement = f"\n🏆 <b>ОХОТА ЗА ГОЛОВАМИ:</b> повержена {tier_title}!"
-
                         # 3. Проверяем и выплачиваем контракты на голову жертвы (Bounty)
                         block_same_clan = int(eco.get("eco_bounty_block_clan", 1)) == 1
                         bounty_res = await db.process_bounty_kill(
@@ -481,7 +481,30 @@ async def start_kill_logging(
                                             ),
                                             parse_mode="HTML",
                                         )
-                        # 4. Авто-розыск от Синдиката за высокую серию убийств
+
+                        # 4. Проверяем достижения убийцы (без учёта фарма)
+                        if killer_after and not is_farm_abuse:
+                            killer_uid = int(killer_after["id"])
+                            await track_achievement_metric(bot, db, settings, killer_uid, "kills", 0, mode="sync")
+                            if dist > 0:
+                                await track_achievement_metric(
+                                    bot, db, settings, killer_uid, "max_kill_distance", dist, mode="max"
+                                )
+                            if new_streak > 0:
+                                await track_achievement_metric(
+                                    bot, db, settings, killer_uid, "best_killstreak", new_streak, mode="max"
+                                )
+                            if hz_mult > 1:
+                                await track_achievement_metric(
+                                    bot, db, settings, killer_uid, "hotzone_kills", 1, mode="add"
+                                )
+                            if bounty_res:
+                                closed_cnt = max(1, int(bounty_res.get("contracts_closed") or 1))
+                                await track_achievement_metric(
+                                    bot, db, settings, killer_uid, "bounties_completed", closed_cnt, mode="add"
+                                )
+
+                        # 5. Авто-розыск от Синдиката за высокую серию убийств
                         auto_streak = int(eco.get("eco_bounty_auto_streak", 0))
                         auto_reward = int(eco.get("eco_bounty_auto_reward", 0))
                         if (
@@ -510,6 +533,7 @@ async def start_kill_logging(
 
                     except Exception as pvp_err:
                         logger.error("[KILL_LOG] Ошибка обработки PvP-экономики: %s", pvp_err)
+
                     raw_time = str(kill.get("time") or "")
                     source_file = str(kill.get("file") or updated_file or last_file_name or "")
                     msk_time, msk_date = _convert_kill_dt_to_msk(raw_time, source_file)
@@ -529,7 +553,6 @@ async def start_kill_logging(
                     )
                     messages_to_send.append(card)
 
-            # Отправляем карточки убийств и анонсы в группу киллфида
             for msg_text in messages_to_send:
                 sent = await _send_telegram_safe(
                     bot=bot,
@@ -540,7 +563,6 @@ async def start_kill_logging(
                 if sent:
                     await asyncio.sleep(0.35)
 
-            # Сохраняем позицию прочитанного лога в БД
             if updated_file and updated_file != last_file_name:
                 last_file_name = updated_file
                 await db.set_setting("last_kill_log_file", last_file_name)
@@ -549,7 +571,6 @@ async def start_kill_logging(
                 last_line_hash = updated_hash
                 await db.set_setting("last_kill_log_hash", last_line_hash)
 
-            # Отправляем персональные уведомления игрокам в ЛС
             for target_tg_id, delta, reason, new_bal in pm_notifications:
                 await notify_balance_change(
                     bot=bot,
@@ -560,7 +581,6 @@ async def start_kill_logging(
                 )
                 await asyncio.sleep(0.05)
 
-            # Постоянно индексируем игроков в known_players и закрываем ожидающие регистрации
             await _process_pending_registrations(
                 bot=bot,
                 db=db,
@@ -568,7 +588,6 @@ async def start_kill_logging(
                 admin_ids=admin_ids,
             )
 
-            # Закрываем просроченные контракты Bounty и возвращаем награды заказчикам
             expired_bounties = await db.expire_outdated_bounties()
             for exp_b in expired_bounties:
                 if exp_b.get("issuer_tg_id") and int(exp_b.get("refunded_amount") or 0) > 0:
