@@ -10,6 +10,7 @@ from typing import Any, Awaitable, Callable
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeDefault, ErrorEvent
 
@@ -204,6 +205,14 @@ def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> Non
     @dp.error()
     async def on_dispatcher_error(event: ErrorEvent) -> bool:
         exc = event.exception
+
+        # Игнорируем протухшие нажатия кнопок и повторное редактирование тем же текстом
+        if isinstance(exc, TelegramBadRequest):
+            err_msg = str(exc).lower()
+            if "query is too old" in err_msg or "message is not modified" in err_msg:
+                logger.warning("Пропущена штатная ошибка Telegram API: %s", exc)
+                return True
+
         logger.error("Необработанное исключение при обработке апдейта: %s", exc, exc_info=exc)
 
         if settings.admin_chat_id:
@@ -356,7 +365,7 @@ async def main() -> None:
             ),
         )
 
-        await bot.delete_webhook(drop_pending_updates=False)
+        await bot.delete_webhook(drop_pending_updates=True)
         logger.info("Polling запущен. Ожидаем события Telegram...")
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
