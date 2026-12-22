@@ -12,6 +12,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 from config.settings import Settings
 from database.db import Database
 from filters.admin import is_user_admin
+from keyboards.menus import MenuBtn, admin_menu
 from services.territory_war import TerritoryWarService, WEEKDAY_NAMES_SHORT
 
 logger = logging.getLogger(__name__)
@@ -130,10 +131,13 @@ async def _render_main_menu(
             InlineKeyboardButton(text="👥 Мин. онлайн", callback_data="tw:set:tw_min_online"),
         ],
         [
-            InlineKeyboardButton(text="⬅️ Назад в админку", callback_data="admin:main"),
+            InlineKeyboardButton(text="⬅️ Назад в админку", callback_data="tw:back_admin"),
         ],
     ])
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.message(F.text == MenuBtn.ADMIN_TERRITORY)
 @router.message(Command("territory_admin"))
 async def cmd_territory_admin(
     message: Message,
@@ -149,6 +153,12 @@ async def cmd_territory_admin(
     await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
 
+@router.callback_query(F.data == "tw:back_admin")
+async def cb_tw_back_admin(call: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await call.message.delete()
+    await call.message.answer("⚙️ <b>Админ-панель</b>", reply_markup=admin_menu(), parse_mode="HTML")
+    await call.answer()
 @router.callback_query(F.data == "tw:menu")
 async def cb_tw_menu(
     call: CallbackQuery,
@@ -251,6 +261,8 @@ async def cb_tw_day_toggle(call: CallbackQuery, db: Database, settings: Settings
         active_days.add(day_idx)
     await db.set_setting("tw_days", ",".join(str(d) for d in sorted(active_days)))
     await cb_tw_days(call, db, settings)
+
+
 # ==================== РУЧНОЙ ЗАПУСК С ВЫБОРОМ ЛОКАЦИИ ====================
 
 @router.callback_query(F.data == "tw:launch_menu")
