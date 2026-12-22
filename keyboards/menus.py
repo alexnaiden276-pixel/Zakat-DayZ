@@ -29,6 +29,7 @@ class MenuBtn(StrEnum):
     ADMIN_SEASONS = "🌦 Сезоны"
     ADMIN_BOUNTY = "🎯 Заказы на головы"
     ADMIN_ACHIEVEMENTS = "🏆 Достижения"
+    ADMIN_TERRITORY = "🚩 Битва за территорию"
 
 
 def main_menu(is_admin: bool = False) -> ReplyKeyboardMarkup:
@@ -66,12 +67,12 @@ def admin_menu() -> ReplyKeyboardMarkup:
         MenuBtn.ADMIN_BANS, MenuBtn.ADMIN_RESTART,
         MenuBtn.ADMIN_WIPE, MenuBtn.ADMIN_SEASONS,
         MenuBtn.ADMIN_BOUNTY, MenuBtn.ADMIN_ACHIEVEMENTS,
-        MenuBtn.BACK_TO_MAIN,
+        MenuBtn.ADMIN_TERRITORY, MenuBtn.BACK_TO_MAIN,
     ]
     for btn in admin_buttons:
         builder.button(text=btn)
 
-    builder.adjust(2, 2, 2, 2, 2, 1)
+    builder.adjust(2, 2, 2, 2, 2, 1, 1)
 
     return builder.as_markup(
         resize_keyboard=True,
