@@ -34,23 +34,23 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Админские роутеры идут сразу после start, common.py всегда последним как fallback
+# Все активные модули роутеров из handlers/ (common.py всегда последним как fallback)
 HANDLER_MODULES: tuple[str, ...] = (
     "start",
-    "ban_admin",
-    "raid_admin",
-    "territory_admin",
-    "hotzone_admin",
+    "economy",
     "economy_admin",
+    "bounty",
     "bounty_admin",
+    "groups",
     "groups_admin",
+    "hotzone_admin",
+    "territory_admin",
+    "raid_admin",
     "season_admin",
     "wipe_admin",
-    "achievements_admin",
-    "economy",
-    "bounty",
-    "groups",
+    "ban_admin",
     "achievements",
+    "achievements_admin",
     "summary",
     "support",
     "common",
@@ -66,6 +66,7 @@ BACKGROUND_SERVICE_MODULES: tuple[str, ...] = (
     "leaderboard",
     "support_cleanup",
 )
+
 
 def _register_routers(dp: Dispatcher) -> int:
     """Импортирует и регистрирует все роутеры из handlers/."""
@@ -85,6 +86,7 @@ def _register_routers(dp: Dispatcher) -> int:
     logger.info("[BOOT] Подключено роутеров: %d/%d", loaded, len(HANDLER_MODULES))
     return loaded
 
+
 def _find_service_entrypoint(module: Any) -> Callable[..., Awaitable[Any]] | None:
     """Находит главную корутину запуска цикла внутри модуля сервиса."""
     preferred_prefixes = ("start_", "run_", "monitor_", "watch_", "loop_", "process_")
@@ -99,6 +101,7 @@ def _find_service_entrypoint(module: Any) -> Callable[..., Awaitable[Any]] | Non
                 return fn
     return candidates[0] if candidates else None
 
+
 def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[str, Any]:
     """Сопоставляет сигнатуру функции с доступными зависимостями из context_pool."""
     sig = inspect.signature(fn)
@@ -111,6 +114,7 @@ def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[st
         elif param.default is inspect.Parameter.empty:
             raise TypeError(f"Неизвестный обязательный параметр '{param_name}' у {fn.__name__}")
     return kwargs
+
 
 async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
     """Безопасно отправляет служебное уведомление в админ-чат с повтором при сетевом сбое."""
@@ -132,6 +136,7 @@ async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
         except Exception as err:
             logger.warning("[BOOT] Не удалось отправить уведомление в admin_chat_id=%s: %s", admin_chat_id, err)
             return
+
 
 async def _supervised_worker(
     service_name: str,
@@ -182,6 +187,7 @@ async def _supervised_worker(
                 exc_info=True,
             )
             await asyncio.sleep(restart_delay)
+
 
 def _spawn_supervised_task(
     tasks: set[asyncio.Task],
