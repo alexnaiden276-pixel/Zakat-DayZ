@@ -37,6 +37,9 @@ async def _check_shop_orders_allowed(db, nitrado_api) -> tuple[bool, str]:
     Проверяет, можно ли сейчас оформлять заказы в терминале.
     Блокирует заказы во время рестарта и до полной очистки файла заказов после рестарта.
     """
+    if nitrado_api is None:
+        return False, "⚠️ Ошибка подключения к API сервера Nitrado. Попробуйте позже."
+
     pending_cleanup = await db.get_setting("monitor_pending_xml_cleanup")
     if str(pending_cleanup or "0").strip() == "1":
         return (
@@ -216,6 +219,7 @@ async def view_shop_item(callback: CallbackQuery, db, state: FSMContext):
         photo_id=item["photo_file_id"],
     )
     await callback.answer()
+
 @router.callback_query(F.data.startswith("cart:"))
 async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
     parts = callback.data.split(":")
@@ -342,8 +346,16 @@ async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
 # ==========================================
 
 @router.callback_query(F.data.in_({"checkout:start", "checkout:manual"}))
-async def checkout_manual_start(callback: CallbackQuery, db, nitrado_api, terrain_map, state: FSMContext):
-    allowed, block_reason = await _check_shop_orders_allowed(db, nitrado_api)
+async def checkout_manual_start(
+    callback: CallbackQuery,
+    db,
+    state: FSMContext,
+    terrain_map=None,
+    nitrado_api=None,
+    nitrado=None,
+):
+    api = nitrado_api or nitrado
+    allowed, block_reason = await _check_shop_orders_allowed(db, api)
     if not allowed:
         await callback.answer(block_reason, show_alert=True)
         return
@@ -404,14 +416,22 @@ async def checkout_manual_start(callback: CallbackQuery, db, nitrado_api, terrai
 
 
 @router.message(CheckoutOrder.enter_manual_coords)
-async def checkout_manual_receive(message: Message, db, nitrado_api, terrain_map, state: FSMContext):
+async def checkout_manual_receive(
+    message: Message,
+    db,
+    state: FSMContext,
+    terrain_map=None,
+    nitrado_api=None,
+    nitrado=None,
+):
+    api = nitrado_api or nitrado
     raw = (message.text or "").strip()
     if raw.lower() == "/cancel":
         await state.set_state(None)
         await message.answer("❌ Оформление заказа отменено.")
         return
 
-    allowed, block_reason = await _check_shop_orders_allowed(db, nitrado_api)
+    allowed, block_reason = await _check_shop_orders_allowed(db, api)
     if not allowed:
         await state.set_state(None)
         await message.answer(block_reason)
@@ -496,14 +516,22 @@ async def checkout_manual_receive(message: Message, db, nitrado_api, terrain_map
 
 
 @router.callback_query(CheckoutOrder.confirm_position, F.data == "checkout:confirm")
-async def checkout_confirm_order(callback: CallbackQuery, db, nitrado_api, terrain_map, state: FSMContext):
+async def checkout_confirm_order(
+    callback: CallbackQuery,
+    db,
+    state: FSMContext,
+    terrain_map=None,
+    nitrado_api=None,
+    nitrado=None,
+):
+    api = nitrado_api or nitrado
     lock = _checkout_locks.setdefault(callback.from_user.id, asyncio.Lock())
     if lock.locked():
         await callback.answer("Заказ уже обрабатывается, подождите...", show_alert=True)
         return
 
     async with lock:
-        allowed, block_reason = await _check_shop_orders_allowed(db, nitrado_api)
+        allowed, block_reason = await _check_shop_orders_allowed(db, api)
         if not allowed:
             await state.set_state(None)
             await callback.answer(block_reason, show_alert=True)
@@ -586,7 +614,7 @@ async def checkout_confirm_order(callback: CallbackQuery, db, nitrado_api, terra
                 raise
 
         try:
-            ok_spawn = await nitrado_api.append_json_spawn_orders(
+            ok_spawn = await api.append_json_spawn_orders(
                 items=order_items,
                 x=x,
                 y_height=y_height,
@@ -642,6 +670,8 @@ async def checkout_confirm_order(callback: CallbackQuery, db, nitrado_api, terra
             kb,
         )
         await callback.answer("Заказ принят!")
+
+
 # ==========================================
 # 2. КОШЕЛЁК, ЕЖЕДНЕВНЫЙ БОНУС И ПЕРЕВОДЫ
 # ==========================================
