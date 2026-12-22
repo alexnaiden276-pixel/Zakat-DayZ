@@ -45,6 +45,8 @@ HANDLER_MODULES: tuple[str, ...] = (
     "season_admin",
     "wipe_admin",
     "ban_admin",
+    "achievements",
+    "achievements_admin",
     "summary",
     "support",
     "common",
@@ -199,13 +201,14 @@ async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
         await bot.send_message(chat_id=admin_chat_id, text=text, parse_mode="HTML")
     except Exception as err:
         logger.warning("[BOOT] Не удалось отправить уведомление в admin_chat_id=%s: %s", admin_chat_id, err)
+
+
 def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> None:
     """Регистрирует глобальный обработчик необработанных исключений в хендлерах."""
 
     @dp.error()
     async def on_dispatcher_error(event: ErrorEvent) -> bool:
         exc = event.exception
-
         # Игнорируем протухшие нажатия кнопок и повторное редактирование тем же текстом
         if isinstance(exc, TelegramBadRequest):
             err_msg = str(exc).lower()
@@ -224,8 +227,6 @@ def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> Non
             )
             await _notify_admin(bot, settings.admin_chat_id, alert_text)
         return True
-
-
 async def main() -> None:
     logger.info("Запуск Zakat DayZ Bot...")
     settings: Settings = load_settings()
