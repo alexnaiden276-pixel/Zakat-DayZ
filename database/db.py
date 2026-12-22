@@ -3,6 +3,7 @@ import contextlib
 import logging
 import os
 from datetime import timedelta, timezone
+from typing import Any
 
 import aiosqlite
 
@@ -124,8 +125,61 @@ class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin, Achi
                     DEFAULT_ACHIEVEMENTS,
                 )
 
-            await db.commit()
+            await db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS territory_presets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    x REAL NOT NULL,
+                    z REAL NOT NULL,
+                    radius REAL NOT NULL DEFAULT 150.0,
+                    enabled INTEGER NOT NULL DEFAULT 1
+                );
 
+                CREATE TABLE IF NOT EXISTS territory_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    preset_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    x REAL NOT NULL,
+                    z REAL NOT NULL,
+                    radius REAL NOT NULL DEFAULT 150.0,
+                    status TEXT NOT NULL DEFAULT 'announced',
+                    holder_group_id INTEGER,
+                    holder_group_name TEXT,
+                    holder_nick TEXT,
+                    hold_started_at TEXT,
+                    hold_required_min INTEGER NOT NULL DEFAULT 15,
+                    reward_coins INTEGER NOT NULL DEFAULT 10000,
+                    spawn_crate INTEGER NOT NULL DEFAULT 1,
+                    starts_at TEXT NOT NULL,
+                    ends_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+
+                CREATE TABLE IF NOT EXISTS territory_owner (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    group_id INTEGER,
+                    group_name TEXT,
+                    location_name TEXT,
+                    captured_at TEXT,
+                    bonus_salary_pct INTEGER NOT NULL DEFAULT 20
+                );
+                """
+            )
+            cur_tw = await db.execute("SELECT COUNT(*) AS cnt FROM territory_presets")
+            row_tw = await cur_tw.fetchone()
+            if row_tw and int(row_tw["cnt"]) == 0:
+                await db.executemany(
+                    "INSERT INTO territory_presets (name, x, z, radius, enabled) VALUES (?, ?, ?, ?, 1)",
+                    [
+                        ("Замок Зуб", 6532.0, 5598.0, 150.0),
+                        ("Радиовышка Алтарь", 8154.0, 9145.0, 150.0),
+                        ("Замок Дьявола", 6892.0, 11432.0, 150.0),
+                        ("Холм над Зеленогорском", 2435.0, 5210.0, 150.0),
+                    ],
+                )
+
+            await db.commit()
     async def _migrate_legacy_tables(self, db: aiosqlite.Connection) -> None:
         """Декларативное добавление недостающих колонок в существующие таблицы."""
         for table, columns in COLUMN_MIGRATIONS.items():
@@ -195,3 +249,144 @@ class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin, Achi
     async def set_hotzone_hours(self, hours: list[int]) -> None:
         clean = sorted({int(h) for h in hours if 0 <= int(h) <= 23}) or [19]
         await self.set_setting("hotzone_prime_hours", ",".join(str(h) for h in clean))
+
+    async def get_hotzone_days(self) -> list[int]:
+        """Возвращает дни недели (0=Пн .. 6=Вс) для запуска Опасных зон (по умолчанию Пн, Ср, Пт, Вс)."""
+        raw = await self.get_setting("hotzone_prime_days")
+        if raw is None:
+            return [0, 2, 4, 6]
+        return sorted({int(p.strip()) for p in raw.split(",") if p.strip().isdigit() and 0 <= int(p.strip()) <= 6})
+
+    async def set_hotzone_days(self, days: list[int]) -> None:
+        clean = sorted({int(d) for d in days if 0 <= int(d) <= 6})
+        await self.set_setting("hotzone_prime_days", ",".join(str(d) for d in clean))
+
+    # ==================== МЕТОДЫ БИТВЫ ЗА ТЕРРИТОРИЮ ====================
+
+    async def get_territory_config(self) -> dict[str, Any]:
+        """Возвращает все настройки Битвы за территорию с безопасными значениями по умолчанию."""
+        defaults = {
+            "tw_enabled": "1",
+            "tw_days": "1,3,5",          # Вт, Чт, Сб (чередование с Опасными зонами Пн, Ср, Пт, Вс)
+            "tw_hours": "20",            # Часы запуска по МСК через запятую
+            "tw_announce_min": "15",     # За сколько минут анонсировать и подготовить JSON-арену
+            "tw_duration_min": "60",     # Общая длительность битвы (мин.)
+            "tw_hold_min": "15",         # Непрерывное удержание флага для досрочной победы (мин.)
+            "tw_reward_coins": "10000",  # Призовой фонд монет
+            "tw_spawn_crate": "1",       # Сбрасывать ли ящик с лутом у флагштока победителю (1/0)
+            "tw_crate_items": "SeaChest:1,NailBox:2,Plastic_Explosive:2,M4A1:1",
+            "tw_min_online": "0",        # Мин. онлайн для автозапуска
+            "tw_bonus_salary_pct": "20", # Бонус к зарплате за онлайн для клана-владельца (%)
+        }
+        result: dict[str, Any] = {}
+        for k, default_val in defaults.items():
+            val = await self.get_setting(k)
+            result[k] = val if val is not None else default_val
+        return result
+
+    async def get_territory_presets(self, only_enabled: bool = False) -> list[Any]:
+        if only_enabled:
+            return await self.fetchall("SELECT * FROM territory_presets WHERE enabled = 1 ORDER BY id")
+        return await self.fetchall("SELECT * FROM territory_presets ORDER BY id")
+
+    async def get_territory_preset(self, preset_id: int) -> Any:
+        return await self.fetchone("SELECT * FROM territory_presets WHERE id = ?", (preset_id,))
+
+    async def add_territory_preset(self, name: str, x: float, z: float, radius: float = 150.0) -> None:
+        await self.execute(
+            "INSERT INTO territory_presets (name, x, z, radius, enabled) VALUES (?, ?, ?, ?, 1)",
+            (name.strip(), float(x), float(z), float(radius)),
+        )
+
+    async def toggle_territory_preset(self, preset_id: int) -> None:
+        await self.execute(
+            "UPDATE territory_presets SET enabled = CASE WHEN enabled = 1 THEN 0 ELSE 1 END WHERE id = ?",
+            (preset_id,),
+        )
+
+    async def delete_territory_preset(self, preset_id: int) -> None:
+        await self.execute("DELETE FROM territory_presets WHERE id = ?", (preset_id,))
+
+    async def get_current_territory_event(self) -> Any:
+        return await self.fetchone(
+            "SELECT * FROM territory_events WHERE status IN ('announced', 'active') ORDER BY id DESC LIMIT 1"
+        )
+
+    async def create_territory_event(
+        self,
+        preset_id: int,
+        name: str,
+        x: float,
+        z: float,
+        radius: float,
+        status: str,
+        hold_required_min: int,
+        reward_coins: int,
+        spawn_crate: int,
+        starts_at: str,
+        ends_at: str,
+    ) -> Any:
+        await self.finish_all_territory_events()
+        await self.execute(
+            """
+            INSERT INTO territory_events (
+                preset_id, name, x, z, radius, status,
+                hold_required_min, reward_coins, spawn_crate, starts_at, ends_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                preset_id, name, x, z, radius, status,
+                hold_required_min, reward_coins, spawn_crate, starts_at, ends_at,
+            ),
+        )
+        return await self.get_current_territory_event()
+
+    async def update_territory_event_status(self, event_id: int, status: str) -> None:
+        await self.execute("UPDATE territory_events SET status = ? WHERE id = ?", (status, event_id))
+
+    async def set_territory_flag_holder(
+        self,
+        event_id: int,
+        group_id: int,
+        group_name: str,
+        holder_nick: str,
+        hold_started_at: str,
+    ) -> None:
+        await self.execute(
+            """
+            UPDATE territory_events
+            SET holder_group_id = ?, holder_group_name = ?, holder_nick = ?, hold_started_at = ?
+            WHERE id = ?
+            """,
+            (group_id, group_name, holder_nick, hold_started_at, event_id),
+        )
+
+    async def finish_all_territory_events(self) -> None:
+        await self.execute(
+            "UPDATE territory_events SET status = 'finished' WHERE status IN ('announced', 'active')"
+        )
+
+    async def set_territory_owner(
+        self,
+        group_id: int,
+        group_name: str,
+        location_name: str,
+        captured_at: str,
+        bonus_salary_pct: int = 20,
+    ) -> None:
+        await self.execute(
+            """
+            INSERT INTO territory_owner (id, group_id, group_name, location_name, captured_at, bonus_salary_pct)
+            VALUES (1, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                group_id = excluded.group_id,
+                group_name = excluded.group_name,
+                location_name = excluded.location_name,
+                captured_at = excluded.captured_at,
+                bonus_salary_pct = excluded.bonus_salary_pct
+            """,
+            (group_id, group_name, location_name, captured_at, bonus_salary_pct),
+        )
+
+    async def get_territory_owner(self) -> Any:
+        return await self.fetchone("SELECT * FROM territory_owner WHERE id = 1")
