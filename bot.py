@@ -34,23 +34,23 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Все активные модули роутеров из handlers/ (common.py всегда последним как fallback)
+# Админские роутеры идут сразу после start, common.py всегда последним как fallback
 HANDLER_MODULES: tuple[str, ...] = (
     "start",
-    "economy",
-    "economy_admin",
-    "bounty",
-    "bounty_admin",
-    "groups",
-    "groups_admin",
-    "hotzone_admin",
-    "territory_admin",
+    "ban_admin",
     "raid_admin",
+    "territory_admin",
+    "hotzone_admin",
+    "economy_admin",
+    "bounty_admin",
+    "groups_admin",
     "season_admin",
     "wipe_admin",
-    "ban_admin",
-    "achievements",
     "achievements_admin",
+    "economy",
+    "bounty",
+    "groups",
+    "achievements",
     "summary",
     "support",
     "common",
