@@ -62,6 +62,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                     return uname
 
         return None
+
     async def _read_adm_via_seek(
         self,
         session: aiohttp.ClientSession,
@@ -92,7 +93,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as err:
             logger.debug("file_server/seek недоступен для %s: %s", fpath, err)
         return None
-
     async def _fetch_recent_adm_via_api(self, limit: int = 3) -> list[tuple[str, str]]:
         """
         Скачивает `limit` самых свежих .ADM файлов через Nitrado API в реальном времени.
@@ -110,7 +110,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                 return self._api_adm_cache_files[:limit]
 
             session: aiohttp.ClientSession = await self._get_session()
-            base_url: str = getattr(self, "BASE_URL", "https://api.nitrado.net")
+            base_url: str = getattr(self, "BASE_URL", "https://nitrado.net")
             service_id: str = str(getattr(self, "service_id"))
 
             ni_user = await self._resolve_nitrado_username()
@@ -118,8 +118,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
                 raise RuntimeError("Не удалось определить системное имя пользователя Nitrado (ni...)")
 
             adm_paths: list[tuple[str, str]] = []
-            # 1. Пробуем получить список из системного журнала (/gameservers/logs),
-            # так как на PS4 активный лог до рестарта виден именно там.
             logs_url = f"{base_url}/services/{service_id}/gameservers/logs"
             async with session.get(logs_url) as resp:
                 if resp.status == 200:
@@ -145,7 +143,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
                                     full_path = f"/games/{ni_user}/noftp/{clean_rel}"
                                 adm_paths.append((fname, full_path))
 
-            # 2. Если /gameservers/logs не вернул .ADM файлы, берем список из file_server/list
             if not adm_paths:
                 config_dir = f"/games/{ni_user}/noftp/dayzps/config"
                 list_url = f"{base_url}/services/{service_id}/gameservers/file_server/list"
@@ -167,7 +164,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             if not adm_paths:
                 raise RuntimeError("Nitrado API вернул пустой список .ADM лог-файлов")
 
-            # Убираем дубли и сортируем так, чтобы активный лог без даты шёл первым
             unique_map: dict[str, str] = {}
             for fname, fpath in adm_paths:
                 unique_map[fname] = fpath
@@ -175,7 +171,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             sorted_names = self._sort_adm_filenames(list(unique_map.keys()))[:limit]
             sorted_files = [(fname, unique_map[fname]) for fname in sorted_names]
 
-            # 3. Скачиваем каждый из нужных .ADM файлов (самый свежий пробуем через seek, остальные через download)
             dl_endpoint = f"{base_url}/services/{service_id}/gameservers/file_server/download"
             result_files: list[tuple[str, str]] = []
 
@@ -195,7 +190,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
                     if not token_url:
                         raise RuntimeError(f"API не вернул временную ссылку token.url для файла {fname}")
 
-                # Скачиваем сырой текст без заголовка Authorization Nitrado
                 async with session.get(token_url, headers={"Authorization": ""}) as file_resp:
                     if file_resp.status != 200:
                         raise RuntimeError(f"Ошибка скачивания контента {fname} по token.url [{file_resp.status}]")
@@ -206,6 +200,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
             self._api_adm_cache_limit = limit
             self._api_adm_cache_ts = time.monotonic()
             return result_files
+
     @staticmethod
     def _fetch_recent_adm_via_ftp_sync(
         host: str,
@@ -234,7 +229,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             return result
         finally:
             NitradoFTPMixin._close_ftp(ftp)
-
     async def _get_recent_adm_files(self, limit: int = 3, context: str = "ADM") -> list[tuple[str, str]]:
         """
         Универсальный загрузчик свежих .ADM логов:
@@ -355,6 +349,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
             if p_nick.lower() == target:
                 return full_id
         return None
+
     @staticmethod
     def _extract_online_from_texts(
         recent_files: list[tuple[str, str]],
@@ -432,6 +427,18 @@ class NitradoLogsMixin(NitradoFTPMixin):
         nicks, _ = await self.get_online_players_with_positions()
         return nicks
 
+    async def get_latest_adm_header(self, head_chars: int = 600) -> tuple[str | None, str]:
+        """
+        Возвращает (имя_свежего_ADM, первые_символы_файла) через быстрый API (с кэшем на 4 сек).
+        Позволяет мониторингу читать строку 'AdminLog started on ...' даже если имя файла
+        не меняется (например, DayZServer_PS4_x64.ADM).
+        """
+        recent_files = await self._get_recent_adm_files(limit=1, context="MONITOR_ADM")
+        if not recent_files:
+            return None, ""
+        fname, text = recent_files[0]
+        return fname, (text[:head_chars] if text else "")
+
     @staticmethod
     def _resolve_start_positions(
         ordered: list[tuple[str, str]],
@@ -444,7 +451,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
         Устойчиво к переименованию активного DayZServer_PS4_x64.ADM после рестарта!
         """
         if last_line_hash:
-            # 1. Приоритетный проход: проверяем файл с тем же именем
             if last_file_name:
                 for file_idx, (fname, text) in enumerate(ordered):
                     if fname != last_file_name:
@@ -454,20 +460,17 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         if line_hash(ln) == last_line_hash:
                             return file_idx, line_idx + 1
 
-            # 2. Резервный проход: ищем хеш во всех скачанных файлах (если файл переименовался при рестарте)
             for file_idx, (_, text) in enumerate(ordered):
                 lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
                 for line_idx, ln in enumerate(lines):
                     if line_hash(ln) == last_line_hash:
                         return file_idx, line_idx + 1
 
-        # 3. Если хеш не найден, пробуем найти файл по имени
         if last_file_name:
             for file_idx, (fname, _) in enumerate(ordered):
                 if fname == last_file_name:
                     return file_idx, 0
 
-        # 4. Если якорь полностью устарел — начинаем со свежего файла, чтобы не дублировать старую историю
         return max(0, len(ordered) - 1), 0
 
     @classmethod
@@ -555,6 +558,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
             last_line_hash,
             parse_adm_autoban_events,
         )
+
 
     @classmethod
     def _collect_salary_sessions_from_texts(
