@@ -1,9 +1,11 @@
 import asyncio
 import contextlib
+from datetime import datetime, timedelta, timezone
 import html
 import logging
-from datetime import datetime, timedelta, timezone
+import re
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
@@ -16,9 +18,13 @@ from services.wipe_scheduler import format_ts_msk, load_wipe_config
 
 logger = logging.getLogger(__name__)
 MSK = timezone(timedelta(hours=3))
+BERLIN_TZ = ZoneInfo("Europe/Berlin")
 POLL_INTERVAL_SECONDS = 60  # Опрос раз в минуту для точного перехвата рестарта
 POST_RESTART_CLEANUP_DELAY_SECONDS = 480
 DEFAULT_UPTIME_RESTART_MINUTES = 120  # Интервал аптайма (в минутах), если messages.xml недоступен
+
+ADM_FILENAME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[_-](\d{2})-(\d{2})-(\d{2})\.adm$", re.IGNORECASE)
+ADM_HEADER_RE = re.compile(r"AdminLog started on (\d{4}-\d{2}-\d{2}) at (\d{2}:\d{2}:\d{2})")
 
 STATUS_MAP = {
     "started": "🟢 Онлайн",
@@ -30,6 +36,56 @@ STATUS_MAP = {
 }
 
 
+def parse_adm_naive_dt(adm_filename: str | None, first_lines: str | None = None) -> datetime | None:
+    """
+    Извлекает наивное локальное время старта лога:
+    1) Приоритетно из первой строки внутри .ADM ('AdminLog started on YYYY-MM-DD at HH:MM:SS').
+    2) Резервно из имени файла (если в нём есть метка даты/времени).
+    """
+    if first_lines:
+        m_head = ADM_HEADER_RE.search(first_lines)
+        if m_head:
+            try:
+                return datetime.strptime(f"{m_head.group(1)} {m_head.group(2)}", "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                pass
+
+    if adm_filename:
+        m_file = ADM_FILENAME_RE.search(adm_filename.strip())
+        if m_file:
+            try:
+                dt_str = f"{m_file.group(1)} {m_file.group(2)}:{m_file.group(3)}:{m_file.group(4)}"
+                return datetime.strptime(dt_str, "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                pass
+
+    return None
+
+
+def resolve_adm_started_ts(
+    adm_naive_dt: datetime,
+    now_utc: datetime,
+    saved_offset_sec: int | None = None,
+    calibrate_now: bool = False,
+) -> tuple[float, int]:
+    """
+    Переводит наивное время старта из .ADM в Unix timestamp (UTC).
+    При живом перехвате рестарта (calibrate_now=True) автоматически калибрует часовой пояс сервера.
+    """
+    if calibrate_now:
+        raw_diff = (adm_naive_dt.replace(tzinfo=timezone.utc) - now_utc).total_seconds()
+        offset_sec = int(round(raw_diff / 1800) * 1800)
+        if -43200 <= offset_sec <= 50400:
+            tz = timezone(timedelta(seconds=offset_sec))
+            return adm_naive_dt.replace(tzinfo=tz).timestamp(), offset_sec
+
+    if saved_offset_sec is not None:
+        tz = timezone(timedelta(seconds=saved_offset_sec))
+        return adm_naive_dt.replace(tzinfo=tz).timestamp(), saved_offset_sec
+
+    berlin_dt = adm_naive_dt.replace(tzinfo=BERLIN_TZ)
+    offset_sec = int(berlin_dt.utcoffset().total_seconds())
+    return berlin_dt.timestamp(), offset_sec
 def calculate_next_restart_msk(
     started_ts: float | None,
     deadline_minutes: int,
@@ -37,7 +93,7 @@ def calculate_next_restart_msk(
 ) -> datetime | None:
     """
     Максимально простой и точный расчёт следующего рестарта по МСК:
-    берёт зафиксированный момент перехода сервера в 'started' и прибавляет длительность цикла.
+    берёт зафиксированный момент старта миссии и прибавляет длительность цикла из messages.xml.
     """
     if not started_ts or started_ts <= 0:
         return None
@@ -63,8 +119,12 @@ def format_restart_line(status_raw: str, next_restart_msk: datetime | None) -> s
 
     now_msk = datetime.now(MSK)
     delta = next_restart_msk - now_msk
-    total_minutes = int(delta.total_seconds() // 60)
-    exact_time_str = next_restart_msk.strftime("%H:%M МСК")
+    total_seconds = int(round(delta.total_seconds()))
+    total_minutes = max(0, total_seconds // 60)
+
+    # Округляем отображаемое время рестарта до ближайшей минуты (например, 14:59:55 -> 15:00)
+    rounded_restart_dt = next_restart_msk + timedelta(seconds=30)
+    exact_time_str = rounded_restart_dt.strftime("%H:%M МСК")
 
     if total_minutes <= 0:
         return f"⏳ <b>До рестарта:</b> <code>менее 1 мин.</code> (в <code>{exact_time_str}</code>)\n"
@@ -168,6 +228,8 @@ def format_season_block(season_cfg: dict | None, now_msk: datetime | None = None
         )
 
     return "\n".join(lines) + "\n"
+
+
 def format_territory_block(
     territory_owner: dict[str, Any] | None,
     territory_event: dict[str, Any] | None,
@@ -202,8 +264,6 @@ def format_territory_block(
             lines.append(f"📣 <b>Анонс битвы:</b> {ev_name} (<code>X={ex}, Z={ez}</code>) в <code>{start_hhmm} МСК</code>")
 
     return ("\n".join(lines) + "\n") if lines else ""
-
-
 def format_server_info(
     server_data: dict | None,
     next_restart_msk: datetime | None = None,
@@ -321,6 +381,8 @@ async def _process_post_restart_orders(
         raise
     except Exception as e:
         logger.error("[MONITOR] Ошибка при обработке заказов после рестарта: %s", e, exc_info=True)
+
+
 async def start_server_monitoring(
     bot: Bot,
     db: Database,
@@ -373,7 +435,6 @@ async def start_server_monitoring(
     if await db.get_setting("monitor_pending_xml_cleanup") == "1":
         logger.info("[MONITOR] Обнаружена незавершённая очистка JSON после перезапуска бота — возобновляем...")
         _schedule_xml_cleanup(tag="recovery", delay=120)
-
     try:
         while True:
             try:
@@ -400,37 +461,63 @@ async def start_server_monitoring(
                     if current_status in {"restarting", "stopping", "stopped"} and last_status == "started":
                         await db.set_setting("monitor_pending_xml_cleanup", "1")
                         logger.info(
-                            "[MONITOR] Сервер перешёл в '%s', приём новых заказов в терминале заблокирован до очистки после рестарта.",
+                            "[MONITOR] Сервер перешёл в '%s', приём новых заказов в терминале заблокирован до очистки.",
                             current_status,
                         )
 
-                    if current_status == "started" and last_status in {"restarting", "stopping", "stopped"}:
-                        server_started_ts = now_utc.timestamp()
-                        await db.set_setting("monitor_server_started_ts", str(server_started_ts))
-                        logger.info("[MONITOR] Сервер перешёл в статус 'started', таймер рестарта сброшен.")
-
                     if current_status == "started":
-                        current_adm_file = await nitrado.get_latest_adm_filename()
+                        current_adm_file, adm_head = await nitrado.get_latest_adm_header()
 
-                        if current_adm_file and current_adm_file != last_adm_file:
-                            if last_adm_file is not None:
-                                server_started_ts = now_utc.timestamp()
-                                await db.set_setting("monitor_server_started_ts", str(server_started_ts))
-                                logger.info(
-                                    "[MONITOR] Обнаружен новый лог %s (был %s) — рестарт завершён! "
-                                    "Таймер обновлён, запускаем очистку shop_spawns.json через %d сек...",
-                                    current_adm_file,
-                                    last_adm_file,
-                                    POST_RESTART_CLEANUP_DELAY_SECONDS,
+                        if current_adm_file:
+                            adm_naive = parse_adm_naive_dt(current_adm_file, adm_head)
+                            session_key = (
+                                f"{current_adm_file}|{adm_naive.isoformat()}"
+                                if adm_naive
+                                else current_adm_file
+                            )
+
+                            if session_key != last_adm_file:
+                                is_live_restart = last_adm_file is not None
+                                raw_offset = await db.get_setting("monitor_adm_tz_offset_sec")
+                                saved_offset = (
+                                    int(raw_offset)
+                                    if raw_offset and raw_offset.lstrip("-").isdigit()
+                                    else None
                                 )
-                                await db.set_setting("monitor_pending_xml_cleanup", "1")
-                                _schedule_xml_cleanup(tag="restart", delay=POST_RESTART_CLEANUP_DELAY_SECONDS)
-                            elif not server_started_ts:
-                                server_started_ts = now_utc.timestamp()
+
+                                if adm_naive:
+                                    server_started_ts, calibrated_offset = resolve_adm_started_ts(
+                                        adm_naive_dt=adm_naive,
+                                        now_utc=now_utc,
+                                        saved_offset_sec=saved_offset,
+                                        calibrate_now=is_live_restart,
+                                    )
+                                    if calibrated_offset != saved_offset:
+                                        await db.set_setting("monitor_adm_tz_offset_sec", str(calibrated_offset))
+                                else:
+                                    server_started_ts = now_utc.timestamp()
+
                                 await db.set_setting("monitor_server_started_ts", str(server_started_ts))
 
-                            last_adm_file = current_adm_file
-                            await db.set_setting("monitor_last_adm_file", last_adm_file)
+                                if is_live_restart:
+                                    logger.info(
+                                        "[MONITOR] Зафиксирован новый лог/заголовок (%s) — старт сервера: %s МСК. "
+                                        "Очистка shop_spawns.json через %d сек...",
+                                        session_key,
+                                        datetime.fromtimestamp(server_started_ts, tz=MSK).strftime("%H:%M:%S"),
+                                        POST_RESTART_CLEANUP_DELAY_SECONDS,
+                                    )
+                                    await db.set_setting("monitor_pending_xml_cleanup", "1")
+                                    _schedule_xml_cleanup(tag="restart", delay=POST_RESTART_CLEANUP_DELAY_SECONDS)
+                                else:
+                                    logger.info(
+                                        "[MONITOR] Инициализирован лог (%s) — время старта восстановлено: %s МСК.",
+                                        session_key,
+                                        datetime.fromtimestamp(server_started_ts, tz=MSK).strftime("%H:%M:%S"),
+                                    )
+
+                                last_adm_file = session_key
+                                await db.set_setting("monitor_last_adm_file", last_adm_file)
 
                     if current_status != last_status:
                         last_status = current_status
