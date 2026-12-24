@@ -40,9 +40,10 @@ class UsersMixin:
             return uid
 
     async def cache_known_player(self: "Database", full_id: str, game_nick: str) -> None:
-        if not full_id or len(full_id) < 8 or not game_nick:
+        if not full_id or len(full_id.strip()) < 8 or not game_nick or not game_nick.strip():
             return
-        short_id = full_id.strip()[-8:].lower()
+        clean_full_id = full_id.strip()
+        short_id = clean_full_id[-8:].lower()
         await self.execute(
             """
             INSERT INTO known_players (short_id, full_id, game_nick, updated_at)
@@ -52,7 +53,7 @@ class UsersMixin:
                 game_nick = excluded.game_nick,
                 updated_at = CURRENT_TIMESTAMP
             """,
-            (short_id, full_id.strip(), game_nick.strip()),
+            (short_id, clean_full_id, game_nick.strip()),
         )
 
     async def cache_known_players_batch(self: "Database", players: list[tuple[str, str]]) -> None:
@@ -60,7 +61,7 @@ class UsersMixin:
         rows_to_insert = [
             (full_id.strip()[-8:].lower(), full_id.strip(), game_nick.strip())
             for full_id, game_nick in players
-            if full_id and len(full_id) >= 8 and game_nick
+            if full_id and len(full_id.strip()) >= 8 and game_nick and game_nick.strip()
         ]
         if not rows_to_insert:
             return
@@ -77,11 +78,16 @@ class UsersMixin:
                 """,
                 rows_to_insert,
             )
+
     async def get_cached_player_by_short_id(self: "Database", short_id: str) -> tuple[str, str] | None:
-        """Возвращает (game_nick, full_id) из локального кэша БД."""
+        """Возвращает (game_nick, full_id) из локального кэша БД по последним 8 символам или полному ID."""
+        clean = short_id.strip()
+        if len(clean) < 8:
+            return None
+        target_short = clean[-8:].lower()
         row = await self.fetchone(
             "SELECT game_nick, full_id FROM known_players WHERE short_id = ?",
-            (short_id.strip().lower(),),
+            (target_short,),
         )
         return (str(row["game_nick"]), str(row["full_id"])) if row else None
 
@@ -104,8 +110,22 @@ class UsersMixin:
         )
         return str(row["game_nick"]).strip() if row else None
 
+    async def cleanup_expired_known_players(self: "Database", days: int = 14) -> int:
+        """Удаляет из кэша known_players незарегистрированных игроков старше N дней (по умолчанию 14)."""
+        async with self.transaction() as db:
+            cur = await db.execute(
+                """
+                DELETE FROM known_players
+                WHERE updated_at <= datetime('now', ?)
+                  AND LOWER(game_nick) NOT IN (SELECT LOWER(game_nick) FROM users)
+                """,
+                (f"-{int(days)} days",),
+            )
+            return cur.rowcount or 0
     async def add_pending_registration(self: "Database", telegram_id: int, short_id: str) -> None:
         """Ставит заявку игрока в очередь ожидания обновления логов."""
+        clean = short_id.strip()
+        target_short = clean[-8:].lower() if len(clean) >= 8 else clean.lower()
         await self.execute(
             """
             INSERT INTO pending_registrations (telegram_id, short_id, created_at)
@@ -114,7 +134,7 @@ class UsersMixin:
                 short_id = excluded.short_id,
                 created_at = CURRENT_TIMESTAMP
             """,
-            (telegram_id, short_id.strip().lower()),
+            (telegram_id, target_short),
         )
 
     async def get_all_pending_registrations(self: "Database") -> list[aiosqlite.Row]:
@@ -185,6 +205,7 @@ class UsersMixin:
                 (user["id"], bonus),
             )
             return True, f"✅ Вы получили ежедневный бонус: +{bonus} 🪙!"
+
     async def transfer(
         self: "Database", sender_db_id: int, target_nick: str, amount: int
     ) -> tuple[bool, str]:
@@ -219,7 +240,6 @@ class UsersMixin:
                 (sender_db_id, receiver["id"], amount),
             )
             return True, f"✅ Переведено {amount} 🪙 игроку {receiver['game_nick']}."
-
     async def adjust_user_balance(self: "Database", user_id: int, delta: int, kind: str = "admin_adjust") -> int:
         """Изменяет баланс пользователя на delta (может быть отрицательным) и возвращает новый баланс."""
         delta = int(delta)
@@ -415,4 +435,3 @@ class UsersMixin:
             "UPDATE users SET deaths = deaths + 1, killstreak = 0 WHERE game_nick = ? COLLATE NOCASE",
             (victim_nick.strip(),),
         )
-
