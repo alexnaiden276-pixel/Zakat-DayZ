@@ -138,6 +138,8 @@ def _get_hotzone_kill_mult(hotzone_service: HotzoneService | None, kill: dict) -
         except (TypeError, ValueError):
             continue
     return hz_mult
+
+
 async def _record_battle_stats(
     db: Database,
     killer_raw: str,
@@ -187,33 +189,33 @@ async def _record_battle_stats(
         except Exception:
             await conn.rollback()
             raise
-
-
 async def _process_pending_registrations(
     bot: Bot,
     db: Database,
     nitrado: NitradoAPI,
     admin_ids: set[int],
 ) -> None:
-    """Постоянно кэширует игроков из логов в БД и завершает ожидающие регистрации."""
-    recent_players = await nitrado.collect_recent_players_from_adm(limit=2)
+    """Постоянно кэширует игроков из логов в БД на 14 дней и завершает ожидающие регистрации."""
+    recent_players = await nitrado.collect_recent_players_from_adm(limit=3)
     if recent_players:
         await db.cache_known_players_batch(recent_players)
 
+    await db.cleanup_expired_known_players(days=14)
     await db.cleanup_expired_pending_registrations(hours=24)
+
     pending_rows = await db.get_all_pending_registrations()
     if not pending_rows or not recent_players:
         return
 
     by_short_id = {
-        full_id[-8:].lower(): (full_id, nick)
+        full_id.strip()[-8:].lower(): (full_id.strip(), nick.strip())
         for full_id, nick in recent_players
-        if len(full_id) >= 8
+        if full_id and len(full_id.strip()) >= 8 and nick and nick.strip()
     }
 
     for row in pending_rows:
         tg_id = int(row["telegram_id"])
-        short_id = str(row["short_id"]).strip().lower()
+        short_id = str(row["short_id"]).strip()[-8:].lower()
 
         found = by_short_id.get(short_id)
         if not found:
@@ -256,6 +258,8 @@ async def _process_pending_registrations(
                 reply_markup=main_menu(role == "admin"),
                 parse_mode="HTML",
             )
+
+
 async def start_kill_logging(
     bot: Bot,
     db: Database,
@@ -276,7 +280,8 @@ async def start_kill_logging(
     admin_ids = set(settings.admin_ids)
 
     try:
-        initial_players = await nitrado.collect_recent_players_from_adm(limit=5)
+        await db.cleanup_expired_known_players(days=14)
+        initial_players = await nitrado.collect_recent_players_from_adm(limit=10)
         if initial_players:
             await db.cache_known_players_batch(initial_players)
             logger.info("[KILL_LOG] Предварительно закешировано игроков при старте: %d", len(initial_players))
@@ -358,7 +363,6 @@ async def start_kill_logging(
                         except Exception as pve_err:
                             logger.error("[KILL_LOG] Ошибка обработки PvE-смерти в БД: %s", pve_err)
                         continue
-
                     # 2. Обработка PvP-убийства
                     weapon_raw = str(kill.get("weapon") or "").strip()
                     killer_safe = html.escape(killer_raw)
@@ -405,6 +409,7 @@ async def start_kill_logging(
                             hours=cooldown_hrs,
                         )
                         hz_mult = 1
+
                         if is_farm_abuse:
                             reward_amount = 0
                             tier_title = f"Кулдаун фарма ({cooldown_hrs} ч.)"
@@ -448,6 +453,7 @@ async def start_kill_logging(
 
                         if is_top_target and reward_amount > 0:
                             bounty_announcement = f"\n🏆 <b>ОХОТА ЗА ГОЛОВАМИ:</b> повержена {tier_title}!"
+
                         # 3. Проверяем и выплачиваем контракты на голову жертвы (Bounty)
                         block_same_clan = int(eco.get("eco_bounty_block_clan", 1)) == 1
                         bounty_res = await db.process_bounty_kill(
@@ -503,7 +509,6 @@ async def start_kill_logging(
                                 await track_achievement_metric(
                                     bot, db, settings, killer_uid, "bounties_completed", closed_cnt, mode="add"
                                 )
-
                         # 5. Авто-розыск от Синдиката за высокую серию убийств
                         auto_streak = int(eco.get("eco_bounty_auto_streak", 0))
                         auto_reward = int(eco.get("eco_bounty_auto_reward", 0))
