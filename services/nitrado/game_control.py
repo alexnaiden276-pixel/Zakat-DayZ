@@ -4,8 +4,10 @@ from io import BytesIO
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any
 
 from services.nitrado.ftp_client import NitradoFTPMixin
@@ -18,6 +20,17 @@ class NitradoControlMixin(NitradoFTPMixin):
 
     SHOP_JSON_FILENAME = "custom/shop_spawns.json"
     TERRITORY_JSON_FILENAME = "custom/territory_event.json"
+
+    # Классы кузовов автомобилей в DayZ (включая цветовые варианты и разрушенные остовы)
+    VEHICLE_BODY_PREFIXES: tuple[str, ...] = (
+        "OffroadHatchback",
+        "CivilianSedan",
+        "Hatchback_02",
+        "Sedan_02",
+        "Truck_01_Covered",
+        "Truck_01_Base",
+        "Offroad_02",
+    )
 
     backup_dir: Path
     _bans_lock: asyncio.Lock
@@ -51,7 +64,6 @@ class NitradoControlMixin(NitradoFTPMixin):
     async def get_banned_players(self) -> list[str]:
         """Алиас для совместимости с handlers/ban_admin.py."""
         return await self.get_ban_list()
-
     async def ban_player(self, identifier: str) -> bool:
         """Добавляет 44-символьный Bohemia/PSN ID (или ник) игрока в бан-лист Nitrado (general.bans)."""
         clean_id = identifier.strip()
@@ -82,6 +94,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             if ok:
                 await asyncio.sleep(0.5)
             return ok
+
     async def unban_player(self, identifier: str, db: Any = None) -> bool:
         """Удаляет ник и/или 44-символьный Bohemia/PSN ID игрока из бан-листа Nitrado (general.bans)."""
         clean_id = identifier.strip()
@@ -117,7 +130,6 @@ class NitradoControlMixin(NitradoFTPMixin):
             if ok:
                 await asyncio.sleep(0.5)
             return ok
-
     # ==================== УПРАВЛЕНИЕ JSON-СПАВНАМИ МАГАЗИНА ====================
 
     @staticmethod
@@ -195,6 +207,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             return True
         finally:
             NitradoFTPMixin._close_ftp(ftp)
+
     async def append_json_spawn_orders(
         self,
         items: list[dict[str, Any]],
@@ -259,7 +272,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при очистке %s: %s", self.SHOP_JSON_FILENAME, e)
             return False
-
     # ==================== АРЕНА БИТВЫ ЗА ТЕРРИТОРИЮ (JSON) ====================
 
     @staticmethod
@@ -484,164 +496,260 @@ class NitradoControlMixin(NitradoFTPMixin):
             logger.error("Ошибка при обновлении cfggameplay.json: %s", e)
             return False
 
-    # ==================== УПРАВЛЕНИЕ ВАЙПАМИ (ПОЛНЫЙ И АВТО) ====================
+    # ==================== УПРАВЛЕНИЕ ВАЙПАМИ (КОНСОЛЬНЫЙ DAYZ PS4/PS5) ====================
+
+    def _get_types_backup_path(self) -> Path:
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        return self.backup_dir / f"types_backup_{self.service_id}.xml"
+
+    def _save_backup_to_disk_sync(self, xml_content: str) -> None:
+        path = self._get_types_backup_path()
+        fd, tmp_path = tempfile.mkstemp(dir=str(self.backup_dir), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(xml_content)
+            os.replace(tmp_path, path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+
+    def _load_backup_from_disk_sync(self) -> str | None:
+        path = self._get_types_backup_path()
+        if path.exists():
+            return path.read_text(encoding="utf-8")
+        return None
+
+    def _remove_backup_from_disk_sync(self) -> None:
+        path = self._get_types_backup_path()
+        if path.exists():
+            try:
+                path.unlink()
+            except Exception as err:
+                logger.warning("Не удалось удалить временный бэкап %s: %s", path, err)
 
     @staticmethod
-    def _resolve_events_xml_path(ftp: FTP, mission_dir: str) -> str:
-        """Возвращает путь к events.xml внутри активной миссии (db/events.xml или events.xml)."""
+    def _resolve_db_xml_path(ftp: FTP, mission_dir: str, filename: str) -> str:
+        """Возвращает путь к XML-файлу экономики (db/<filename> или <filename>)."""
         for sub in ("db", ""):
             candidate_dir = f"{mission_dir}/{sub}".rstrip("/")
             try:
                 ftp.cwd("/")
                 ftp.cwd(candidate_dir)
                 files = {f.rstrip("/").split("/")[-1].lower() for f in ftp.nlst()}
-                if "events.xml" in files:
-                    return f"{candidate_dir}/events.xml"
+                if filename.lower() in files:
+                    return f"{candidate_dir}/{filename}"
             except error_perm:
                 continue
-        return f"{mission_dir}/db/events.xml"
+        return f"{mission_dir}/db/{filename}"
 
     @staticmethod
-    def _wipe_storage_via_ftp_sync(
+    def _resolve_events_xml_path(ftp: FTP, mission_dir: str) -> str:
+        return NitradoControlMixin._resolve_db_xml_path(ftp, mission_dir, "events.xml")
+    @staticmethod
+    def _set_vehicles_lifetime_sync(
         host: str,
         port: int,
         username: str,
         password: str,
-    ) -> tuple[bool, str]:
-        """Удаляет файлы базы данных и хранилища миссии DayZ (storage_1) для полного вайпа."""
+        expire_mode: bool,
+        backup_xml: str | None = None,
+    ) -> tuple[bool, str | None, int]:
+        """
+        В expire_mode=True выставляет <lifetime>3</lifetime> у всех кузовов авто в db/types.xml.
+        В expire_mode=False восстанавливает исходный types.xml из backup_xml.
+        """
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=15)
         try:
             mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
             if not mission_dir:
-                return False, "Не найдена папка миссии на FTP Nitrado."
+                return False, None, 0
 
-            storage_dir = f"{mission_dir}/storage_1"
-            try:
-                ftp.cwd("/")
-                ftp.cwd(storage_dir)
-            except error_perm:
-                return False, f"Папка хранилища {storage_dir} не найдена."
+            types_path = NitradoControlMixin._resolve_db_xml_path(ftp, mission_dir, "types.xml")
+            if not expire_mode and backup_xml:
+                NitradoFTPMixin._atomic_ftp_write(ftp, types_path, backup_xml.encode("utf-8"))
+                return True, None, 0
 
-            def _clean_dir_recursive(path: str) -> int:
-                deleted = 0
-                ftp.cwd("/")
-                ftp.cwd(path)
-                entries = ftp.nlst()
-                for entry in entries:
-                    clean_entry = entry.rstrip("/").split("/")[-1]
-                    if clean_entry in (".", "..", ""):
-                        continue
-                    full_path = f"{path}/{clean_entry}"
-                    try:
-                        ftp.delete(full_path)
-                        deleted += 1
-                    except error_perm:
-                        deleted += _clean_dir_recursive(full_path)
-                        try:
-                            ftp.cwd("/")
-                            ftp.cwd(path)
-                            ftp.rmd(full_path)
-                        except error_perm:
-                            pass
-                return deleted
+            buf = BytesIO()
+            ftp.retrbinary(f"RETR {types_path}", buf.write)
+            original_xml = buf.getvalue().decode("utf-8", errors="ignore")
 
-            removed_files = _clean_dir_recursive(storage_dir)
-            logger.info("Полный вайп: очищено %d файлов в %s", removed_files, storage_dir)
-            return True, f"Очищено файлов сохранения: {removed_files}."
+            prefixes_pattern = "|".join(re.escape(p) for p in NitradoControlMixin.VEHICLE_BODY_PREFIXES)
+            type_block_re = re.compile(
+                rf'<type\s+name="(?:{prefixes_pattern})[^"]*"\s*>.*?</type>',
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+
+            changed = 0
+
+            def _expire_vehicle_type(m: re.Match) -> str:
+                nonlocal changed
+                block = m.group(0)
+                if "<lifetime>" in block:
+                    new_block = re.sub(r"<lifetime>\d+</lifetime>", "<lifetime>3</lifetime>", block, count=1)
+                else:
+                    new_block = block.replace("</type>", "    <lifetime>3</lifetime>\n</type>", 1)
+                changed += 1
+                return new_block
+
+            modified_xml = type_block_re.sub(_expire_vehicle_type, original_xml)
+            if changed == 0:
+                return False, None, 0
+
+            NitradoFTPMixin._atomic_ftp_write(ftp, types_path, modified_xml.encode("utf-8"))
+            return True, original_xml, changed
         finally:
             NitradoFTPMixin._close_ftp(ftp)
 
-    @staticmethod
-    def _wipe_cars_storage_sync(
-        host: str,
-        port: int,
-        username: str,
-        password: str,
-    ) -> tuple[bool, str]:
-        """Удаляет только файлы хранения транспорта (vehicles.*) из storage_1/data на остановленном сервере."""
-        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=15)
-        try:
-            mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
-            if not mission_dir:
-                return False, "Не найдена папка миссии на FTP Nitrado."
-
-            data_dir = f"{mission_dir}/storage_1/data"
-            try:
-                ftp.cwd("/")
-                ftp.cwd(data_dir)
-            except error_perm:
-                return False, f"Папка данных хранилища {data_dir} не найдена."
-
-            deleted_files: list[str] = []
-            for entry in ftp.nlst():
-                clean_name = entry.rstrip("/").split("/")[-1]
-                lower_name = clean_name.lower()
-                if lower_name == "vehicles.bin" or lower_name.startswith("vehicles."):
-                    try:
-                        ftp.delete(f"{data_dir}/{clean_name}")
-                        deleted_files.append(clean_name)
-                    except error_perm as err:
-                        logger.warning("[WIPE] Не удалось удалить %s/%s: %s", data_dir, clean_name, err)
-
-            if not deleted_files:
-                logger.warning("[WIPE] Файлы vehicles.* не найдены в %s (возможно, уже очищены).", data_dir)
-                return True, "Файлы транспорта уже отсутствовали — при запуске заспавнятся новые авто."
-
-            logger.info("[WIPE] Вайп авто: удалены файлы %s из %s", deleted_files, data_dir)
-            return True, f"Удалены файлы транспорта: {', '.join(deleted_files)}."
-        finally:
-            NitradoFTPMixin._close_ftp(ftp)
-
-    async def restore_pending_events_backup(self) -> bool:
-        """Безопасная заглушка для обратной совместимости (вайп авто больше не трогает events.xml)."""
-        return False
-
-    async def _wait_until_stopped(self, max_wait: int = 90) -> bool:
-        """Ожидает перехода сервера в статус stopped перед очисткой файлов сохранения."""
+    async def _wait_for_status(self, target_statuses: tuple[str, ...], max_wait: int = 120) -> bool:
+        """Ожидает перехода сервера Nitrado в один из целевых статусов."""
         elapsed = 0
+        targets = {s.lower() for s in target_statuses}
         while elapsed < max_wait:
             await asyncio.sleep(5)
             elapsed += 5
             gs = await self.get_server_status()
-            if gs and str(gs.get("status", "")).lower() == "stopped":
+            if gs and str(gs.get("status", "")).lower() in targets:
                 return True
         return False
 
-    async def wipe_server(self, wipe_type: str = "full") -> tuple[bool, str]:
-        """Выполняет полный вайп ('full') или вайп автомобилей ('cars') на остановленном сервере."""
-        is_cars_only = wipe_type == "cars"
-        label = "вайпом автомобилей" if is_cars_only else "полным вайпом"
+    async def restore_pending_events_backup(self) -> bool:
+        """
+        Проверяет при старте бота, не остался ли незавершённый бэкап types.xml после вайпа авто.
+        Если бэкап найден на диске, останавливает сервер, возвращает types.xml и запускает сервер.
+        """
+        backup_xml = await asyncio.to_thread(self._load_backup_from_disk_sync)
+        if not backup_xml:
+            return False
 
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            logger.error("Найден незавершённый бэкап types.xml, но не удалось получить FTP-реквизиты")
+            return False
+
+        try:
+            await self.stop_server()
+            await self._wait_for_status(("stopped",), max_wait=90)
+            await asyncio.sleep(5)
+            async with self._xml_lock, self._ftp_semaphore:
+                ok_restore, _, _ = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._set_vehicles_lifetime_sync, *creds, False, backup_xml
+                    ),
+                    timeout=15.0,
+                )
+            if ok_restore:
+                await asyncio.to_thread(self._remove_backup_from_disk_sync)
+                await self.start_server()
+                logger.info("Незавершённый бэкап types.xml успешно восстановлен после перезапуска бота")
+                return True
+        except Exception as e:
+            logger.error("Ошибка при восстановлении бэкапа types.xml при старте: %s", e)
+        return False
+
+    async def _wipe_cars_console_types_xml(self) -> tuple[bool, str]:
+        """
+        Консольный вайп автомобилей (DayZ PS4/PS5):
+        1. Останавливает сервер и ставит <lifetime>3</lifetime> кузовам авто в db/types.xml.
+        2. Запускает сервер и ждёт прогрузки экономики, чтобы движок удалил все старые машины.
+        3. Останавливает сервер, возвращает исходный types.xml и запускает сервер для нового спавна.
+        """
         if not await self.stop_server():
-            return False, f"Не удалось остановить сервер перед {label}."
+            return False, "Не удалось остановить сервер перед вайпом автомобилей."
 
-        is_stopped = await self._wait_until_stopped(max_wait=90)
-        if not is_stopped:
-            logger.error("Сервер не перешёл в статус stopped за 90 секунд; вайп (%s) отменён.", wipe_type)
-            return False, "Сервер не успел остановиться за 90 секунд. Вайп отменён во избежание повреждения базы."
+        if not await self._wait_for_status(("stopped",), max_wait=90):
+            return False, "Сервер не остановился за 90 секунд. Вайп авто отменён."
 
         await asyncio.sleep(5)
 
         creds = await self._get_ftp_credentials()
         if not creds:
             await self.start_server()
-            return False, "Не удалось получить FTP-реквизиты Nitrado после остановки сервера."
+            return False, "Не удалось получить FTP-реквизиты Nitrado."
 
-        try:
-            worker = self._wipe_cars_storage_sync if is_cars_only else self._wipe_storage_via_ftp_sync
-            async with self._xml_lock, self._ftp_semaphore:
-                ok_clean, msg = await asyncio.to_thread(worker, *creds)
-        except Exception as e:
-            logger.error("Ошибка очистки хранилища при вайпе (%s): %s", wipe_type, e, exc_info=True)
+        async with self._xml_lock:
+            async with self._ftp_semaphore:
+                ok_expire, backup_xml, updated_cnt = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._set_vehicles_lifetime_sync, *creds, True, None
+                    ),
+                    timeout=15.0,
+                )
+            if not ok_expire or not backup_xml:
+                await self.start_server()
+                return False, "Не удалось обновить lifetime кузовов авто в db/types.xml."
+
+            await asyncio.to_thread(self._save_backup_to_disk_sync, backup_xml)
+
+            if not await self.start_server():
+                async with self._ftp_semaphore:
+                    ok_rb, _, _ = await asyncio.wait_for(
+                        asyncio.to_thread(self._set_vehicles_lifetime_sync, *creds, False, backup_xml),
+                        timeout=15.0,
+                    )
+                if ok_rb:
+                    await asyncio.to_thread(self._remove_backup_from_disk_sync)
+                return False, "Не удалось запустить сервер после изменения types.xml."
+
+        # Ждём выхода сервера в онлайн и даём Central Economy 60 секунд на очистку всех старых машин
+        started_ok = await self._wait_for_status(("started",), max_wait=240)
+        await asyncio.sleep(60 if started_ok else 120)
+
+        # Останавливаем сервер, возвращаем штатный types.xml и запускаем финально
+        await self.stop_server()
+        await self._wait_for_status(("stopped",), max_wait=90)
+        await asyncio.sleep(5)
+
+        creds_after = await self._get_ftp_credentials() or creds
+        async with self._xml_lock, self._ftp_semaphore:
+            ok_restore, _, _ = await asyncio.wait_for(
+                asyncio.to_thread(
+                    self._set_vehicles_lifetime_sync, *creds_after, False, backup_xml
+                ),
+                timeout=15.0,
+            )
+        if not ok_restore:
             await self.start_server()
-            return False, f"Ошибка при очистке файлов сохранения: {e}"
+            return False, "Старые авто очищены, но не удалось вернуть исходный types.xml (бэкап сохранён на диске)!"
+
+        await asyncio.to_thread(self._remove_backup_from_disk_sync)
+        await self.start_server()
+        return True, (
+            f"Обнулён lifetime для {updated_cnt} классов транспорта в types.xml, "
+            "старые машины удалены, штатный конфиг восстановлен. Сервер запускается."
+        )
+
+    async def wipe_server(self, wipe_type: str = "full") -> tuple[bool, str]:
+        """Выполняет полный вайп ('full') или вайп автомобилей ('cars') для консольного сервера Nitrado."""
+        if wipe_type == "cars":
+            try:
+                return await self._wipe_cars_console_types_xml()
+            except Exception as e:
+                logger.error("Ошибка при консольном вайпе авто: %s", e, exc_info=True)
+                return False, f"Ошибка при вайпе транспорта: {e}"
+
+        # Полный вайп консольного сервера через Nitrado Wipe/Reset API
+        if not await self.stop_server():
+            return False, "Не удалось остановить сервер перед полным вайпом."
+
+        if not await self._wait_for_status(("stopped",), max_wait=90):
+            return False, "Сервер не успел остановиться за 90 секунд. Полный вайп отменён."
+
+        await asyncio.sleep(5)
+        req_fn = getattr(self, "_request", None)
+        if callable(req_fn):
+            ok_wipe, _ = await req_fn(
+                "POST",
+                "gameservers/games/wipe",
+                action_label="полный вайп консольного сервера",
+            )
+            if ok_wipe:
+                await asyncio.sleep(5)
+                await self.start_server()
+                return True, "Полный вайп миссии и персонажей выполнен через Nitrado API. Сервер запускается."
 
         await self.start_server()
-        if not ok_clean:
-            return False, msg
-
-        done_title = "Вайп автомобилей завершён" if is_cars_only else "Полный вайп завершён"
-        return True, f"{done_title}. {msg} Сервер запускается."
+        return False, "Nitrado API отклонил запрос полного вайпа (проверьте права токена или выполните в панели Nitrado)."
 
     # ==================== УПРАВЛЕНИЕ СЕЗОНАМИ И ПОГОДОЙ ====================
 
@@ -724,7 +832,6 @@ class NitradoControlMixin(NitradoFTPMixin):
             f'    <storm density="{storm_density}" threshold="0.88" timeout="60"/>\n'
             "</weather>\n"
         )
-
     @staticmethod
     def _update_gameplay_cfg_in_ftp(ftp: FTP, temp_c: int, night_darkness: int) -> bool:
         """Обновляет температуру (все 12 месяцев) и lightingConfig в cfggameplay.json (DayZ 1.30)."""
@@ -758,6 +865,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         updated_json = json.dumps(data, ensure_ascii=False, indent=4)
         NitradoFTPMixin._atomic_ftp_write(ftp, "cfggameplay.json", updated_json.encode("utf-8"))
         return True
+
     @staticmethod
     def _apply_season_ftp_sync(
         host: str,
