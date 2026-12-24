@@ -31,6 +31,8 @@ class NitradoLogsMixin(NitradoFTPMixin):
     Резервный источник (fallback) — FTP при любых сбоях API.
     """
 
+    _GENERIC_PLAYER_ID_RE = re.compile(r'Player\s+"(?P<nick>[^"]+)"\s*\(id=(?P<id>[^)\s]+)')
+
     _api_adm_cache_ts: float = 0.0
     _api_adm_cache_limit: int = 0
     _api_adm_cache_files: list[tuple[str, str]] = []
@@ -229,6 +231,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
             return result
         finally:
             NitradoFTPMixin._close_ftp(ftp)
+
     async def _get_recent_adm_files(self, limit: int = 3, context: str = "ADM") -> list[tuple[str, str]]:
         """
         Универсальный загрузчик свежих .ADM логов:
@@ -263,10 +266,9 @@ class NitradoLogsMixin(NitradoFTPMixin):
         except Exception as ftp_err:
             logger.error("[%s] Критическая ошибка резервного чтения логов через FTP: %s", context, ftp_err)
             return []
-
-    @staticmethod
-    def _extract_players_from_texts(recent_files: list[tuple[str, str]]) -> dict[str, str]:
-        """Возвращает {nick: full_id} из переданного списка .ADM файлов."""
+    @classmethod
+    def _extract_players_from_texts(cls, recent_files: list[tuple[str, str]]) -> dict[str, str]:
+        """Возвращает {nick: full_id} из переданного списка .ADM файлов (по всем типам событий)."""
         found: dict[str, str] = {}
         for _, text in recent_files:
             for line in reversed(text.splitlines()):
@@ -282,6 +284,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         found[nick] = pid
                     continue
 
+                matched_connect = False
                 for pattern in CONNECT_PATTERNS:
                     m = pattern.search(line)
                     if m:
@@ -289,7 +292,16 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         pid = (m.group("id") or "").strip()
                         if nick and pid and len(pid) >= 8 and nick not in found:
                             found[nick] = pid
+                        matched_connect = True
                         break
+                if matched_connect:
+                    continue
+
+                for gm in cls._GENERIC_PLAYER_ID_RE.finditer(line):
+                    nick = gm.group("nick").strip()
+                    pid = gm.group("id").strip()
+                    if nick and pid and len(pid) >= 8 and nick not in found:
+                        found[nick] = pid
         return found
 
     async def get_recent_players_from_logs(self, limit: int = 3) -> dict[str, str]:
@@ -299,8 +311,14 @@ class NitradoLogsMixin(NitradoFTPMixin):
             return {}
         return self._extract_players_from_texts(recent_files)
 
-    @staticmethod
+    async def collect_recent_players_from_adm(self, limit: int = 3) -> list[tuple[str, str]]:
+        """Возвращает [(full_id, game_nick), ...] из свежих .ADM логов для db.cache_known_players_batch."""
+        players_map = await self.get_recent_players_from_logs(limit=limit)
+        return [(full_id, game_nick) for game_nick, full_id in players_map.items()]
+
+    @classmethod
     def _find_player_by_short_id_in_texts(
+        cls,
         recent_files: list[tuple[str, str]],
         short_id: str,
     ) -> tuple[str, str] | None:
@@ -326,6 +344,11 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         pid = (m.group("id") or "").strip()
                         if pid.lower().endswith(target):
                             return m.group("nick").strip(), pid
+
+                for gm in cls._GENERIC_PLAYER_ID_RE.finditer(line):
+                    pid = gm.group("id").strip()
+                    if pid.lower().endswith(target):
+                        return gm.group("nick").strip(), pid
         return None
 
     async def find_player_by_short_id_in_logs(self, short_id: str) -> tuple[str, str] | None:
@@ -334,17 +357,21 @@ class NitradoLogsMixin(NitradoFTPMixin):
         if len(target) < 4:
             return None
 
-        recent_files = await self._get_recent_adm_files(limit=3, context="REG_LOOKUP")
+        recent_files = await self._get_recent_adm_files(limit=5, context="REG_LOOKUP")
         if not recent_files:
             return None
         return self._find_player_by_short_id_in_texts(recent_files, target)
+
+    async def find_player_by_short_id(self, short_id: str) -> tuple[str, str] | None:
+        """Алиас для совместимости с handlers/start.py."""
+        return await self.find_player_by_short_id_in_logs(short_id)
 
     async def find_player_id_in_logs(self, nick: str) -> str | None:
         target = nick.strip().lower()
         if not target:
             return None
 
-        players = await self.get_recent_players_from_logs(limit=3)
+        players = await self.get_recent_players_from_logs(limit=5)
         for p_nick, full_id in players.items():
             if p_nick.lower() == target:
                 return full_id
@@ -426,6 +453,13 @@ class NitradoLogsMixin(NitradoFTPMixin):
     async def get_online_players_from_logs(self) -> list[str]:
         nicks, _ = await self.get_online_players_with_positions()
         return nicks
+
+    async def get_latest_adm_filename(self) -> str | None:
+        """Возвращает имя самого свежего .ADM лог-файла (для отслеживания рестарта в monitoring.py)."""
+        recent_files = await self._get_recent_adm_files(limit=1, context="MONITOR_ADM")
+        if not recent_files:
+            return None
+        return recent_files[0][0]
 
     async def get_latest_adm_header(self, head_chars: int = 600) -> tuple[str | None, str]:
         """
@@ -542,6 +576,17 @@ class NitradoLogsMixin(NitradoFTPMixin):
             parse_adm_kills_and_deaths,
         )
 
+    async def get_new_kills(
+        self,
+        last_file_name: str | None = None,
+        last_line_hash: str | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None, str | None]:
+        """Алиас для совместимости с services/kill_logging.py."""
+        return await self.get_new_kills_and_deaths(
+            last_file_name=last_file_name,
+            last_line_hash=last_line_hash,
+        )
+
     async def get_new_autoban_events(
         self,
         last_file_name: str | None = None,
@@ -558,7 +603,6 @@ class NitradoLogsMixin(NitradoFTPMixin):
             last_line_hash,
             parse_adm_autoban_events,
         )
-
 
     @classmethod
     def _collect_salary_sessions_from_texts(
@@ -650,6 +694,7 @@ class NitradoLogsMixin(NitradoFTPMixin):
                         display_nick[key] = nick
                         active_players[key] = (nick, sec_prev)
                         break
+
 
             # 2. Обрабатываем новые строки и суммируем секунды по тикам лога
             for ln in lines[begin_line:]:
@@ -776,26 +821,3 @@ class NitradoLogsMixin(NitradoFTPMixin):
             last_file,
             last_hash,
         )
-
-    async def get_new_kills(
-        self,
-        last_file_name: str | None = None,
-        last_line_hash: str | None = None,
-    ) -> tuple[list[dict[str, Any]], str | None, str | None]:
-        """Алиас для совместимости с services/kill_logging.py."""
-        return await self.get_new_kills_and_deaths(
-            last_file_name=last_file_name,
-            last_line_hash=last_line_hash,
-        )
-
-    async def get_latest_adm_filename(self) -> str | None:
-        """Возвращает имя самого свежего .ADM лог-файла (для отслеживания рестарта в monitoring.py)."""
-        recent_files = await self._get_recent_adm_files(limit=1, context="MONITOR_ADM")
-        if not recent_files:
-            return None
-        return recent_files[0][0]
-
-    async def collect_recent_players_from_adm(self, limit: int = 2) -> list[tuple[str, str]]:
-        """Возвращает [(full_id, game_nick), ...] из свежих .ADM логов для db.cache_known_players_batch."""
-        players_map = await self.get_recent_players_from_logs(limit=limit)
-        return [(full_id, game_nick) for game_nick, full_id in players_map.items()]
