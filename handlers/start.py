@@ -81,18 +81,18 @@ async def start(message: Message, state: FSMContext, db, settings):
     await state.set_state(Registration.waiting_for_data)
     await message.answer(
         "👋 <b>Добро пожаловать!</b>\n\n"
-        "Для привязки аккаунта выполните следующие шаги:\n"
-        "1. Зайдите на наш сервер DayZ и <b>сделайте любую эмоцию персонажем</b> "
-        "(чтобы сервер сразу записал вас в лог).\n"
-        "2. Отправьте сюда <b>последние 8 символов вашего ID</b> (или полный ID) из игры "
-        "(ваш игровой ник определится автоматически).\n\n"
+        "Чтобы привязать игровой аккаунт к боту:\n"
+        "1. Отправьте сюда <b>последние 8 символов вашего ID</b> или <b>полный ID</b> из меню DayZ "
+        "(игровой ник определится автоматически).\n"
+        "2. Если вы заходили на сервер за последние 14 дней — регистрация пройдёт <b>мгновенно</b>.\n"
+        "3. Если вы зашли впервые только что — выгрузка логов сервера занимает <b>5–20 минут</b>: "
+        "просто отправьте ID сейчас, а бот сам завершит привязку и уведомит вас, как только лог обновится.\n\n"
         "Пример отправки:\n<code>e5f6g7h=</code>",
         parse_mode="HTML",
     )
 
 
 # --- ОБРАБОТЧИКИ КНОПОК ГЛАВНОГО МЕНЮ ---
-
 
 @router.message(F.text == MenuBtn.TERMINAL)
 async def process_terminal(message: Message, db, state: FSMContext):
@@ -141,7 +141,6 @@ async def process_rules(message: Message, settings, state: FSMContext):
     await state.set_state(None)
     await rules(get_fake_callback(message, "rules"), settings)
 # --- АДМИН-ПАНЕЛЬ И АДМИН-КНОПКИ ---
-
 
 @router.message(F.text == MenuBtn.ADMIN_PANEL)
 async def process_admin_panel(message: Message, db, settings, state: FSMContext):
@@ -209,7 +208,6 @@ async def process_admin_clans(message: Message, db, settings, state: FSMContext)
 
 
 # --- ЛОГИКА ВЕРИФИКАЦИИ И РЕГИСТРАЦИИ ---
-
 
 async def _process_verification(
     tg_id: int,
@@ -321,19 +319,18 @@ async def register_player(message: Message, state: FSMContext, db, nitrado_api, 
     reason_line = (
         "⚠️ Сервер логов Nitrado временно не ответил, но "
         if status == "api_error"
-        else f"⏳ Игрок с ID <code>{safe_short_id}</code> пока не появился в базе и выгруженных логах.\n\n"
-             "💡 <b>Совет:</b> если вы уже на сервере — <b>сделайте любую эмоцию персонажем</b>, "
-             "это заставит сервер DayZ сбросить свежие данные в лог через 15–20 секунд.\n\n"
+        else f"⏳ Игрок с ID <code>{safe_short_id}</code> пока не попал в выгруженные логи сервера.\n\n"
+             "🕒 Если вы зашли на сервер впервые только что — Nitrado обновляет файл логов "
+             "с задержкой <b>5–20 минут</b>.\n\n"
     )
 
     await status_msg.edit_text(
         f"{reason_line}"
-        "Ваша заявка <b>поставлена в очередь</b>: вводить код заново не нужно — бот "
+        "Ваша заявка <b>поставлена в очередь</b>: вводить ID заново не нужно — бот "
         "<b>автоматически</b> завершит регистрацию и пришлёт меню, как только лог обновится.",
         reply_markup=_pending_reg_keyboard(user_short_id),
         parse_mode="HTML",
     )
-
 @router.callback_query(F.data.startswith("reg_recheck:"))
 async def recheck_registration(callback: CallbackQuery, state: FSMContext, db, nitrado_api, settings):
     # 1. Проверяем, не успел ли фоновый парсер уже завершить регистрацию
@@ -398,7 +395,7 @@ async def recheck_registration(callback: CallbackQuery, state: FSMContext, db, n
         return
 
     await callback.answer(
-        "Пока пусто — Nitrado еще не обновил лог. Сделайте эмоцию в игре, бот уведомит вас сам!",
+        "Пока пусто — Nitrado обновляет лог с задержкой 5–20 минут. Как только данные появятся, бот зарегистрирует вас сам!",
         show_alert=True,
     )
 
