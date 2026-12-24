@@ -84,12 +84,15 @@ async def start(message: Message, state: FSMContext, db, settings):
         "Для привязки аккаунта выполните следующие шаги:\n"
         "1. Зайдите на наш сервер DayZ и <b>сделайте любую эмоцию персонажем</b> "
         "(чтобы сервер сразу записал вас в лог).\n"
-        "2. Отправьте сюда <b>последние 8 символов вашего ID</b> из игры "
+        "2. Отправьте сюда <b>последние 8 символов вашего ID</b> (или полный ID) из игры "
         "(ваш игровой ник определится автоматически).\n\n"
         "Пример отправки:\n<code>e5f6g7h=</code>",
         parse_mode="HTML",
     )
+
+
 # --- ОБРАБОТЧИКИ КНОПОК ГЛАВНОГО МЕНЮ ---
+
 
 @router.message(F.text == MenuBtn.TERMINAL)
 async def process_terminal(message: Message, db, state: FSMContext):
@@ -137,9 +140,8 @@ async def process_profile(message: Message, db, state: FSMContext):
 async def process_rules(message: Message, settings, state: FSMContext):
     await state.set_state(None)
     await rules(get_fake_callback(message, "rules"), settings)
-
-
 # --- АДМИН-ПАНЕЛЬ И АДМИН-КНОПКИ ---
+
 
 @router.message(F.text == MenuBtn.ADMIN_PANEL)
 async def process_admin_panel(message: Message, db, settings, state: FSMContext):
@@ -204,7 +206,10 @@ async def process_admin_clans(message: Message, db, settings, state: FSMContext)
     except Exception:
         log.exception("Ошибка при открытии меню 'Управление группировками и флагами'")
         await message.answer("⚠️ Ошибка при открытии меню кланов. Подробности записаны в консоль бота.")
+
+
 # --- ЛОГИКА ВЕРИФИКАЦИИ И РЕГИСТРАЦИИ ---
+
 
 async def _process_verification(
     tg_id: int,
@@ -214,7 +219,7 @@ async def _process_verification(
     settings,
 ) -> tuple[str, str | None]:
     """
-    Проверяет игрока в локальном кэше БД и через Nitrado API.
+    Проверяет игрока в локальном 14-дневном кэше БД и через Nitrado API.
     Возвращает кортеж (status, nick):
       - ("ok", nick) — успешно зарегистрирован
       - ("not_found", None) — пока нет в выгруженных логах
@@ -222,13 +227,18 @@ async def _process_verification(
       - ("api_error", None) — временный сбой связи с Nitrado
       - ("db_error", None) — ошибка записи в БД
     """
-    # 1. Ищем в локальном кэше БД (если фоновый парсер уже видел игрока)
-    result = await db.get_cached_player_by_short_id(user_short_id)
+    clean_short_id = user_short_id.strip()[-8:].lower()
 
-    # 2. Если в кэше нет — запрашиваем свежие логи через Nitrado API
+    # 1. Мгновенный поиск в локальном кэше БД (игроки за последние 14 дней)
+    result = await db.get_cached_player_by_short_id(clean_short_id)
+
+    # 2. Если в кэше нет — запрашиваем свежие логи через Nitrado API и кэшируем результат
     if not result:
         try:
-            result = await nitrado_api.find_player_by_short_id(user_short_id)
+            lookup_fn = getattr(nitrado_api, "find_player_by_short_id", None) or getattr(
+                nitrado_api, "find_player_by_short_id_in_logs"
+            )
+            result = await lookup_fn(clean_short_id)
         except Exception:
             log.exception("Ошибка при запросе к API Nitrado")
             return "api_error", None
@@ -258,18 +268,19 @@ async def _process_verification(
 
 @router.message(Registration.waiting_for_data)
 async def register_player(message: Message, state: FSMContext, db, nitrado_api, settings):
-    user_short_id = (message.text or "").strip().lower()
+    raw_id = (message.text or "").strip()
 
-    if " " in user_short_id or len(user_short_id) != 8:
+    if not raw_id or " " in raw_id or len(raw_id) < 8 or len(raw_id) > 64:
         await message.answer(
             "❌ Неверный формат.\n"
-            "Отправьте только <b>последние 8 символов</b> вашего игрового ID (без ника и пробелов).",
+            "Отправьте <b>последние 8 символов</b> (или полный ID) из игры без ника и пробелов.",
             parse_mode="HTML",
         )
         return
 
+    user_short_id = raw_id[-8:].lower()
     safe_short_id = html.escape(user_short_id)
-    status_msg = await message.answer("⏳ Проверяем свежие логи сервера Nitrado...")
+    status_msg = await message.answer("⏳ Проверяем базу игроков и свежие логи сервера...")
 
     status, nick = await _process_verification(
         tg_id=message.from_user.id,
@@ -310,7 +321,7 @@ async def register_player(message: Message, state: FSMContext, db, nitrado_api, 
     reason_line = (
         "⚠️ Сервер логов Nitrado временно не ответил, но "
         if status == "api_error"
-        else f"⏳ Игрок с ID <code>{safe_short_id}</code> пока не появился в выгруженных логах.\n\n"
+        else f"⏳ Игрок с ID <code>{safe_short_id}</code> пока не появился в базе и выгруженных логах.\n\n"
              "💡 <b>Совет:</b> если вы уже на сервере — <b>сделайте любую эмоцию персонажем</b>, "
              "это заставит сервер DayZ сбросить свежие данные в лог через 15–20 секунд.\n\n"
     )
@@ -322,7 +333,6 @@ async def register_player(message: Message, state: FSMContext, db, nitrado_api, 
         reply_markup=_pending_reg_keyboard(user_short_id),
         parse_mode="HTML",
     )
-
 
 @router.callback_query(F.data.startswith("reg_recheck:"))
 async def recheck_registration(callback: CallbackQuery, state: FSMContext, db, nitrado_api, settings):
@@ -355,7 +365,7 @@ async def recheck_registration(callback: CallbackQuery, state: FSMContext, db, n
         return
 
     await state.update_data(last_check_ts=now)
-    short_id = callback.data.split(":", 1)[1]
+    short_id = callback.data.split(":", 1)[1].strip()[-8:].lower()
 
     status, nick = await _process_verification(
         tg_id=callback.from_user.id,
@@ -399,7 +409,7 @@ async def reset_registration(callback: CallbackQuery, state: FSMContext, db):
     await state.set_state(Registration.waiting_for_data)
     with contextlib.suppress(TelegramBadRequest):
         await callback.message.edit_text(
-            "✏️ Отправьте <b>последние 8 символов вашего ID</b> заново:",
+            "✏️ Отправьте <b>последние 8 символов вашего ID</b> (или полный ID) заново:",
             parse_mode="HTML",
         )
     await callback.answer()
