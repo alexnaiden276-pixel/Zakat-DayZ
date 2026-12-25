@@ -1089,7 +1089,73 @@ def seed_shop() -> None:
         f"Готово! Загружено категорий: {len(CATEGORIES)}, "
         f"подкатегорий: {len(subcat_cache)}, товаров: {len(items_to_insert)}."
     )
+async def seed_shop_if_empty(db, xml_path: str = TYPES_XML_PATH) -> int:
+    """Наполняет категории, подкатегории и товары при первом запуске на пустой витрине."""
+    cur = await db.execute("SELECT COUNT(*) AS cnt FROM shop_items")
+    row = await cur.fetchone()
+    if row and int(row["cnt"]) > 0:
+        return 0
 
+    xml_file = Path(xml_path)
+    if not xml_file.exists():
+        return 0
+
+    tree = ET.parse(xml_file)
+    root = tree.getroot()
+
+    items_to_insert: list[tuple[str, str, str, str, int]] = []
+    seen_classes: set[str] = set()
+
+    for type_el in root.findall("type"):
+        parsed = classify_and_price(type_el)
+        if not parsed:
+            continue
+        cat_slug, subcat_name, classname, price = parsed
+        if classname in seen_classes:
+            continue
+        seen_classes.add(classname)
+        display_name = translate_classname(classname)
+        items_to_insert.append((cat_slug, subcat_name, display_name, classname, price))
+
+    if not items_to_insert:
+        return 0
+
+    for slug, title, sort_order in CATEGORIES:
+        await db.execute(
+            """
+            INSERT INTO shop_categories (slug, title, sort_order)
+            VALUES (?, ?, ?)
+            ON CONFLICT(slug) DO UPDATE SET
+                title = excluded.title,
+                sort_order = excluded.sort_order
+            """,
+            (slug, title, sort_order),
+        )
+
+    subcat_cache: dict[tuple[str, str], int] = {}
+    for cat_slug, subcat_name, display_name, classname, price in items_to_insert:
+        key = (cat_slug, subcat_name)
+        if key not in subcat_cache:
+            await db.execute(
+                "INSERT OR IGNORE INTO shop_subcategories (category, name) VALUES (?, ?)",
+                (cat_slug, subcat_name),
+            )
+            cur_sub = await db.execute(
+                "SELECT id FROM shop_subcategories WHERE category = ? AND name = ?",
+                (cat_slug, subcat_name),
+            )
+            sub_row = await cur_sub.fetchone()
+            subcat_cache[key] = int(sub_row["id"])
+
+        await db.execute(
+            """
+            INSERT INTO shop_items (category, subcategory_id, display_name, game_classname, price)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (cat_slug, subcat_cache[key], display_name, classname, price),
+        )
+
+    return len(items_to_insert)
 
 if __name__ == "__main__":
     seed_shop()
