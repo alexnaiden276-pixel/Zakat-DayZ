@@ -72,6 +72,7 @@ RU_NAMES: dict[str, str] = {
     "Crossbow_Autumn": "Арбалет (Осень)",
     "Crossbow_Black": "Арбалет (Чёрный)",
     "Crossbow_Wood": "Арбалет (Дерево)",
+
     # ==================== ПП, ДРОБОВИКИ, ПИСТОЛЕТЫ ====================
     "MP5K": "Пистолет-пулемёт HK MP5-K",
     "UMP45": "Пистолет-пулемёт HK UMP45",
@@ -98,8 +99,7 @@ RU_NAMES: dict[str, str] = {
     "Derringer_Grey": "Карманный пистолет Дерринджер",
     "Longhorn": "Охотничий пистолет Longhorn (.308)",
     "M79": "Гранатомёт M79 (40 мм)",
-
-    # ==================== ОПТИКА И ПРИЦЕЛЫ ====================
+    # ==================== ОПТИКА, ГЛУШИТЕЛИ И ОБВЕСЫ ====================
     "ACOGOptic": "Оптический прицел ACOG 4x",
     "ACOGOptic_6x": "Оптический прицел ACOG 6x",
     "PSO1Optic": "Оптический прицел ПСО-1",
@@ -123,7 +123,6 @@ RU_NAMES: dict[str, str] = {
     "FNP45_MRDSOptic": "Мини-коллиматор MRDS (на пистолет)",
     "BUISOptic": "Складной целик BUIS (M4)",
     "M4_CarryHandleOptic": "Ручка-целик Carry Handle (M4)",
-    # ==================== ГЛУШИТЕЛИ И ОБВЕСЫ ====================
     "AK_Suppressor": "Глушитель для АК (Normalized)",
     "M4_Suppressor": "Глушитель для НАТО (Standardized)",
     "PistolSuppressor": "Пистолетный глушитель",
@@ -166,7 +165,8 @@ RU_NAMES: dict[str, str] = {
     "MP5k_StockBttstck": "Складной приклад MP5-K",
     "PP19_Bttstck": "Складной приклад ПП-19 «Бизон»",
     "Saiga_Bttstck": "Складной приклад Сайга-12К",
-    # ==================== ПАТРОНЫ ====================
+
+    # ==================== ПАТРОНЫ В КОРОБКАХ И РОССЫПЬЮ ====================
     "AmmoBox_00buck_10rnd": "Пачка картечи 12 калибра (10 шт.)",
     "AmmoBox_12gaSlug_10Rnd": "Пачка пуль 12 калибра Slug (10 шт.)",
     "AmmoBox_12gaRubberSlug_10Rnd": "Пачка резиновых пуль 12 кал. (10 шт.)",
@@ -214,7 +214,6 @@ RU_NAMES: dict[str, str] = {
     "Ammo_40mm_Smoke_Green": "Выстрел 40 мм дымовой (Зелёный)",
     "Ammo_40mm_Smoke_Red": "Выстрел 40 мм дымовой (Красный)",
     "Ammo_40mm_Smoke_White": "Выстрел 40 мм дымовой (Белый)",
-
     # ==================== МАГАЗИНЫ ====================
     "Mag_1911_7Rnd": "Магазин Colt 1911 (7 патр.)",
     "Mag_AK101_30Rnd": "Магазин АК-101 (30 патр.)",
@@ -281,6 +280,7 @@ RU_NAMES: dict[str, str] = {
     "M18SmokeGrenade_Yellow": "Дымовая граната M18 (Жёлтая)",
     "RDG2SmokeGrenade_Black": "Дымовая шашка РДГ-2 (Чёрная)",
     "RDG2SmokeGrenade_White": "Дымовая шашка РДГ-2 (Белая)",
+
     # ==================== МЕДИЦИНА ====================
     "BandageDressing": "Стерильный бинт",
     "SalineBag": "Пакет физраствора (Saline Bag)",
@@ -302,7 +302,6 @@ RU_NAMES: dict[str, str] = {
     "Thermometer": "Медицинский термометр",
     "FirstAidKit": "Аптечка первой помощи (кейс)",
     "PurificationTablets": "Таблетки для очистки воды (Хлор)",
-
     # ==================== ЕДА, НАПИТКИ И СЕМЕНА ====================
     "WaterBottle": "Пластиковая бутылка воды",
     "Canteen": "Армейская фляга",
@@ -412,6 +411,7 @@ RU_NAMES: dict[str, str] = {
     "OrientalMachete": "Восточное мачете",
     "FirefighterAxe": "Пожарный топор",
     "WoodAxe": "Топор лесоруба",
+
     # ==================== НАВИГАЦИЯ, ПАЛАТКИ, БОЧКИ ====================
     "NVGoggles": "Прибор ночного видения (ПНВ)",
     "NVGHeadstrap": "Ремешок для ПНВ на голову",
@@ -723,6 +723,7 @@ def translate_classname(classname: str) -> str:
             return f"{ru_base} ({ru_color})"
         return ru_base
     return classname.replace("_", " ")
+
 def _round_price(raw: float) -> int:
     if raw <= 50:
         return max(15, int(round(raw / 5.0) * 5))
@@ -731,7 +732,6 @@ def _round_price(raw: float) -> int:
     if raw <= 1500:
         return int(round(raw / 25.0) * 25)
     return int(round(raw / 50.0) * 50)
-
 
 def classify_and_price(el: ET.Element) -> tuple[str, str, str, int] | None:
     name = el.attrib.get("name", "").strip()
@@ -750,20 +750,17 @@ def classify_and_price(el: ET.Element) -> tuple[str, str, str, int] | None:
     usages = {u.attrib.get("name", "") for u in el.findall("usage")}
     values = {v.attrib.get("name", "") for v in el.findall("value")}
 
-    # Пропускаем сезонный хлам и самоделки с nominal=0 (кроме редких скинов оружия/обвесов/брони)
     if "SeasonalEvent" in usages:
         return None
     if nominal == 0 and crafted == "1" and not any(
         k in name for k in ("AK", "M4", "Ghillie", "ImprovisedExplosive", "ImprovisedSuppressor")
     ):
         return None
-    # Пропускаем неиспользуемые расцветки гражданской одежды с nominal=0
     if nominal == 0 and xml_cat == "clothes" and not any(
         k in name for k in ("PlateCarrier", "BallisticHelmet", "Ghillie", "NBC", "ColdOperation", "WinterMilitary")
     ):
         return None
 
-    # Базовый множитель редкости (калибровка: 1 час онлайна = 60 монет, килл = 40..200 монет)
     rarity_mult = 1.0
     if "ContaminatedArea" in usages:
         rarity_mult *= 2.4
@@ -785,7 +782,6 @@ def classify_and_price(el: ET.Element) -> tuple[str, str, str, int] | None:
     elif nominal >= 50:
         rarity_mult *= 0.8
 
-    # 1. ТРАНСПОРТ И ЗАПЧАСТИ
     vehicle_misc = {
         "CarBattery", "TruckBattery", "CarRadiator", "SparkPlug",
         "GlowPlug", "TireRepairKit", "HeadlightH7_Box", "CanisterGasoline",
@@ -793,42 +789,32 @@ def classify_and_price(el: ET.Element) -> tuple[str, str, str, int] | None:
     if xml_cat == "lootdispatch" or name in vehicle_misc:
         if "Door" in name or "Hood" in name or "Trunk" in name:
             if "Rust" in name:
-                return None  # Не засоряем магазин ржавыми деталями
+                return None
             return ("vehicles", "Кузовные детали", name, _round_price(180 * rarity_mult))
         if "Wheel" in name:
             return ("vehicles", "Колёса и ремонт", name, _round_price(220 * rarity_mult))
         return ("vehicles", "Аккумуляторы и расходники", name, _round_price(160 * rarity_mult))
 
-    # 2. МЕДИЦИНА
     med_items = {
-        "BandageDressing": ("Перевязка и кровь", 35),
-        "SalineBag": ("Перевязка и кровь", 75),
-        "SalineBagIV": ("Перевязка и кровь", 110),
-        "BloodBagEmpty": ("Перевязка и кровь", 45),
-        "BloodTestKit": ("Перевязка и кровь", 30),
-        "StartKitIV": ("Перевязка и кровь", 40),
-        "TetracyclineAntibiotics": ("Препараты и стимуляторы", 85),
-        "CharcoalTablets": ("Препараты и стимуляторы", 60),
-        "PainkillerTablets": ("Препараты и стимуляторы", 50),
-        "VitaminBottle": ("Препараты и стимуляторы", 65),
-        "ChelatingTablets": ("Препараты и стимуляторы", 120),
-        "Epinephrine": ("Препараты и стимуляторы", 130),
-        "Morphine": ("Препараты и стимуляторы", 140),
-        "AntiChemInjector": ("Препараты и стимуляторы", 650),
-        "DisinfectantAlcohol": ("Дезинфекция и аптечки", 40),
-        "DisinfectantSpray": ("Дезинфекция и аптечки", 45),
-        "IodineTincture": ("Дезинфекция и аптечки", 45),
-        "Thermometer": ("Дезинфекция и аптечки", 30),
+        "BandageDressing": ("Перевязка и кровь", 35), "SalineBag": ("Перевязка и кровь", 75),
+        "SalineBagIV": ("Перевязка и кровь", 110), "BloodBagEmpty": ("Перевязка и кровь", 45),
+        "BloodTestKit": ("Перевязка и кровь", 30), "StartKitIV": ("Перевязка и кровь", 40),
+        "TetracyclineAntibiotics": ("Препараты и стимуляторы", 85), "CharcoalTablets": ("Препараты и стимуляторы", 60),
+        "PainkillerTablets": ("Препараты и стимуляторы", 50), "VitaminBottle": ("Препараты и стимуляторы", 65),
+        "ChelatingTablets": ("Препараты и стимуляторы", 120), "Epinephrine": ("Препараты и стимуляторы", 130),
+        "Morphine": ("Препараты и стимуляторы", 140), "AntiChemInjector": ("Препараты и стимуляторы", 650),
+        "DisinfectantAlcohol": ("Дезинфекция и аптечки", 40), "DisinfectantSpray": ("Дезинфекция и аптечки", 45),
+        "IodineTincture": ("Дезинфекция и аптечки", 45), "Thermometer": ("Дезинфекция и аптечки", 30),
         "FirstAidKit": ("Дезинфекция и аптечки", 90),
     }
     if name in med_items:
         sub, base = med_items[name]
         return ("medical", sub, name, _round_price(base))
 
-    # 3. ПАТРОНЫ, МАГАЗИНЫ, ВЗРЫВЧАТКА
     if name.startswith("AmmoBox_"):
         base = 110 if any(c in name for c in ("308", "762x54", "9x39AP")) else 80
         return ("ammo", "Патроны в коробках", name, _round_price(base * rarity_mult))
+
     if name.startswith("Ammo_"):
         if "40mm_Explosive" in name:
             return ("ammo", "Взрывчатка и гранаты", name, 650)
@@ -838,6 +824,7 @@ def classify_and_price(el: ET.Element) -> tuple[str, str, str, int] | None:
             return ("ammo", "Взрывчатка и гранаты", name, 140)
         base = 65 if any(c in name for c in ("308", "762x54", "9x39")) else 45
         return ("ammo", "Патроны россыпью", name, _round_price(base * rarity_mult))
+
     if name.startswith("Mag_"):
         base = (
             140
@@ -845,6 +832,7 @@ def classify_and_price(el: ET.Element) -> tuple[str, str, str, int] | None:
             else 75
         )
         return ("ammo", "Магазины", name, _round_price(base * rarity_mult))
+
     if xml_cat == "explosives" or name in ("RemoteDetonator", "ImprovisedExplosive"):
         if name in ("Plastic_Explosive", "ImprovisedExplosive"):
             return ("ammo", "Взрывчатка и гранаты", name, 1800)
@@ -855,7 +843,6 @@ def classify_and_price(el: ET.Element) -> tuple[str, str, str, int] | None:
         if "Grenade" in name and "Smoke" not in name and "Flash" not in name:
             return ("ammo", "Взрывчатка и гранаты", name, 320)
         return ("ammo", "Взрывчатка и гранаты", name, 160)
-
     # 4. ОРУЖИЕ И ОБВЕСЫ
     if xml_cat == "weapons":
         if "Optic" in name or "Scope" in name:
@@ -968,7 +955,6 @@ def classify_and_price(el: ET.Element) -> tuple[str, str, str, int] | None:
         sub, base = base_items[name]
         return ("resources", sub, name, _round_price(base))
 
-
     # 7. СНАРЯЖЕНИЕ, БРОНЯ, РЮКЗАКИ И ПАЛАТКИ
     nav_items = {
         "GPSReceiver", "Rangefinder", "Binoculars", "Compass",
@@ -1016,89 +1002,12 @@ def classify_and_price(el: ET.Element) -> tuple[str, str, str, int] | None:
     return None
 
 
-def seed_shop() -> None:
-    xml_file = Path(TYPES_XML_PATH)
-    if not xml_file.exists():
-        raise FileNotFoundError(f"Файл {TYPES_XML_PATH} не найден!")
-
-    tree = ET.parse(xml_file)
-    root = tree.getroot()
-
-    items_to_insert: list[tuple[str, str, str, str, int]] = []
-    seen_classes: set[str] = set()
-
-    for type_el in root.findall("type"):
-        parsed = classify_and_price(type_el)
-        if not parsed:
-            continue
-        cat_slug, subcat_name, classname, price = parsed
-        if classname in seen_classes:
-            continue
-        seen_classes.add(classname)
-        display_name = translate_classname(classname)
-        items_to_insert.append((cat_slug, subcat_name, display_name, classname, price))
-
-    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("PRAGMA foreign_keys = ON;")
-    cur = conn.cursor()
-
-    # 1. Категории
-    for slug, title, sort_order in CATEGORIES:
-        cur.execute(
-            """
-            INSERT INTO shop_categories (slug, title, sort_order)
-            VALUES (?, ?, ?)
-            ON CONFLICT(slug) DO UPDATE SET
-                title = excluded.title,
-                sort_order = excluded.sort_order
-            """,
-            (slug, title, sort_order),
-        )
-
-    # 2. Подкатегории и товары (очищаем старый ассортимент перед заливкой)
-    cur.execute("DELETE FROM shop_items")
-    cur.execute("DELETE FROM shop_subcategories")
-
-    subcat_cache: dict[tuple[str, str], int] = {}
-    for cat_slug, subcat_name, display_name, classname, price in items_to_insert:
-        key = (cat_slug, subcat_name)
-        if key not in subcat_cache:
-            cur.execute(
-                "INSERT OR IGNORE INTO shop_subcategories (category, name) VALUES (?, ?)",
-                (cat_slug, subcat_name),
-            )
-            cur.execute(
-                "SELECT id FROM shop_subcategories WHERE category = ? AND name = ?",
-                (cat_slug, subcat_name),
-            )
-            row = cur.fetchone()
-            subcat_cache[key] = int(row[0])
-
-        cur.execute(
-            """
-            INSERT INTO shop_items (category, subcategory_id, display_name, game_classname, price)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (cat_slug, subcat_cache[key], display_name, classname, price),
-        )
-
-    conn.commit()
-    conn.close()
-    print(
-        f"Готово! Загружено категорий: {len(CATEGORIES)}, "
-        f"подкатегорий: {len(subcat_cache)}, товаров: {len(items_to_insert)}."
-    )
-async def seed_shop_if_empty(db, xml_path: str = TYPES_XML_PATH) -> int:
-    """Наполняет категории, подкатегории и товары при первом запуске на пустой витрине."""
-    cur = await db.execute("SELECT COUNT(*) AS cnt FROM shop_items")
-    row = await cur.fetchone()
-    if row and int(row["cnt"]) > 0:
-        return 0
-
+def _collect_items(xml_path: str) -> list[tuple[str, str, str, str, int]]:
     xml_file = Path(xml_path)
     if not xml_file.exists():
-        return 0
+        xml_file = Path(__file__).resolve().parent / xml_path
+    if not xml_file.exists():
+        raise FileNotFoundError(f"Файл {xml_path} не найден!")
 
     tree = ET.parse(xml_file)
     root = tree.getroot()
@@ -1117,8 +1026,21 @@ async def seed_shop_if_empty(db, xml_path: str = TYPES_XML_PATH) -> int:
         display_name = translate_classname(classname)
         items_to_insert.append((cat_slug, subcat_name, display_name, classname, price))
 
+    return items_to_insert
+
+
+async def seed_shop_if_empty(db, xml_path: str = TYPES_XML_PATH) -> int:
+    """Однократно очищает старый тестовый магазин и наполняет витрину из types.xml."""
+    cur = await db.execute("SELECT value FROM settings WHERE key = 'shop_xml_seeded_v1'")
+    if await cur.fetchone():
+        return 0
+
+    items_to_insert = _collect_items(xml_path)
     if not items_to_insert:
         return 0
+
+    await db.execute("DELETE FROM shop_items")
+    await db.execute("DELETE FROM shop_subcategories")
 
     for slug, title, sort_order in CATEGORIES:
         await db.execute(
@@ -1155,7 +1077,65 @@ async def seed_shop_if_empty(db, xml_path: str = TYPES_XML_PATH) -> int:
             (cat_slug, subcat_cache[key], display_name, classname, price),
         )
 
+    await db.execute(
+        "INSERT OR REPLACE INTO settings (key, value) VALUES ('shop_xml_seeded_v1', '1')"
+    )
     return len(items_to_insert)
+
+
+def seed_shop() -> None:
+    items_to_insert = _collect_items(TYPES_XML_PATH)
+
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA foreign_keys = ON;")
+    cur = conn.cursor()
+
+    for slug, title, sort_order in CATEGORIES:
+        cur.execute(
+            """
+            INSERT INTO shop_categories (slug, title, sort_order)
+            VALUES (?, ?, ?)
+            ON CONFLICT(slug) DO UPDATE SET
+                title = excluded.title,
+                sort_order = excluded.sort_order
+            """,
+            (slug, title, sort_order),
+        )
+
+    cur.execute("DELETE FROM shop_items")
+    cur.execute("DELETE FROM shop_subcategories")
+
+    subcat_cache: dict[tuple[str, str], int] = {}
+    for cat_slug, subcat_name, display_name, classname, price in items_to_insert:
+        key = (cat_slug, subcat_name)
+        if key not in subcat_cache:
+            cur.execute(
+                "INSERT OR IGNORE INTO shop_subcategories (category, name) VALUES (?, ?)",
+                (cat_slug, subcat_name),
+            )
+            cur.execute(
+                "SELECT id FROM shop_subcategories WHERE category = ? AND name = ?",
+                (cat_slug, subcat_name),
+            )
+            row = cur.fetchone()
+            subcat_cache[key] = int(row[0])
+
+        cur.execute(
+            """
+            INSERT INTO shop_items (category, subcategory_id, display_name, game_classname, price)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (cat_slug, subcat_cache[key], display_name, classname, price),
+        )
+
+    conn.commit()
+    conn.close()
+    print(
+        f"Готово! Загружено категорий: {len(CATEGORIES)}, "
+        f"подкатегорий: {len(subcat_cache)}, товаров: {len(items_to_insert)}."
+    )
+
 
 if __name__ == "__main__":
     seed_shop()
