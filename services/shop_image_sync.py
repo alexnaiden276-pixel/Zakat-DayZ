@@ -12,7 +12,7 @@ from aiogram.types import BufferedInputFile
 
 logger = logging.getLogger(__name__)
 
-FANDOM_API = "https://fandom.com"
+FANDOM_API = "https://https://dayz.wiki.gg/api.php"
 WIKIGG_API = "https://dayz.wiki.gg/api.php"
 
 WIKI_ENDPOINTS = (FANDOM_API, WIKIGG_API)
