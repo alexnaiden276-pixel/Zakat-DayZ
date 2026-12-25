@@ -48,6 +48,7 @@ class AdminShop(StatesGroup):
     cat_rename_title = State()
     sub_create_title = State()
     sub_rename_title = State()
+    search_query = State()
 
 
 class AdminFinance(StatesGroup):
@@ -81,6 +82,7 @@ async def admin_shop_menu(
                     callback_data=f"ashop:list:{first_slug}:0",
                 )
             ],
+            [InlineKeyboardButton(text="🔍 Найти товар", callback_data="ashop:search")],
             [
                 InlineKeyboardButton(text="🗂 Категории", callback_data="acat:menu"),
                 InlineKeyboardButton(
@@ -99,7 +101,7 @@ async def admin_shop_menu(
     if isinstance(event, Message):
         await event.answer(text, reply_markup=kb, parse_mode="HTML")
     elif getattr(event, "id", None) == "0":
-        await event.message.answer(text, reply_markup=kb, parse_mode="HTML")
+        await event.message.answer(text, reply_markup=markup, parse_mode="HTML")
     else:
         await safe_render_menu(event, text, kb)
         await event.answer()
@@ -149,7 +151,6 @@ async def acat_add_start(callback: CallbackQuery, state: FSMContext):
     )
     await callback.answer()
 
-
 @router.message(AdminShop.cat_create_title)
 async def acat_add_save(message: Message, db, state: FSMContext):
     title = (message.text or "").strip()
@@ -180,6 +181,8 @@ async def acat_add_save(message: Message, db, state: FSMContext):
         ),
         parse_mode="HTML",
     )
+
+
 async def _render_acat_detail(callback: CallbackQuery, db, cat_id: int) -> bool:
     cat = await db.get_shop_category_by_id(cat_id)
     if not cat:
@@ -234,8 +237,6 @@ async def acat_rename_start(callback: CallbackQuery, state: FSMContext):
         cancel_kb(f"acat:view:{cat_id}"),
     )
     await callback.answer()
-
-
 @router.message(AdminShop.cat_rename_title)
 async def acat_rename_save(message: Message, db, state: FSMContext):
     data = await state.get_data()
@@ -303,6 +304,8 @@ async def acat_delete_confirm(callback: CallbackQuery, db):
         return
     await callback.answer("🗑 Категория удалена", show_alert=True)
     await _render_acat_menu(callback, db)
+
+
 # ---------- 1.2 УПРАВЛЕНИЕ ПОДКАТЕГОРИЯМИ ----------
 
 
@@ -327,7 +330,6 @@ async def asub_menu(callback: CallbackQuery, db, state: FSMContext):
         InlineKeyboardMarkup(inline_keyboard=rows),
     )
     await callback.answer()
-
 
 async def _render_asub_cat(callback: CallbackQuery, db, slug: str) -> None:
     cat = await db.get_shop_category_by_slug(slug)
@@ -597,6 +599,8 @@ async def ashop_add_subcategory(callback: CallbackQuery, state: FSMContext):
         cancel_kb("admin_shop"),
     )
     await callback.answer()
+
+
 @router.message(AdminShop.add_display_name)
 async def ashop_display_name(message: Message, state: FSMContext):
     name = (message.text or "").strip()
@@ -617,8 +621,6 @@ async def ashop_display_name(message: Message, state: FSMContext):
         reply_markup=cancel_kb("admin_shop"),
         parse_mode="HTML",
     )
-
-
 @router.message(AdminShop.add_classname)
 async def ashop_classname(message: Message, state: FSMContext):
     raw = (message.text or "").strip()
@@ -836,6 +838,121 @@ async def ashop_list(callback: CallbackQuery, db):
     page = int(parts[3]) if len(parts) > 3 else 0
     await _render_ashop_list(callback, db, cat, page)
     await callback.answer()
+# ---------- 1.4.1 БЫСТРЫЙ ПОИСК ТОВАРОВ В АДМИНКЕ ----------
+
+
+async def _build_admin_search_view(
+    items: list,
+    query: str,
+    page: int = 0,
+) -> tuple[str, InlineKeyboardMarkup]:
+    total_items = len(items)
+    total_pages = max(1, (total_items + ITEMS_PER_PAGE - 1) // ITEMS_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+
+    start_idx = page * ITEMS_PER_PAGE
+    page_items = items[start_idx : start_idx + ITEMS_PER_PAGE]
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for it in page_items:
+        pic_icon = "🖼 " if it["photo_file_id"] else ""
+        cat_label = it["cat_title"] or it["category"] or ""
+        sub_label = f"/{it['sub_name']}" if it["sub_name"] else ""
+        # Отрицательный индекс страницы (-1 - page) служит маркером перехода из поиска
+        search_page_marker = -1 - page
+        rows.append([
+            InlineKeyboardButton(
+                text=f"{pic_icon}[{cat_label}{sub_label}] {it['display_name']} — {it['price']} 🪙",
+                callback_data=f"ashop:edit:{it['id']}:{search_page_marker}",
+            )
+        ])
+
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="⬅️ Пред.", callback_data=f"ashop:search_page:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"📄 {page + 1}/{total_pages}", callback_data="cart:noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton(text="След. ➡️", callback_data=f"ashop:search_page:{page + 1}"))
+        rows.append(nav_row)
+
+    rows.append([
+        InlineKeyboardButton(text="🔎 Новый поиск", callback_data="ashop:search"),
+        InlineKeyboardButton(text="⬅️ В меню магазина", callback_data="admin_shop"),
+    ])
+
+    text = (
+        f"🔍 <b>Поиск в админке:</b> «{html.escape(query)}»\n"
+        f"Найдено товаров: <b>{total_items}</b>\n"
+        "Нажмите на товар для редактирования:"
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@router.callback_query(F.data == "ashop:search")
+async def ashop_search_start(callback: CallbackQuery, state: FSMContext):
+    await state.set_state(AdminShop.search_query)
+    await safe_render_menu(
+        callback,
+        "🔍 <b>Поиск товара в админ-панели</b>\n\n"
+        "Введите название товара, игровой <code>classname</code> (например <code>AK74</code>) или категорию:",
+        cancel_kb("admin_shop"),
+    )
+    await callback.answer()
+
+
+@router.message(AdminShop.search_query)
+async def ashop_search_process(message: Message, db, state: FSMContext):
+    query = (message.text or "").strip()
+    if query.lower() == "/cancel":
+        await state.set_state(None)
+        await message.answer("❌ Поиск отменён.", reply_markup=cancel_kb("admin_shop"))
+        return
+
+    if len(query) < 2:
+        await message.answer(
+            "⚠️ Введите минимум <b>2 символа</b> для поиска:",
+            reply_markup=cancel_kb("admin_shop"),
+            parse_mode="HTML",
+        )
+        return
+
+    items = await db.search_shop_items(query, limit=100)
+    if not items:
+        await message.answer(
+            f"😕 По запросу «<b>{html.escape(query)}</b>» товаров не найдено.\n"
+            "Введите другой запрос или нажмите «Отмена»:",
+            reply_markup=cancel_kb("admin_shop"),
+            parse_mode="HTML",
+        )
+        return
+
+    await state.set_state(None)
+    await state.update_data(ashop_search_query=query)
+
+    text, markup = await _build_admin_search_view(items, query, page=0)
+    await message.answer(text, reply_markup=markup, parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("ashop:search_page:"))
+async def ashop_search_page(callback: CallbackQuery, db, state: FSMContext):
+    page = int(callback.data.split(":")[2])
+    data = await state.get_data()
+    query = str(data.get("ashop_search_query") or "").strip()
+    if not query:
+        await admin_shop_menu(callback, db, state)
+        return
+
+    items = await db.search_shop_items(query, limit=100)
+    if not items:
+        await callback.answer("По этому запросу товаров больше нет", show_alert=True)
+        await admin_shop_menu(callback, db, state)
+        return
+
+    text, markup = await _build_admin_search_view(items, query, page=page)
+    await safe_render_menu(callback, text, markup)
+    await callback.answer()
+
 # ---------- 1.5 КАРТОЧКА РЕДАКТИРОВАНИЯ, ДУБЛИРОВАНИЕ И СМЕНА ГРУППЫ ----------
 
 
@@ -903,6 +1020,15 @@ async def _render_admin_item_detail(
                 )
             ]
         )
+
+    if page < 0:
+        search_page = abs(page) - 1
+        back_cb = f"ashop:search_page:{search_page}"
+        back_label = "⬅️ К поиску"
+    else:
+        back_cb = f"ashop:list:{item['category']}:{page}"
+        back_label = "⬅️ К списку"
+
     rows.append(
         [
             InlineKeyboardButton(
@@ -910,8 +1036,8 @@ async def _render_admin_item_detail(
                 callback_data=f"ashop_del_ask:{item_id}:{item['category']}:{page}",
             ),
             InlineKeyboardButton(
-                text="⬅️ К списку",
-                callback_data=f"ashop:list:{item['category']}:{page}",
+                text=back_label,
+                callback_data=back_cb,
             ),
         ]
     )
@@ -973,7 +1099,6 @@ async def ashop_move_group_menu(callback: CallbackQuery, db):
     )
     await callback.answer()
 
-
 @router.callback_query(F.data.startswith("ashop_mv_cat:"))
 async def ashop_move_select_sub(callback: CallbackQuery, db):
     _, item_id_str, new_slug, page_str = callback.data.split(":", 3)
@@ -1022,6 +1147,7 @@ async def ashop_move_apply(callback: CallbackQuery, db):
     )
     await callback.answer("✅ Товар перемещён!", show_alert=True)
     await _render_admin_item_detail(callback, db, item_id, page)
+
 
 @router.callback_query(F.data.startswith("ashop_fld:"))
 async def ashop_field_prompt(callback: CallbackQuery, state: FSMContext):
@@ -1095,7 +1221,6 @@ async def ashop_field_save(message: Message, db, state: FSMContext):
     ])
     await message.answer("✅ Параметр товара обновлён!", reply_markup=kb)
 
-
 @router.callback_query(F.data.startswith("ashop_photo:"))
 async def ashop_photo_prompt(callback: CallbackQuery, state: FSMContext):
     parts = callback.data.split(":")
@@ -1148,6 +1273,8 @@ async def ashop_delete_photo(callback: CallbackQuery, db):
     await db.update_shop_item_field(item_id, "photo_file_id", None)
     await callback.answer("🧹 Фотография удалена с товара", show_alert=True)
     await _render_admin_item_detail(callback, db, item_id, page)
+
+
 @router.callback_query(F.data.startswith("ashop_del_ask:"))
 async def ashop_delete_ask(callback: CallbackQuery, db):
     _, item_id_str, cat, page_str = callback.data.split(":", 3)
@@ -1171,11 +1298,19 @@ async def ashop_delete_ask(callback: CallbackQuery, db):
 
 
 @router.callback_query(F.data.startswith("ashop_del_yes:"))
-async def ashop_delete_item(callback: CallbackQuery, db):
+async def ashop_delete_item(callback: CallbackQuery, db, state: FSMContext):
     _, item_id_str, cat, page_str = callback.data.split(":", 3)
+    page = int(page_str)
     await db.delete_shop_item(int(item_id_str))
     await callback.answer("🗑 Товар удалён", show_alert=True)
-    await _render_ashop_list(callback, db, cat, int(page_str))
+
+    if page < 0:
+        search_page = abs(page) - 1
+        fake_cb = callback.model_copy(update={"data": f"ashop:search_page:{search_page}"})
+        await ashop_search_page(fake_cb, db, state)
+        return
+
+    await _render_ashop_list(callback, db, cat, page)
 
 
 # ==========================================
@@ -1204,6 +1339,8 @@ async def admin_finance_menu(event: Message | CallbackQuery, state: FSMContext |
     else:
         await safe_render_menu(event, text, markup)
         await event.answer()
+
+
 @router.callback_query(F.data == "afin:by_nick")
 async def afin_ask_nick(callback: CallbackQuery, state: FSMContext):
     await state.set_state(AdminFinance.wait_for_nick)
@@ -1309,6 +1446,8 @@ async def afin_apply_balance(message: Message, db, state: FSMContext):
         reply_markup=kb,
         parse_mode="HTML",
     )
+
+
 # ==========================================
 # 3. НАСТРОЙКИ ЭКОНОМИКИ (БОНУСЫ, КИЛЛЫ, ШТРАФЫ)
 # ==========================================
