@@ -2,6 +2,7 @@ import asyncio
 import html
 import logging
 import re
+import socket
 from typing import Any
 
 import aiohttp
@@ -11,11 +12,11 @@ from aiogram.types import BufferedInputFile
 
 logger = logging.getLogger(__name__)
 
-# Собираем URL явно, чтобы избежать обрезки при копировании
-WIKI_ENDPOINTS = (
-    "https://" + "dayz.wiki.gg/api.php",
-    "https://" + "https://fandom.com",
-)
+FANDOM_API = "https://" + "https://fandom.com"
+WIKIGG_API = "https://" + "dayz.wiki.gg/api.php"
+
+WIKI_ENDPOINTS = (FANDOM_API, WIKIGG_API)
+
 
 HEADERS = {
     "User-Agent": "ZakatDayZBot/1.0 (https://t.me; DayZ Server Shop Sync)",
@@ -55,7 +56,7 @@ async def _query_mediawiki(
         "action": "query",
         "generator": "search",
         "gsrsearch": query,
-        "gsrlimit": 3,
+        "gsrlimit": 5,
         "prop": "pageimages",
         "piprop": "original|thumbnail",
         "pithumbsize": 512,
@@ -73,7 +74,7 @@ async def _query_mediawiki(
                 return None
             data = await resp.json(content_type=None)
     except Exception as err:
-        diag.setdefault(f"err_{api_url}", f"{api_url}: {type(err).__name__}")
+        diag.setdefault(f"err_{api_url}", f"{api_url}: {type(err).__name__}: {err}")
         return None
 
     pages = data.get("query", {}).get("pages", [])
@@ -83,6 +84,9 @@ async def _query_mediawiki(
         for key in ("original", "thumbnail"):
             img_url = page.get(key, {}).get("source")
             if img_url and any(ext in img_url.lower() for ext in (".png", ".jpg", ".jpeg", ".webp")):
+                # Для Fandom убираем обрезку /revision/latest/scale-to-width-down/... если мешает
+                if "static.wikia.nocookie.net" in img_url and "/revision/" in img_url:
+                    img_url = img_url.split("/revision/")[0]
                 return img_url
     return None
 
@@ -155,7 +159,7 @@ async def sync_missing_shop_images(
     status_message_id: int,
     storage_chat_id: int,
 ) -> None:
-    """Фоновая задача: ищет иконки на DayZ Wiki / Fandom Wiki и обновляет БД."""
+    """Фоновая задача: ищет иконки на DayZ Fandom / Wiki и обновляет БД."""
     rows = await db.fetchall(
         """
         SELECT id, display_name, game_classname
@@ -178,7 +182,8 @@ async def sync_missing_shop_images(
     missing: list[str] = []
     diag: dict[str, str] = {}
 
-    async with aiohttp.ClientSession() as http:
+    connector = aiohttp.TCPConnector(family=socket.AF_INET, ssl=False)
+    async with aiohttp.ClientSession(connector=connector) as http:
         for idx, row in enumerate(rows, start=1):
             item_id = int(row["id"])
             classname = str(row["game_classname"] or "").strip()
