@@ -21,17 +21,6 @@ class NitradoControlMixin(NitradoFTPMixin):
     SHOP_JSON_FILENAME = "custom/shop_spawns.json"
     TERRITORY_JSON_FILENAME = "custom/territory_event.json"
 
-    # Классы кузовов автомобилей в DayZ (включая цветовые варианты и разрушенные остовы)
-    VEHICLE_BODY_PREFIXES: tuple[str, ...] = (
-        "OffroadHatchback",
-        "CivilianSedan",
-        "Hatchback_02",
-        "Sedan_02",
-        "Truck_01_Covered",
-        "Truck_01_Base",
-        "Offroad_02",
-    )
-
     backup_dir: Path
     _bans_lock: asyncio.Lock
     _xml_lock: asyncio.Lock
@@ -429,7 +418,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as err:
             logger.error("[TERRITORY] Ошибка при очистке арены: %s", err)
             return False
-
     # ==================== УПРАВЛЕНИЕ РЕЙД-ТАЙМОМ (cfggameplay.json) ====================
 
     @staticmethod
@@ -498,12 +486,12 @@ class NitradoControlMixin(NitradoFTPMixin):
 
     # ==================== УПРАВЛЕНИЕ ВАЙПАМИ (КОНСОЛЬНЫЙ DAYZ PS4/PS5) ====================
 
-    def _get_types_backup_path(self) -> Path:
+    def _get_economy_backup_path(self) -> Path:
         self.backup_dir.mkdir(parents=True, exist_ok=True)
-        return self.backup_dir / f"types_backup_{self.service_id}.xml"
+        return self.backup_dir / f"economy_backup_{self.service_id}.xml"
 
     def _save_backup_to_disk_sync(self, xml_content: str) -> None:
-        path = self._get_types_backup_path()
+        path = self._get_economy_backup_path()
         fd, tmp_path = tempfile.mkstemp(dir=str(self.backup_dir), suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -515,13 +503,13 @@ class NitradoControlMixin(NitradoFTPMixin):
             raise
 
     def _load_backup_from_disk_sync(self) -> str | None:
-        path = self._get_types_backup_path()
+        path = self._get_economy_backup_path()
         if path.exists():
             return path.read_text(encoding="utf-8")
         return None
 
     def _remove_backup_from_disk_sync(self) -> None:
-        path = self._get_types_backup_path()
+        path = self._get_economy_backup_path()
         if path.exists():
             try:
                 path.unlink()
@@ -547,57 +535,45 @@ class NitradoControlMixin(NitradoFTPMixin):
     def _resolve_events_xml_path(ftp: FTP, mission_dir: str) -> str:
         return NitradoControlMixin._resolve_db_xml_path(ftp, mission_dir, "events.xml")
     @staticmethod
-    def _set_vehicles_lifetime_sync(
+    def _set_economy_vehicles_sync(
         host: str,
         port: int,
         username: str,
         password: str,
-        expire_mode: bool,
+        disable_vehicles: bool,
         backup_xml: str | None = None,
-    ) -> tuple[bool, str | None, int]:
+    ) -> tuple[bool, str | None]:
         """
-        В expire_mode=True выставляет <lifetime>3</lifetime> у всех кузовов авто в db/types.xml.
-        В expire_mode=False восстанавливает исходный types.xml из backup_xml.
+        При disable_vehicles=True выставляет <vehicles init="0" load="0" respawn="0" save="0"/> в db/economy.xml.
+        При disable_vehicles=False восстанавливает исходный economy.xml из backup_xml.
         """
         ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=15)
         try:
             mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
             if not mission_dir:
-                return False, None, 0
+                return False, None
 
-            types_path = NitradoControlMixin._resolve_db_xml_path(ftp, mission_dir, "types.xml")
-            if not expire_mode and backup_xml:
-                NitradoFTPMixin._atomic_ftp_write(ftp, types_path, backup_xml.encode("utf-8"))
-                return True, None, 0
+            economy_path = NitradoControlMixin._resolve_db_xml_path(ftp, mission_dir, "economy.xml")
+            if not disable_vehicles and backup_xml:
+                NitradoFTPMixin._atomic_ftp_write(ftp, economy_path, backup_xml.encode("utf-8"))
+                return True, None
 
             buf = BytesIO()
-            ftp.retrbinary(f"RETR {types_path}", buf.write)
+            ftp.retrbinary(f"RETR {economy_path}", buf.write)
             original_xml = buf.getvalue().decode("utf-8", errors="ignore")
 
-            prefixes_pattern = "|".join(re.escape(p) for p in NitradoControlMixin.VEHICLE_BODY_PREFIXES)
-            type_block_re = re.compile(
-                rf'<type\s+name="(?:{prefixes_pattern})[^"]*"\s*>.*?</type>',
-                flags=re.DOTALL | re.IGNORECASE,
+            vehicles_re = re.compile(r"<vehicles\b[^>]*/>", flags=re.IGNORECASE)
+            if not vehicles_re.search(original_xml):
+                logger.error("В %s не найден тег <vehicles .../>", economy_path)
+                return False, None
+
+            modified_xml = vehicles_re.sub(
+                '<vehicles init="0" load="0" respawn="0" save="0"/>',
+                original_xml,
+                count=1,
             )
-
-            changed = 0
-
-            def _expire_vehicle_type(m: re.Match) -> str:
-                nonlocal changed
-                block = m.group(0)
-                if "<lifetime>" in block:
-                    new_block = re.sub(r"<lifetime>\d+</lifetime>", "<lifetime>3</lifetime>", block, count=1)
-                else:
-                    new_block = block.replace("</type>", "    <lifetime>3</lifetime>\n</type>", 1)
-                changed += 1
-                return new_block
-
-            modified_xml = type_block_re.sub(_expire_vehicle_type, original_xml)
-            if changed == 0:
-                return False, None, 0
-
-            NitradoFTPMixin._atomic_ftp_write(ftp, types_path, modified_xml.encode("utf-8"))
-            return True, original_xml, changed
+            NitradoFTPMixin._atomic_ftp_write(ftp, economy_path, modified_xml.encode("utf-8"))
+            return True, original_xml
         finally:
             NitradoFTPMixin._close_ftp(ftp)
 
@@ -615,8 +591,8 @@ class NitradoControlMixin(NitradoFTPMixin):
 
     async def restore_pending_events_backup(self) -> bool:
         """
-        Проверяет при старте бота, не остался ли незавершённый бэкап types.xml после вайпа авто.
-        Если бэкап найден на диске, останавливает сервер, возвращает types.xml и запускает сервер.
+        Проверяет при старте бота, не остался ли незавершённый бэкап db/economy.xml после вайпа авто.
+        Если бэкап найден на диске, останавливает сервер, возвращает economy.xml и запускает сервер.
         """
         backup_xml = await asyncio.to_thread(self._load_backup_from_disk_sync)
         if not backup_xml:
@@ -624,7 +600,7 @@ class NitradoControlMixin(NitradoFTPMixin):
 
         creds = await self._get_ftp_credentials()
         if not creds:
-            logger.error("Найден незавершённый бэкап types.xml, но не удалось получить FTP-реквизиты")
+            logger.error("Найден незавершённый бэкап economy.xml, но не удалось получить FTP-реквизиты")
             return False
 
         try:
@@ -632,27 +608,25 @@ class NitradoControlMixin(NitradoFTPMixin):
             await self._wait_for_status(("stopped",), max_wait=90)
             await asyncio.sleep(5)
             async with self._xml_lock, self._ftp_semaphore:
-                ok_restore, _, _ = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self._set_vehicles_lifetime_sync, *creds, False, backup_xml
-                    ),
+                ok_restore, _ = await asyncio.wait_for(
+                    asyncio.to_thread(self._set_economy_vehicles_sync, *creds, False, backup_xml),
                     timeout=15.0,
                 )
             if ok_restore:
                 await asyncio.to_thread(self._remove_backup_from_disk_sync)
                 await self.start_server()
-                logger.info("Незавершённый бэкап types.xml успешно восстановлен после перезапуска бота")
+                logger.info("Незавершённый бэкап economy.xml успешно восстановлен после перезапуска бота")
                 return True
         except Exception as e:
-            logger.error("Ошибка при восстановлении бэкапа types.xml при старте: %s", e)
+            logger.error("Ошибка при восстановлении бэкапа economy.xml при старте: %s", e)
         return False
 
-    async def _wipe_cars_console_types_xml(self) -> tuple[bool, str]:
+    async def _wipe_cars_console_economy_xml(self) -> tuple[bool, str]:
         """
         Консольный вайп автомобилей (DayZ PS4/PS5):
-        1. Останавливает сервер и ставит <lifetime>3</lifetime> кузовам авто в db/types.xml.
-        2. Запускает сервер и ждёт прогрузки экономики, чтобы движок удалил все старые машины.
-        3. Останавливает сервер, возвращает исходный types.xml и запускает сервер для нового спавна.
+        1. Останавливает сервер и ставит <vehicles init="0" load="0" respawn="0" save="0"/> в db/economy.xml.
+        2. Запускает сервер и ждёт загрузки миссии, чтобы движок удалил весь транспорт (включая базы).
+        3. Останавливает сервер, возвращает исходный economy.xml и запускает сервер для нового спавна.
         """
         if not await self.stop_server():
             return False, "Не удалось остановить сервер перед вайпом автомобилей."
@@ -669,61 +643,57 @@ class NitradoControlMixin(NitradoFTPMixin):
 
         async with self._xml_lock:
             async with self._ftp_semaphore:
-                ok_expire, backup_xml, updated_cnt = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        self._set_vehicles_lifetime_sync, *creds, True, None
-                    ),
+                ok_disable, backup_xml = await asyncio.wait_for(
+                    asyncio.to_thread(self._set_economy_vehicles_sync, *creds, True, None),
                     timeout=15.0,
                 )
-            if not ok_expire or not backup_xml:
+            if not ok_disable or not backup_xml:
                 await self.start_server()
-                return False, "Не удалось обновить lifetime кузовов авто в db/types.xml."
+                return False, "Не удалось обновить тег <vehicles> в db/economy.xml."
 
             await asyncio.to_thread(self._save_backup_to_disk_sync, backup_xml)
 
             if not await self.start_server():
                 async with self._ftp_semaphore:
-                    ok_rb, _, _ = await asyncio.wait_for(
-                        asyncio.to_thread(self._set_vehicles_lifetime_sync, *creds, False, backup_xml),
+                    ok_rb, _ = await asyncio.wait_for(
+                        asyncio.to_thread(self._set_economy_vehicles_sync, *creds, False, backup_xml),
                         timeout=15.0,
                     )
                 if ok_rb:
                     await asyncio.to_thread(self._remove_backup_from_disk_sync)
-                return False, "Не удалось запустить сервер после изменения types.xml."
+                return False, "Не удалось запустить сервер после изменения economy.xml."
 
-        # Ждём выхода сервера в онлайн и даём Central Economy 60 секунд на очистку всех старых машин
+        # Ждём полной загрузки миссии и сохранения пустого списка транспорта
         started_ok = await self._wait_for_status(("started",), max_wait=240)
-        await asyncio.sleep(60 if started_ok else 120)
+        await asyncio.sleep(45 if started_ok else 120)
 
-        # Останавливаем сервер, возвращаем штатный types.xml и запускаем финально
+        # Останавливаем сервер, возвращаем исходный economy.xml и запускаем финально
         await self.stop_server()
         await self._wait_for_status(("stopped",), max_wait=90)
         await asyncio.sleep(5)
 
         creds_after = await self._get_ftp_credentials() or creds
         async with self._xml_lock, self._ftp_semaphore:
-            ok_restore, _, _ = await asyncio.wait_for(
-                asyncio.to_thread(
-                    self._set_vehicles_lifetime_sync, *creds_after, False, backup_xml
-                ),
+            ok_restore, _ = await asyncio.wait_for(
+                asyncio.to_thread(self._set_economy_vehicles_sync, *creds_after, False, backup_xml),
                 timeout=15.0,
             )
         if not ok_restore:
             await self.start_server()
-            return False, "Старые авто очищены, но не удалось вернуть исходный types.xml (бэкап сохранён на диске)!"
+            return False, "Старые авто удалены, но не удалось вернуть исходный economy.xml (бэкап сохранён на диске)!"
 
         await asyncio.to_thread(self._remove_backup_from_disk_sync)
         await self.start_server()
         return True, (
-            f"Обнулён lifetime для {updated_cnt} классов транспорта в types.xml, "
-            "старые машины удалены, штатный конфиг восстановлен. Сервер запускается."
+            "Транспорт очищен через db/economy.xml (включая базы и пустой онлайн), "
+            "штатный спавн восстановлен. Сервер запускается."
         )
 
     async def wipe_server(self, wipe_type: str = "full") -> tuple[bool, str]:
         """Выполняет полный вайп ('full') или вайп автомобилей ('cars') для консольного сервера Nitrado."""
         if wipe_type == "cars":
             try:
-                return await self._wipe_cars_console_types_xml()
+                return await self._wipe_cars_console_economy_xml()
             except Exception as e:
                 logger.error("Ошибка при консольном вайпе авто: %s", e, exc_info=True)
                 return False, f"Ошибка при вайпе транспорта: {e}"
@@ -832,6 +802,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             f'    <storm density="{storm_density}" threshold="0.88" timeout="60"/>\n'
             "</weather>\n"
         )
+
     @staticmethod
     def _update_gameplay_cfg_in_ftp(ftp: FTP, temp_c: int, night_darkness: int) -> bool:
         """Обновляет температуру (все 12 месяцев) и lightingConfig в cfggameplay.json (DayZ 1.30)."""
@@ -865,7 +836,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         updated_json = json.dumps(data, ensure_ascii=False, indent=4)
         NitradoFTPMixin._atomic_ftp_write(ftp, "cfggameplay.json", updated_json.encode("utf-8"))
         return True
-
     @staticmethod
     def _apply_season_ftp_sync(
         host: str,
