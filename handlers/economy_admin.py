@@ -1,3 +1,4 @@
+import asyncio
 import html
 import logging
 import re
@@ -9,6 +10,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMar
 
 from database.db import DEFAULT_ECONOMY_CONFIG
 from filters.admin import IsAdmin
+from services.shop_image_sync import sync_missing_shop_images
 from utils.ui import cancel_kb, chunk_buttons, notify_balance_change, safe_render_menu
 
 router = Router(name="economy_admin")
@@ -16,6 +18,7 @@ router.message.filter(IsAdmin())
 router.callback_query.filter(IsAdmin())
 
 logger = logging.getLogger(__name__)
+_IMAGE_SYNC_TASK: asyncio.Task | None = None
 
 ECO_LABELS = {
     "eco_start_bonus": ("🎁 Стартовый бонус", "монет при регистрации (≥ 0)"),
@@ -58,6 +61,8 @@ class AdminFinance(StatesGroup):
 
 class AdminEcoSettings(StatesGroup):
     wait_value = State()
+
+
 # ==========================================
 # 1. АДМИН-МЕНЮ УПРАВЛЕНИЯ МАГАЗИНОМ
 # ==========================================
@@ -91,6 +96,12 @@ async def admin_shop_menu(
             ],
             [
                 InlineKeyboardButton(
+                    text="🖼 Подгрузить фото (Wiki)",
+                    callback_data="ashop:sync_images",
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="⬅️ Назад в админ-панель", callback_data="menu"
                 )
             ],
@@ -106,6 +117,42 @@ async def admin_shop_menu(
         await safe_render_menu(event, text, kb)
         await event.answer()
 
+
+@router.callback_query(F.data == "ashop:sync_images")
+async def ashop_sync_images(callback: CallbackQuery, db, settings):
+    global _IMAGE_SYNC_TASK
+
+    if _IMAGE_SYNC_TASK and not _IMAGE_SYNC_TASK.done():
+        await callback.answer(
+            "⏳ Загрузка картинок уже запущена и идёт в фоне!", show_alert=True
+        )
+        return
+
+    row = await db.fetchone(
+        "SELECT COUNT(*) AS cnt FROM shop_items WHERE photo_file_id IS NULL OR TRIM(photo_file_id) = ''"
+    )
+    missing_cnt = int(row["cnt"]) if row else 0
+    if missing_cnt == 0:
+        await callback.answer("✅ У всех товаров уже есть картинки!", show_alert=True)
+        return
+
+    await callback.answer("🚀 Запускаю фоновую загрузку картинок...")
+    status_msg = await callback.message.answer(
+        f"⏳ <b>Подготовка загрузки картинок с DayZ Wiki...</b>\n"
+        f"Товаров без фото: <b>{missing_cnt}</b>",
+        parse_mode="HTML",
+    )
+
+    storage_chat_id = settings.admin_chat_id or callback.from_user.id
+    _IMAGE_SYNC_TASK = asyncio.create_task(
+        sync_missing_shop_images(
+            bot=callback.bot,
+            db=db,
+            status_chat_id=status_msg.chat.id,
+            status_message_id=status_msg.message_id,
+            storage_chat_id=storage_chat_id,
+        )
+    )
 # ---------- 1.1 УПРАВЛЕНИЕ КАТЕГОРИЯМИ ----------
 
 
@@ -149,6 +196,7 @@ async def acat_add_start(callback: CallbackQuery, state: FSMContext):
         cancel_kb("acat:menu"),
     )
     await callback.answer()
+
 
 @router.message(AdminShop.cat_create_title)
 async def acat_add_save(message: Message, db, state: FSMContext):
@@ -214,8 +262,6 @@ async def acat_view(callback: CallbackQuery, db, state: FSMContext):
     cat_id = int(callback.data.split(":")[2])
     if await _render_acat_detail(callback, db, cat_id):
         await callback.answer()
-
-
 @router.callback_query(F.data.startswith("acat:move:"))
 async def acat_move(callback: CallbackQuery, db):
     _, _, cat_id_str, direction = callback.data.split(":", 3)
@@ -236,6 +282,8 @@ async def acat_rename_start(callback: CallbackQuery, state: FSMContext):
         cancel_kb(f"acat:view:{cat_id}"),
     )
     await callback.answer()
+
+
 @router.message(AdminShop.cat_rename_title)
 async def acat_rename_save(message: Message, db, state: FSMContext):
     data = await state.get_data()
@@ -257,9 +305,11 @@ async def acat_rename_save(message: Message, db, state: FSMContext):
     await state.set_state(None)
     await message.answer(
         f"✅ Категория переименована в <b>{html.escape(title)}</b>!",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="⬅️ К категории", callback_data=f"acat:view:{cat_id}")]
-        ]),
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="⬅️ К категории", callback_data=f"acat:view:{cat_id}")]
+            ]
+        ),
         parse_mode="HTML",
     )
 
@@ -279,16 +329,25 @@ async def acat_delete_ask(callback: CallbackQuery, db):
             f"Внутри находятся: <b>{items_cnt}</b> товаров и <b>{subs_cnt}</b> подкатегорий.\n"
             "Если удалить категорию принудительно, все товары и подкатегории в ней также будут удалены!"
         )
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="💥 Удалить вместе со всеми товарами", callback_data=f"acat:del_yes:{cat_id}:1")],
-            [InlineKeyboardButton(text="❌ Отмена", callback_data=f"acat:view:{cat_id}")],
-        ])
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="💥 Удалить вместе со всеми товарами",
+                        callback_data=f"acat:del_yes:{cat_id}:1",
+                    )
+                ],
+                [InlineKeyboardButton(text="❌ Отмена", callback_data=f"acat:view:{cat_id}")],
+            ]
+        )
     else:
         text = f"🗑 Удалить пустую категорию <b>«{html.escape(str(cat['title']))}»</b>?"
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"acat:del_yes:{cat_id}:0")],
-            [InlineKeyboardButton(text="❌ Отмена", callback_data=f"acat:view:{cat_id}")],
-        ])
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="✅ Да, удалить", callback_data=f"acat:del_yes:{cat_id}:0")],
+                [InlineKeyboardButton(text="❌ Отмена", callback_data=f"acat:view:{cat_id}")],
+            ]
+        )
 
     await safe_render_menu(callback, text, kb)
     await callback.answer()
@@ -329,7 +388,6 @@ async def asub_menu(callback: CallbackQuery, db, state: FSMContext):
         InlineKeyboardMarkup(inline_keyboard=rows),
     )
     await callback.answer()
-
 async def _render_asub_cat(callback: CallbackQuery, db, slug: str) -> None:
     cat = await db.get_shop_category_by_slug(slug)
     cat_title = html.escape(str(cat["title"])) if cat else html.escape(slug)
@@ -500,8 +558,8 @@ async def asub_delete(callback: CallbackQuery, db):
     await db.delete_subcategory(int(sub_id_str))
     await callback.answer("🗑 Подкатегория удалена", show_alert=True)
     await _render_asub_cat(callback, db, slug)
-
 # ---------- 1.3 ДОБАВЛЕНИЕ ТОВАРА ----------
+
 
 @router.callback_query(F.data == "ashop:add")
 async def ashop_add_start(callback: CallbackQuery, db, state: FSMContext):
@@ -620,6 +678,7 @@ async def ashop_display_name(message: Message, state: FSMContext):
         reply_markup=cancel_kb("admin_shop"),
         parse_mode="HTML",
     )
+
 @router.message(AdminShop.add_classname)
 async def ashop_classname(message: Message, state: FSMContext):
     raw = (message.text or "").strip()
@@ -1098,6 +1157,7 @@ async def ashop_move_group_menu(callback: CallbackQuery, db):
     )
     await callback.answer()
 
+
 @router.callback_query(F.data.startswith("ashop_mv_cat:"))
 async def ashop_move_select_sub(callback: CallbackQuery, db):
     _, item_id_str, new_slug, page_str = callback.data.split(":", 3)
@@ -1220,6 +1280,7 @@ async def ashop_field_save(message: Message, db, state: FSMContext):
     ])
     await message.answer("✅ Параметр товара обновлён!", reply_markup=kb)
 
+
 @router.callback_query(F.data.startswith("ashop_photo:"))
 async def ashop_photo_prompt(callback: CallbackQuery, state: FSMContext):
     parts = callback.data.split(":")
@@ -1243,7 +1304,7 @@ async def ashop_photo_save(message: Message, db, state: FSMContext):
 
     if (message.text or "").strip().lower() == "/cancel":
         await state.set_state(None)
-        await message.answer("❌ Замена фото отменена.")
+        await message.answer("❌ Замена фото отменено.")
         return
 
     if not message.photo:
@@ -1262,8 +1323,6 @@ async def ashop_photo_save(message: Message, db, state: FSMContext):
         [InlineKeyboardButton(text="⬅️ Вернуться к товару", callback_data=f"ashop:edit:{item_id}:{page}")]
     ])
     await message.answer("✅ Фотография товара обновлена!", reply_markup=kb)
-
-
 @router.callback_query(F.data.startswith("ashop_del_photo:"))
 async def ashop_delete_photo(callback: CallbackQuery, db):
     parts = callback.data.split(":")
