@@ -40,6 +40,7 @@ class ShopMixin:
             "UPDATE shop_categories SET title = ? WHERE id = ?",
             (new_title.strip(), cat_id),
         )
+
     async def move_shop_category(self: "Database", cat_id: int, direction: str) -> None:
         """Меняет категорию местами с соседней ('up' или 'down')."""
         cats = await self.get_shop_categories()
@@ -189,6 +190,104 @@ class ShopMixin:
     async def delete_shop_item(self: "Database", item_id: int) -> None:
         await self.execute("DELETE FROM shop_items WHERE id = ?", (item_id,))
 
+    # ==================== МАГАЗИН: УМНЫЙ ПОИСК ТОВАРОВ ====================
+
+    async def search_shop_items(self: "Database", query: str, limit: int = 80) -> list[aiosqlite.Row]:
+        """
+        Умный поиск товаров по названию, game_classname, категории и подкатегории.
+        Решает проблему SQLite с регистром кириллицы и понимает игровой сленг DayZ.
+        """
+        raw = (query or "").strip().lower()
+        if not raw:
+            return []
+
+        norm_query = " ".join(raw.replace("ё", "е").split())
+
+        aliases: dict[str, tuple[str, ...]] = {
+            "калаш": ("ак", "ak", "akm", "ak74", "aks74u", "ka-"),
+            "ак": ("ak", "калаш", "ka-"),
+            "мка": ("m4", "m16", "м4", "м16"),
+            "эмка": ("m4", "m16", "м4", "м16"),
+            "свд": ("vsd", "svd"),
+            "всс": ("vss", "винторез"),
+            "винторез": ("vss", "всс"),
+            "вал": ("asval", "val"),
+            "мосинка": ("mosin", "мосин"),
+            "тундра": ("winchester", "tundra", "винчестер"),
+            "блейзер": ("b95", "blaze"),
+            "глушак": ("suppressor", "глушитель"),
+            "прицел": ("optic", "scope", "псо", "acog", "kashtan", "hunting"),
+            "пнв": ("nvg", "ночного"),
+            "гвозди": ("nail", "nailbox"),
+            "пластид": ("plastic", "explosive", "взрывчатка"),
+            "детонатор": ("detonator", "remote"),
+            "замок": ("codelock", "combinationlock"),
+            "бочка": ("barrel",),
+            "палатка": ("tent",),
+            "машина": ("ada", "olga", "sarka", "gunter", "humvee", "truck", "авто"),
+            "колесо": ("wheel",),
+            "аккум": ("battery", "аккумулятор"),
+            "радиатор": ("radiator",),
+            "свеча": ("sparkplug", "glowplug"),
+            "медицина": ("bandage", "saline", "morphine", "epinephrine", "tetracycline", "бинт", "морфин"),
+            "еда": ("bacon", "beans", "peaches", "spaghetti", "tuna", "canteen"),
+        }
+        search_variants: set[str] = {norm_query}
+        for key_word, syns in aliases.items():
+            if key_word in norm_query:
+                for syn in syns:
+                    search_variants.add(norm_query.replace(key_word, syn))
+
+        rows = await self.fetchall(
+            """
+            SELECT
+                i.*,
+                c.title AS cat_title,
+                s.name AS sub_name
+            FROM shop_items i
+            LEFT JOIN shop_categories c ON c.slug = i.category COLLATE NOCASE
+            LEFT JOIN shop_subcategories s ON s.id = i.subcategory_id
+            ORDER BY i.id ASC
+            """
+        )
+
+        scored: list[tuple[int, aiosqlite.Row]] = []
+
+        for row in rows:
+            name_norm = str(row["display_name"] or "").lower().replace("ё", "е")
+            cls_norm = str(row["game_classname"] or "").lower().replace("ё", "е")
+            cat_norm = str(row["cat_title"] or row["category"] or "").lower().replace("ё", "е")
+            sub_norm = str(row["sub_name"] or "").lower().replace("ё", "е")
+            full_blob = f"{name_norm} {class_norm if (class_norm := cls_norm) else ''} {cat_norm} {sub_norm}"
+
+            best_score = 0
+            for variant in search_variants:
+                tokens = [t for t in variant.split() if len(t) >= 1]
+                if not tokens:
+                    continue
+                if not all(tok in full_blob for tok in tokens):
+                    continue
+
+                if name_norm == variant or cls_norm == variant:
+                    score = 100
+                elif name_norm.startswith(variant) or cls_norm.startswith(variant):
+                    score = 80
+                elif variant in name_norm:
+                    score = 60
+                elif variant in cls_norm:
+                    score = 50
+                else:
+                    score = 30
+
+                if score > best_score:
+                    best_score = score
+
+            if best_score > 0:
+                scored.append((best_score, row))
+
+        scored.sort(key=lambda pair: (-pair[0], str(pair[1]["display_name"] or "").lower()))
+        return [row for _, row in scored[:limit]]
+
     # ==================== МАГАЗИН: ЗАКАЗЫ ====================
 
     async def create_shop_order(
@@ -220,4 +319,3 @@ class ShopMixin:
                     tuple(ids),
                 )
             return rows
-
