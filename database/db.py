@@ -97,6 +97,16 @@ class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin, Achi
                     DEFAULT_SHOP_CATEGORIES,
                 )
 
+            try:
+                from seed_shop import seed_shop_if_empty
+
+                added_items = await seed_shop_if_empty(db, "types.xml")
+                if added_items > 0:
+                    logger.info("[BOOT] Магазин автоматически наполнен из types.xml: %d товаров.", added_items)
+            except FileNotFoundError:
+                logger.warning("[BOOT] Файл types.xml не найден — автозаполнение магазина пропущено.")
+            except Exception as shop_err:
+                logger.error("[BOOT] Ошибка автозаполнения магазина: %s", shop_err, exc_info=True)
             cur_h = await db.execute("SELECT COUNT(*) AS cnt FROM hotzone_presets")
             row_h = await cur_h.fetchone()
             if row_h and int(row_h["cnt"]) == 0:
@@ -180,6 +190,7 @@ class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin, Achi
                 )
 
             await db.commit()
+
     async def _migrate_legacy_tables(self, db: aiosqlite.Connection) -> None:
         """Декларативное добавление недостающих колонок в существующие таблицы."""
         for table, columns in COLUMN_MIGRATIONS.items():
@@ -260,7 +271,6 @@ class Database(UsersMixin, ShopMixin, GroupsMixin, AdminMixin, BountyMixin, Achi
     async def set_hotzone_days(self, days: list[int]) -> None:
         clean = sorted({int(d) for d in days if 0 <= int(d) <= 6})
         await self.set_setting("hotzone_prime_days", ",".join(str(d) for d in clean))
-
     # ==================== МЕТОДЫ БИТВЫ ЗА ТЕРРИТОРИЮ ====================
 
     async def get_territory_config(self) -> dict[str, Any]:
