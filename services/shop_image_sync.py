@@ -12,7 +12,21 @@ from aiogram.types import BufferedInputFile
 logger = logging.getLogger(__name__)
 
 WIKI_API_URL = "https://wiki.gg"
-HEADERS = {"User-Agent": "ZakatDayZBot/1.0 (Shop Image Sync)"}
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json,image/webp,image/png,*/*;q=0.8",
+}
+
+# Прямые зеркала иконок предметов DayZ на GitHub (без Cloudflare)
+GITHUB_ICON_TEMPLATES = (
+    "https://githubusercontent.com{cls}.png",
+    "https://githubusercontent.com{cls}.png",
+    "https://githubusercontent.com{cls}.png",
+    "https://githubusercontent.com{cls}.png",
+)
 
 COLOR_SUFFIXES = (
     "_Black", "_Green", "_Tan", "_Camo", "_Olive", "_Brown",
@@ -28,7 +42,35 @@ def _strip_color_suffix(classname: str) -> str:
     return classname
 
 
-async def _fetch_wiki_image_url(session: aiohttp.ClientSession, query: str) -> str | None:
+async def _find_direct_github_icon(
+    session: aiohttp.ClientSession,
+    classname: str,
+) -> bytes | None:
+    """Проверяет прямые ссылки на PNG-иконки по точному game_classname."""
+    variants = [classname]
+    base = _strip_color_suffix(classname)
+    if base != classname:
+        variants.append(base)
+
+    for variant in variants:
+        for tpl in GITHUB_ICON_TEMPLATES:
+            url = tpl.format(cls=variant)
+            try:
+                async with session.get(url, headers=HEADERS, timeout=10) as resp:
+                    if resp.status == 200:
+                        data = await resp.read()
+                        if len(data) > 500:
+                            return data
+            except Exception:
+                continue
+    return None
+
+
+async def _fetch_wiki_image_url(
+    session: aiohttp.ClientSession,
+    query: str,
+    diag: dict[str, str],
+) -> str | None:
     params = {
         "action": "query",
         "generator": "search",
@@ -42,10 +84,11 @@ async def _fetch_wiki_image_url(session: aiohttp.ClientSession, query: str) -> s
     try:
         async with session.get(WIKI_API_URL, params=params, headers=HEADERS, timeout=15) as resp:
             if resp.status != 200:
+                diag.setdefault("wiki_err", f"Wiki HTTP {resp.status}")
                 return None
             data = await resp.json()
     except Exception as err:
-        logger.debug("Wiki API error for '%s': %s", query, err)
+        diag.setdefault("wiki_err", f"Wiki net: {type(err).__name__}")
         return None
 
     pages = data.get("query", {}).get("pages", [])
@@ -62,7 +105,8 @@ async def _download_bytes(session: aiohttp.ClientSession, url: str) -> bytes | N
     try:
         async with session.get(url, headers=HEADERS, timeout=20) as resp:
             if resp.status == 200:
-                return await resp.read()
+                data = await resp.read()
+                return data if len(data) > 500 else None
     except Exception as err:
         logger.debug("Download error for %s: %s", url, err)
     return None
@@ -73,6 +117,7 @@ async def _get_telegram_file_id(
     storage_chat_id: int,
     img_bytes: bytes,
     filename: str,
+    diag: dict[str, str],
 ) -> str | None:
     for attempt in range(2):
         try:
@@ -91,6 +136,7 @@ async def _get_telegram_file_id(
         except TelegramRetryAfter as retry_err:
             await asyncio.sleep(retry_err.retry_after + 1)
         except Exception as err:
+            diag.setdefault("tg_err", f"TG upload ({storage_chat_id}): {err}")
             logger.warning("Ошибка загрузки %s в Telegram: %s", filename, err)
             if attempt == 0:
                 await asyncio.sleep(1.5)
@@ -104,7 +150,7 @@ async def sync_missing_shop_images(
     status_message_id: int,
     storage_chat_id: int,
 ) -> None:
-    """Фоновая задача: ищет на DayZ Wiki иконки для товаров без photo_file_id и обновляет БД."""
+    """Фоновая задача: ищет иконки для товаров без photo_file_id и обновляет БД."""
     rows = await db.fetchall(
         """
         SELECT id, display_name, game_classname
@@ -125,6 +171,7 @@ async def sync_missing_shop_images(
 
     updated = 0
     missing: list[str] = []
+    diag: dict[str, str] = {}
 
     async with aiohttp.ClientSession() as http:
         for idx, row in enumerate(rows, start=1):
@@ -138,7 +185,7 @@ async def sync_missing_shop_images(
                     status_chat_id,
                     status_message_id,
                     (
-                        f"⏳ <b>Загрузка картинок с DayZ Wiki...</b>\n\n"
+                        f"⏳ <b>Загрузка картинок для магазина...</b>\n\n"
                         f"• Обработано: <b>{idx} / {total}</b>\n"
                         f"• Загружено фото: <b>{updated}</b>\n"
                         f"• Не найдено: <b>{len(missing)}</b>\n"
@@ -146,28 +193,33 @@ async def sync_missing_shop_images(
                     ),
                 )
 
-            img_url: str | None = None
+            img_bytes: bytes | None = None
+
+            # 1. Пробуем прямые зеркала PNG-иконок на GitHub
             if classname:
-                img_url = await _fetch_wiki_image_url(http, classname)
-                if not img_url:
-                    base_cls = _strip_color_suffix(classname)
-                    if base_cls != classname:
-                        img_url = await _fetch_wiki_image_url(http, base_cls)
+                img_bytes = await _find_direct_github_icon(http, classname)
 
-            if not img_url and display_name:
-                clean_title = re.sub(r"\(.*?\)", "", display_name).strip()
-                if clean_title:
-                    img_url = await _fetch_wiki_image_url(http, clean_title)
+            # 2. Если на GitHub нет — ищем через DayZ Wiki API
+            if not img_bytes:
+                img_url: str | None = None
+                if classname:
+                    img_url = await _fetch_wiki_image_url(http, classname, diag)
+                    if not img_url:
+                        base_cls = _strip_color_suffix(classname)
+                        if base_cls != classname:
+                            img_url = await _fetch_wiki_image_url(http, base_cls, diag)
 
-            if not img_url:
-                missing.append(f"{classname} ({display_name})")
-                await asyncio.sleep(0.35)
-                continue
+                if not img_url and display_name:
+                    clean_title = re.sub(r"\(.*?\)", "", display_name).strip()
+                    if clean_title:
+                        img_url = await _fetch_wiki_image_url(http, clean_title, diag)
 
-            img_bytes = await _download_bytes(http, img_url)
+                if img_url:
+                    img_bytes = await _download_bytes(http, img_url)
+
             if not img_bytes:
                 missing.append(f"{classname} ({display_name})")
-                await asyncio.sleep(0.35)
+                await asyncio.sleep(0.25)
                 continue
 
             file_id = await _get_telegram_file_id(
@@ -175,6 +227,7 @@ async def sync_missing_shop_images(
                 storage_chat_id=storage_chat_id,
                 img_bytes=img_bytes,
                 filename=f"{classname or item_id}.png",
+                diag=diag,
             )
             if file_id:
                 await db.execute(
@@ -185,14 +238,18 @@ async def sync_missing_shop_images(
             else:
                 missing.append(f"{classname} ({display_name})")
 
-            # Пауза 1.2 сек для защиты от лимитов Telegram и Wiki API
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(1.1)
+
+    diag_block = ""
+    if updated == 0 and diag:
+        reasons = "\n".join(f"• <code>{html.escape(v)}</code>" for v in diag.values())
+        diag_block = f"\n\n🩺 <b>Диагностика сбоев:</b>\n{reasons}"
 
     missing_preview = ""
     if missing:
         sample = "\n".join(f"• <code>{html.escape(m)}</code>" for m in missing[:15])
         extra = f"\n<i>...и ещё {len(missing) - 15} шт.</i>" if len(missing) > 15 else ""
-        missing_preview = f"\n\n⚠️ <b>Не нашлись на Wiki ({len(missing)}):</b>\n{sample}{extra}"
+        missing_preview = f"\n\n⚠️ <b>Не нашлись ({len(missing)}):</b>\n{sample}{extra}"
 
     await _safe_edit_status(
         bot,
@@ -203,6 +260,7 @@ async def sync_missing_shop_images(
             f"• Всего проверено: <b>{total}</b>\n"
             f"• Успешно привязано: <b>{updated}</b>\n"
             f"• Остались без фото: <b>{len(missing)}</b>"
+            f"{diag_block}"
             f"{missing_preview}"
         ),
     )
