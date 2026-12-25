@@ -101,11 +101,10 @@ async def admin_shop_menu(
     if isinstance(event, Message):
         await event.answer(text, reply_markup=kb, parse_mode="HTML")
     elif getattr(event, "id", None) == "0":
-        await event.message.answer(text, reply_markup=markup, parse_mode="HTML")
+        await event.message.answer(text, reply_markup=kb, parse_mode="HTML")
     else:
         await safe_render_menu(event, text, kb)
         await event.answer()
-
 
 # ---------- 1.1 УПРАВЛЕНИЕ КАТЕГОРИЯМИ ----------
 
