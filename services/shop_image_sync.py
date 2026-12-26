@@ -15,7 +15,6 @@ logger = logging.getLogger(__name__)
 WIKIGG_API = "https://dayz.wiki.gg/api.php"
 FANDOM_API = "https://dayz.fandom.com/api.php"
 
-# Сначала ищем на dayz.wiki.gg (открытый CDN без агрессивной блокировки), затем на Fandom
 WIKI_ENDPOINTS = (WIKIGG_API, FANDOM_API)
 
 HEADERS = {
@@ -35,16 +34,79 @@ IMG_HEADERS = {
 
 COLOR_SUFFIXES = (
     "_Black", "_Green", "_Tan", "_Camo", "_Olive", "_Brown",
-    "_Blue", "_Red", "_Yellow", "_White", "_Grey", "_Pink", "_Orange",
+    "_Blue", "_Red", "_Yellow", "_White", "_Grey", "_Gray", "_Pink", "_Orange",
     "_Beige", "_Khaki", "_Dark", "_Light", "_Camo1", "_Camo2",
+    "_Desert", "_Winter", "_Gold", "_Natural", "_Woodland", "_Autumn", "_Summer",
+    "_BackLeft", "_BackRight", "_FrontLeft", "_FrontRight", "_Driver", "_CoDriver",
 )
+
+# Точечные соответствия игровых classname -> названий страниц на DayZ Wiki
+CLASSNAME_ALIASES: dict[str, str] = {
+    "AliceBag": "Field Backpack",
+    "AmmoBox": "300 Round Box",
+    "AmmoBox_00buck_10rnd": "12ga 00 Buckshots",
+    "AmmoBox_12gaSlug_10rnd": "12ga Rifled Slugs",
+    "AmmoBox_12gaRubberSlug_10Rnd": "12ga Rubber Slugs",
+    "CivSedanDoors": "Olga 24",
+    "HatchbackDoors": "Ada 4x4",
+    "Hatchback_02_Door": "Gunter 2",
+    "Sedan_02_Door": "Sarka 120",
+    "Truck_01_Door": "M3S",
+    "Offroad_02_Door": "M1025",
+}
 
 
 def _strip_color_suffix(classname: str) -> str:
-    for suffix in COLOR_SUFFIXES:
-        if classname.endswith(suffix):
-            return classname[: -len(suffix)]
-    return classname
+    cleaned = classname
+    changed = True
+    while changed:
+        changed = False
+        for suffix in COLOR_SUFFIXES:
+            if cleaned.endswith(suffix):
+                cleaned = cleaned[: -len(suffix)]
+                changed = True
+    return cleaned
+
+
+def _build_query_variants(classname: str, display_name: str) -> list[str]:
+    """Генерирует упорядоченный список поисковых запросов для Wiki."""
+    variants: list[str] = []
+
+    def _add(q: str) -> None:
+        q = q.strip()
+        if q and q not in variants:
+            variants.append(q)
+
+    if classname:
+        base_cls = _strip_color_suffix(classname)
+
+        if classname in CLASSNAME_ALIASES:
+            _add(CLASSNAME_ALIASES[classname])
+        if base_cls in CLASSNAME_ALIASES:
+            _add(CLASSNAME_ALIASES[base_cls])
+
+        _add(classname)
+        if base_cls != classname:
+            _add(base_cls)
+
+        # Разделение букв и цифр дефисом и пробелом: AK101 -> AK-101 / AK 101, CZ527 -> CZ-527 / CZ 527
+        for src in (classname, base_cls):
+            hyphenated = re.sub(r"([A-Za-z])(\d)", r"\1-\2", src).replace("_", " ")
+            spaced = re.sub(r"([A-Za-z])(\d)", r"\1 \2", src).replace("_", " ")
+            _add(hyphenated)
+            _add(spaced)
+
+        # Для коробок патронов вида AmmoBox_556x45_20Rnd -> пробовать центральную часть (556x45)
+        if classname.startswith("AmmoBox_"):
+            parts = classname.split("_")
+            if len(parts) >= 2:
+                _add(parts[1])
+
+    if display_name:
+        clean_title = re.sub(r"\(.*?\)", "", display_name).strip()
+        _add(clean_title)
+
+    return variants
 
 
 async def _query_mediawiki_urls(
@@ -53,7 +115,6 @@ async def _query_mediawiki_urls(
     query: str,
     diag: dict[str, str],
 ) -> list[str]:
-    """Возвращает список подходящих URL изображений со страниц MediaWiki по запросу."""
     params = {
         "action": "query",
         "generator": "search",
@@ -90,8 +151,6 @@ async def _query_mediawiki_urls(
                 if img_url not in urls:
                     urls.append(img_url)
     return urls
-
-
 async def _download_bytes(
     session: aiohttp.ClientSession,
     url: str,
@@ -121,7 +180,6 @@ async def _fetch_and_download_any_wiki(
     query: str,
     diag: dict[str, str],
 ) -> bytes | None:
-    """Ищет картинку по очереди на dayz.wiki.gg и https://fandom.com, пробуя скачать до первого успеха."""
     for api_url in WIKI_ENDPOINTS:
         urls = await _query_mediawiki_urls(session, api_url, query, diag)
         for img_url in urls[:3]:
@@ -199,7 +257,7 @@ async def sync_missing_shop_images(
             classname = str(row["game_classname"] or "").strip()
             display_name = str(row["display_name"] or "").strip()
 
-            if idx == 1 or idx % 10 == 0 or idx == total:
+            if idx == 1 or idx % 5 == 0 or idx == total:
                 await _safe_edit_status(
                     bot,
                     status_chat_id,
@@ -214,17 +272,10 @@ async def sync_missing_shop_images(
                 )
 
             img_bytes: bytes | None = None
-            if classname:
-                img_bytes = await _fetch_and_download_any_wiki(http, classname, diag)
-                if not img_bytes:
-                    base_cls = _strip_color_suffix(classname)
-                    if base_cls != classname:
-                        img_bytes = await _fetch_and_download_any_wiki(http, base_cls, diag)
-
-            if not img_bytes and display_name:
-                clean_title = re.sub(r"\(.*?\)", "", display_name).strip()
-                if clean_title:
-                    img_bytes = await _fetch_and_download_any_wiki(http, clean_title, diag)
+            for query_variant in _build_query_variants(classname, display_name):
+                img_bytes = await _fetch_and_download_any_wiki(http, query_variant, diag)
+                if img_bytes:
+                    break
 
             if not img_bytes:
                 missing.append(f"{classname} ({display_name})")
@@ -247,7 +298,14 @@ async def sync_missing_shop_images(
             else:
                 missing.append(f"{classname} ({display_name})")
 
-            await asyncio.sleep(1.1)
+            await asyncio.sleep(1.0)
+
+    if missing:
+        logger.warning(
+            "[IMAGE_SYNC] Полный список ненайденных товаров (%d шт.):\n%s",
+            len(missing),
+            "\n".join(missing),
+        )
 
     diag_block = ""
     if updated == 0 and diag:
@@ -256,8 +314,12 @@ async def sync_missing_shop_images(
 
     missing_preview = ""
     if missing:
-        sample = "\n".join(f"• <code>{html.escape(m)}</code>" for m in missing[:15])
-        extra = f"\n<i>...и ещё {len(missing) - 15} шт.</i>" if len(missing) > 15 else ""
+        sample = "\n".join(f"• <code>{html.escape(m)}</code>" for m in missing[:20])
+        extra = (
+            f"\n<i>...и ещё {len(missing) - 20} шт. (полный список записан в логи сервера)</i>"
+            if len(missing) > 20
+            else ""
+        )
         missing_preview = f"\n\n⚠️ <b>Не нашлись ({len(missing)}):</b>\n{sample}{extra}"
 
     await _safe_edit_status(
