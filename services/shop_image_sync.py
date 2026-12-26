@@ -12,11 +12,11 @@ from aiogram.types import BufferedInputFile
 
 logger = logging.getLogger(__name__)
 
-FANDOM_API = "https://dayz.fandom.com/api.php"
 WIKIGG_API = "https://dayz.wiki.gg/api.php"
+FANDOM_API = "https://dayz.fandom.com/api.php"
 
-WIKI_ENDPOINTS = (FANDOM_API, WIKIGG_API)
-
+# Сначала ищем на dayz.wiki.gg (открытый CDN без агрессивной блокировки), затем на Fandom
+WIKI_ENDPOINTS = (WIKIGG_API, FANDOM_API)
 
 HEADERS = {
     "User-Agent": "ZakatDayZBot/1.0 (https://t.me; DayZ Server Shop Sync)",
@@ -27,9 +27,10 @@ HEADERS = {
 IMG_HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
     "Accept": "image/avif,image/webp,image/apng,image/png,image/*,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
 }
 
 COLOR_SUFFIXES = (
@@ -46,12 +47,13 @@ def _strip_color_suffix(classname: str) -> str:
     return classname
 
 
-async def _query_mediawiki(
+async def _query_mediawiki_urls(
     session: aiohttp.ClientSession,
     api_url: str,
     query: str,
     diag: dict[str, str],
-) -> str | None:
+) -> list[str]:
+    """Возвращает список подходящих URL изображений со страниц MediaWiki по запросу."""
     params = {
         "action": "query",
         "generator": "search",
@@ -71,36 +73,23 @@ async def _query_mediawiki(
                     f"err_{api_url}",
                     f"{api_url}: HTTP {resp.status} ({ctype.split(';')[0]})",
                 )
-                return None
+                return []
             data = await resp.json(content_type=None)
     except Exception as err:
         diag.setdefault(f"err_{api_url}", f"{api_url}: {type(err).__name__}: {err}")
-        return None
+        return []
 
     pages = data.get("query", {}).get("pages", [])
     pages.sort(key=lambda p: p.get("index", 999))
 
+    urls: list[str] = []
     for page in pages:
         for key in ("original", "thumbnail"):
             img_url = page.get(key, {}).get("source")
             if img_url and any(ext in img_url.lower() for ext in (".png", ".jpg", ".jpeg", ".webp")):
-                # Для Fandom убираем обрезку /revision/latest/scale-to-width-down/... если мешает
-                if "static.wikia.nocookie.net" in img_url and "/revision/" in img_url:
-                    img_url = img_url.split("/revision/")[0]
-                return img_url
-    return None
-
-
-async def _fetch_any_wiki_image_url(
-    session: aiohttp.ClientSession,
-    query: str,
-    diag: dict[str, str],
-) -> str | None:
-    for api_url in WIKI_ENDPOINTS:
-        url = await _query_mediawiki(session, api_url, query, diag)
-        if url:
-            return url
-    return None
+                if img_url not in urls:
+                    urls.append(img_url)
+    return urls
 
 
 async def _download_bytes(
@@ -108,8 +97,14 @@ async def _download_bytes(
     url: str,
     diag: dict[str, str],
 ) -> bytes | None:
+    headers = dict(IMG_HEADERS)
+    if "wiki.gg" in url:
+        headers["Referer"] = "https://wiki.gg"
+    elif "wikia.nocookie.net" in url or "fandom.com" in url:
+        headers["Referer"] = "https://fandom.com"
+
     try:
-        async with session.get(url, headers=IMG_HEADERS, timeout=20) as resp:
+        async with session.get(url, headers=headers, timeout=20, allow_redirects=True) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if resp.status == 200 and "image" in ctype:
                 data = await resp.read()
@@ -118,6 +113,21 @@ async def _download_bytes(
             diag.setdefault("dl_err", f"DL HTTP {resp.status} ({ctype.split(';')[0]})")
     except Exception as err:
         diag.setdefault("dl_err", f"DL {type(err).__name__}: {err}")
+    return None
+
+
+async def _fetch_and_download_any_wiki(
+    session: aiohttp.ClientSession,
+    query: str,
+    diag: dict[str, str],
+) -> bytes | None:
+    """Ищет картинку по очереди на dayz.wiki.gg и https://fandom.com, пробуя скачать до первого успеха."""
+    for api_url in WIKI_ENDPOINTS:
+        urls = await _query_mediawiki_urls(session, api_url, query, diag)
+        for img_url in urls[:3]:
+            img_bytes = await _download_bytes(session, img_url, diag)
+            if img_bytes:
+                return img_bytes
     return None
 
 
@@ -159,7 +169,7 @@ async def sync_missing_shop_images(
     status_message_id: int,
     storage_chat_id: int,
 ) -> None:
-    """Фоновая задача: ищет иконки на DayZ Fandom / Wiki и обновляет БД."""
+    """Фоновая задача: ищет иконки на DayZ Wiki.gg / Fandom и обновляет БД."""
     rows = await db.fetchall(
         """
         SELECT id, display_name, game_classname
@@ -203,28 +213,22 @@ async def sync_missing_shop_images(
                     ),
                 )
 
-            img_url: str | None = None
+            img_bytes: bytes | None = None
             if classname:
-                img_url = await _fetch_any_wiki_image_url(http, classname, diag)
-                if not img_url:
+                img_bytes = await _fetch_and_download_any_wiki(http, classname, diag)
+                if not img_bytes:
                     base_cls = _strip_color_suffix(classname)
                     if base_cls != classname:
-                        img_url = await _fetch_any_wiki_image_url(http, base_cls, diag)
+                        img_bytes = await _fetch_and_download_any_wiki(http, base_cls, diag)
 
-            if not img_url and display_name:
+            if not img_bytes and display_name:
                 clean_title = re.sub(r"\(.*?\)", "", display_name).strip()
                 if clean_title:
-                    img_url = await _fetch_any_wiki_image_url(http, clean_title, diag)
+                    img_bytes = await _fetch_and_download_any_wiki(http, clean_title, diag)
 
-            if not img_url:
-                missing.append(f"{classname} ({display_name})")
-                await asyncio.sleep(0.3)
-                continue
-
-            img_bytes = await _download_bytes(http, img_url, diag)
             if not img_bytes:
                 missing.append(f"{classname} ({display_name})")
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.4)
                 continue
 
             file_id = await _get_telegram_file_id(
