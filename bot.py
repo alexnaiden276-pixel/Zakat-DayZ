@@ -100,8 +100,6 @@ def _find_service_entrypoint(module: Any) -> Callable[..., Awaitable[Any]] | Non
             if fn.__name__.startswith(prefix):
                 return fn
     return candidates[0] if candidates else None
-
-
 def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[str, Any]:
     """Сопоставляет сигнатуру функции с доступными зависимостями из context_pool."""
     sig = inspect.signature(fn)
@@ -146,8 +144,8 @@ async def _supervised_worker(
     restart_delay: float = 10.0,
 ) -> None:
     """
-    Обёртка-супервизор для фоновых служб:
-    при неожиданном исключении логирует сбой, уведомляет админа и перезапускает задачу.
+    Обёртка-супервизор для фоновых служб: при неожиданном исключении
+    логирует сбой, уведомляет админа и перезапускает задачу.
     """
     fatal_notified = False
     while True:
@@ -203,6 +201,8 @@ def _spawn_supervised_task(
     )
     tasks.add(task)
     task.add_done_callback(tasks.discard)
+
+
 def _spawn_background_services(
     tasks: set[asyncio.Task],
     context_pool: dict[str, Any],
@@ -233,8 +233,6 @@ def _spawn_background_services(
         except Exception as err:
             logger.error("[BOOT] Не удалось запустить службу %s: %s", full_name, err, exc_info=True)
     return started
-
-
 async def _setup_bot_commands(bot: Bot) -> None:
     """Устанавливает стандартное меню команд Telegram в личных сообщениях."""
     commands = [
@@ -270,10 +268,21 @@ def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> Non
         logger.error("Необработанное исключение при обработке апдейта: %s", exc, exc_info=exc)
 
         if settings.admin_chat_id:
+            trigger = "неизвестный апдейт"
+            upd = event.update
+            if upd.callback_query:
+                trigger = f"callback: {upd.callback_query.data!r}"
+            elif upd.message:
+                trigger = f"message: {(upd.message.text or '<медиа>')[:60]!r}"
+
+            # Убираем системные кадры site-packages, оставляя файлы вашего проекта и текст ошибки
             tb_lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
-            short_tb = "".join(tb_lines[-4:])[-1500:]
+            project_tb = [line for line in tb_lines if "site-packages" not in line]
+            short_tb = "".join(project_tb)[-3200:]
+
             alert_text = (
-                "⚠️ <b>Ошибка в работе бота</b>\n\n"
+                "⚠️ <b>Ошибка в работе бота</b>\n"
+                f"Триггер: <code>{html.escape(trigger)}</code>\n\n"
                 f"<code>{html.escape(short_tb)}</code>"
             )
             await _notify_admin(bot, settings.admin_chat_id, alert_text)
@@ -283,6 +292,9 @@ def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> Non
 async def main() -> None:
     logger.info("Запуск Zakat DayZ Bot...")
     settings: Settings = load_settings()
+
+    if not settings.bot_token or not settings.nitrado_token:
+        raise ValueError("Не заданы обязательные токены BOT_TOKEN или NITRADO_TOKEN в конфигурации.")
 
     db = Database(settings.db_path)
     await db.init()
@@ -399,6 +411,7 @@ async def main() -> None:
             bot=bot,
             admin_chat_id=settings.admin_chat_id,
         )
+
         context_pool: dict[str, Any] = {
             "bot": bot,
             "db": db,
@@ -459,7 +472,13 @@ async def main() -> None:
         for task in list(bg_tasks):
             task.cancel()
         if bg_tasks:
-            await asyncio.gather(*bg_tasks, return_exceptions=True)
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*bg_tasks, return_exceptions=True),
+                    timeout=10.0,
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Часть фоновых задач не успела завершиться за 10 сек.")
 
         for name, closer in (
             ("nitrado", nitrado.close),
