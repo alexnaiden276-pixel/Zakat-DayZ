@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 COORDS_INPUT_RE = re.compile(r"^\s*(-?\d+(?:[.,]\d+)?)\s*[,;/\s]+\s*(-?\d+(?:[.,]\d+)?)\s*$")
 MAX_CART_ITEM_QTY = 20
+CAT_PAGE_SIZE = 10
 SEARCH_PAGE_SIZE = 8
 SEARCH_CTX_KEY = "__search__"
 
@@ -65,12 +66,11 @@ async def _check_shop_orders_allowed(db, nitrado_api) -> tuple[bool, str]:
         if status_raw and status_raw != "started":
             return (
                 False,
-                "⏳ Сервер сейчас перезагружается или остановлен.\n"
+                "⏳ Сервер сейчас перезагружается или оставлен.\n"
                 "Новые заказы станут доступны после запуска сервера и очистки старых заказов.",
             )
 
     return True, ""
-
 # ==========================================
 # 1. ТЕРМИНАЛ, ПОДКАТЕГОРИИ И КОРЗИНА ПОКУПАТЕЛЯ
 # ==========================================
@@ -81,10 +81,11 @@ async def _build_category_view(
     state: FSMContext,
     key: str,
     sub_id: int | None = None,
+    page: int = 0,
 ) -> tuple[str, InlineKeyboardMarkup]:
     data = await state.get_data()
     cart = data.get("cart", {})
-    rows = []
+    rows: list[list[InlineKeyboardButton]] = []
 
     cat_row = await db.get_shop_category_by_slug(key)
     cat_title_raw = str(cat_row["title"]) if cat_row else key
@@ -93,7 +94,7 @@ async def _build_category_view(
     if sub_id is None:
         subcats = await db.get_subcategories(key)
         sub_btns = [
-            InlineKeyboardButton(text=f"📁 {sc['name']}", callback_data=f"subcat:{key}:{sc['id']}")
+            InlineKeyboardButton(text=f"📁 {sc['name']}", callback_data=f"subcat:{key}:{sc['id']}:0")
             for sc in subcats
         ]
         rows.extend(chunk_buttons(sub_btns, cols=2))
@@ -107,27 +108,43 @@ async def _build_category_view(
 
     has_content = bool(rows or items)
 
-    for item in items:
+    total_items = len(items)
+    total_pages = max(1, math.ceil(total_items / CAT_PAGE_SIZE))
+    page = max(0, min(page, total_pages - 1))
+    page_items = items[page * CAT_PAGE_SIZE : (page + 1) * CAT_PAGE_SIZE]
+
+    sub_suffix = str(sub_id) if sub_id is not None else "0"
+    for item in page_items:
         in_cart = cart.get(str(item["id"]), 0)
         badge = f" [в корзине: {in_cart}]" if in_cart else ""
         pic_icon = "🖼 " if item["photo_file_id"] else ""
-        sub_suffix = str(sub_id) if sub_id is not None else "0"
         rows.append([
             InlineKeyboardButton(
                 text=f"{pic_icon}{item['display_name']} — {item['price']} 🪙{badge}",
-                callback_data=f"item_view:{item['id']}:{key}:{sub_suffix}",
+                callback_data=f"item_view:{item['id']}:{key}:{sub_suffix}:{page}",
             )
         ])
+
+    if total_pages > 1:
+        nav_row: list[InlineKeyboardButton] = []
+        base_cb = f"cat:{key}" if sub_id is None else f"subcat:{key}:{sub_id}"
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="⬅️ Пред.", callback_data=f"{base_cb}:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"📄 {page + 1}/{total_pages}", callback_data="cart:noop"))
+        if page + 1 < total_pages:
+            nav_row.append(InlineKeyboardButton(text="След. ➡️", callback_data=f"{base_cb}:{page + 1}"))
+        rows.append(nav_row)
 
     total_in_cart = sum(cart.values())
     rows.append([InlineKeyboardButton(text=f"🛒 Перейти в корзину ({total_in_cart})", callback_data="cart:view")])
 
     if sub_id is not None:
-        rows.append([InlineKeyboardButton(text=f"⬅️ Назад в «{cat_title_raw}»", callback_data=f"cat:{key}")])
+        rows.append([InlineKeyboardButton(text=f"⬅️ Назад в «{cat_title_raw}»", callback_data=f"cat:{key}:0")])
     rows.append([InlineKeyboardButton(text="⬅️ Все категории", callback_data="terminal")])
 
     if has_content:
-        text = f"{header}\nВыберите группу или товар для просмотра и покупки:"
+        page_note = f" (стр. {page + 1}/{total_pages})" if total_pages > 1 else ""
+        text = f"{header}{page_note}\nВыберите группу или товар для просмотра и покупки:"
     else:
         text = f"{header}\n\n<i>В этом разделе пока пусто.</i>"
 
@@ -145,7 +162,7 @@ async def terminal(callback: CallbackQuery, db, state: FSMContext | None = None)
 
     cats = await db.get_shop_categories()
     cat_buttons = [
-        InlineKeyboardButton(text=str(c["title"]), callback_data=f"cat:{c['slug']}")
+        InlineKeyboardButton(text=str(c["title"]), callback_data=f"cat:{c['slug']}:0")
         for c in cats
     ]
     rows = chunk_buttons(cat_buttons, cols=2)
@@ -165,28 +182,36 @@ async def terminal(callback: CallbackQuery, db, state: FSMContext | None = None)
 
 @router.callback_query(F.data.startswith("cat:"))
 async def open_category(callback: CallbackQuery, db, state: FSMContext):
-    _, key = callback.data.split(":", 1)
+    parts = callback.data.split(":")
+    key = parts[1]
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+
     cat_row = await db.get_shop_category_by_slug(key)
     if not cat_row:
         await callback.answer("Категория не найдена", show_alert=True)
         return
 
-    text, markup = await _build_category_view(db, state, key, sub_id=None)
+    text, markup = await _build_category_view(db, state, key, sub_id=None, page=page)
     await safe_render_menu(callback, text, markup)
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("subcat:"))
 async def open_subcategory(callback: CallbackQuery, db, state: FSMContext):
-    _, key, sub_id_str = callback.data.split(":", 2)
+    parts = callback.data.split(":")
+    key = parts[1]
+    sub_id = int(parts[2])
+    page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+
     cat_row = await db.get_shop_category_by_slug(key)
     if not cat_row:
         await callback.answer("Категория не найдена", show_alert=True)
         return
 
-    text, markup = await _build_category_view(db, state, key, sub_id=int(sub_id_str))
+    text, markup = await _build_category_view(db, state, key, sub_id=sub_id, page=page)
     await safe_render_menu(callback, text, markup)
     await callback.answer()
+
 # ==========================================
 # 1.0 ПОИСК ТОВАРОВ В МАГАЗИНЕ
 # ==========================================
@@ -213,7 +238,7 @@ def _build_search_results_view(
         rows.append([
             InlineKeyboardButton(
                 text=f"{pic_icon}{item['display_name']} — {item['price']} 🪙{badge}",
-                callback_data=f"item_view:{item['id']}:{SEARCH_CTX_KEY}:{page}",
+                callback_data=f"item_view:{item['id']}:{SEARCH_CTX_KEY}:{page}:0",
             )
         ])
 
@@ -255,6 +280,8 @@ async def shop_search_start(callback: CallbackQuery, state: FSMContext):
         kb,
     )
     await callback.answer()
+
+
 @router.message(ShopSearch.waiting_query)
 async def shop_search_process(message: Message, db, state: FSMContext):
     query = (message.text or "").strip()
@@ -309,14 +336,14 @@ async def shop_search_process(message: Message, db, state: FSMContext):
         )
         rows = [
             [
-                InlineKeyboardButton(text="➕ 1", callback_data=f"cart:add:1:{item_id}:{SEARCH_CTX_KEY}:0"),
-                InlineKeyboardButton(text="➕ 2", callback_data=f"cart:add:2:{item_id}:{SEARCH_CTX_KEY}:0"),
-                InlineKeyboardButton(text="➕ 5", callback_data=f"cart:add:5:{item_id}:{SEARCH_CTX_KEY}:0"),
+                InlineKeyboardButton(text="➕ 1", callback_data=f"cart:add:1:{item_id}:{SEARCH_CTX_KEY}:0:0"),
+                InlineKeyboardButton(text="➕ 2", callback_data=f"cart:add:2:{item_id}:{SEARCH_CTX_KEY}:0:0"),
+                InlineKeyboardButton(text="➕ 5", callback_data=f"cart:add:5:{item_id}:{SEARCH_CTX_KEY}:0:0"),
             ],
             [
-                InlineKeyboardButton(text="➖ 1", callback_data=f"cart:dec:{item_id}:{SEARCH_CTX_KEY}:0"),
+                InlineKeyboardButton(text="➖ 1", callback_data=f"cart:dec:{item_id}:{SEARCH_CTX_KEY}:0:0"),
                 InlineKeyboardButton(text=f"{qty} шт.", callback_data="cart:noop"),
-                InlineKeyboardButton(text="🗑 Убрать", callback_data=f"cart:rem:{item_id}:{SEARCH_CTX_KEY}:0"),
+                InlineKeyboardButton(text="🗑 Убрать", callback_data=f"cart:rem:{item_id}:{SEARCH_CTX_KEY}:0:0"),
             ],
             [InlineKeyboardButton(text="🔍 Новый поиск", callback_data="shop_search:start")],
             [InlineKeyboardButton(text="🛒 Перейти в корзину", callback_data="cart:view")],
@@ -361,8 +388,12 @@ async def shop_search_page(callback: CallbackQuery, db, state: FSMContext):
 
 @router.callback_query(F.data.startswith("item_view:"))
 async def view_shop_item(callback: CallbackQuery, db, state: FSMContext):
-    _, item_id_str, key, sub_suffix = callback.data.split(":", 3)
-    item_id = int(item_id_str)
+    parts = callback.data.split(":")
+    item_id = int(parts[1])
+    key = parts[2]
+    sub_suffix = parts[3]
+    cat_page = parts[4] if len(parts) > 4 else "0"
+
     item = await db.get_shop_item(item_id)
     if not item:
         await callback.answer("Товар не найден", show_alert=True)
@@ -381,19 +412,21 @@ async def view_shop_item(callback: CallbackQuery, db, state: FSMContext):
 
     if key == SEARCH_CTX_KEY:
         back_cb = f"shop_search:page:{sub_suffix}"
+    elif sub_suffix != "0":
+        back_cb = f"subcat:{key}:{sub_suffix}:{cat_page}"
     else:
-        back_cb = f"subcat:{key}:{sub_suffix}" if sub_suffix != "0" else f"cat:{key}"
+        back_cb = f"cat:{key}:{cat_page}"
 
     rows = [
         [
-            InlineKeyboardButton(text="➕ 1", callback_data=f"cart:add:1:{item_id}:{key}:{sub_suffix}"),
-            InlineKeyboardButton(text="➕ 2", callback_data=f"cart:add:2:{item_id}:{key}:{sub_suffix}"),
-            InlineKeyboardButton(text="➕ 5", callback_data=f"cart:add:5:{item_id}:{key}:{sub_suffix}"),
+            InlineKeyboardButton(text="➕ 1", callback_data=f"cart:add:1:{item_id}:{key}:{sub_suffix}:{cat_page}"),
+            InlineKeyboardButton(text="➕ 2", callback_data=f"cart:add:2:{item_id}:{key}:{sub_suffix}:{cat_page}"),
+            InlineKeyboardButton(text="➕ 5", callback_data=f"cart:add:5:{item_id}:{key}:{sub_suffix}:{cat_page}"),
         ],
         [
-            InlineKeyboardButton(text="➖ 1", callback_data=f"cart:dec:{item_id}:{key}:{sub_suffix}"),
+            InlineKeyboardButton(text="➖ 1", callback_data=f"cart:dec:{item_id}:{key}:{sub_suffix}:{cat_page}"),
             InlineKeyboardButton(text=f"{qty} шт.", callback_data="cart:noop"),
-            InlineKeyboardButton(text="🗑 Убрать", callback_data=f"cart:rem:{item_id}:{key}:{sub_suffix}"),
+            InlineKeyboardButton(text="🗑 Убрать", callback_data=f"cart:rem:{item_id}:{key}:{sub_suffix}:{cat_page}"),
         ],
         [InlineKeyboardButton(text="🛒 Перейти в корзину", callback_data="cart:view")],
         [InlineKeyboardButton(text="⬅️ Назад к списку", callback_data=back_cb)],
@@ -405,6 +438,8 @@ async def view_shop_item(callback: CallbackQuery, db, state: FSMContext):
         photo_id=item["photo_file_id"],
     )
     await callback.answer()
+
+
 @router.callback_query(F.data.startswith("cart:"))
 async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
     parts = callback.data.split(":")
@@ -420,6 +455,7 @@ async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
     if action == "add":
         delta = int(parts[2])
         item_id_str, key, sub_suffix = parts[3], parts[4], parts[5]
+        cat_page = parts[6] if len(parts) > 6 else "0"
         cur_qty = int(cart.get(item_id_str, 0))
 
         if cur_qty >= MAX_CART_ITEM_QTY:
@@ -440,12 +476,14 @@ async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
         cart[item_id_str] = new_qty
         await state.update_data(cart=cart)
 
-        fake_cb = callback.model_copy(update={"data": f"item_view:{item_id_str}:{key}:{sub_suffix}"})
+        fake_cb = callback.model_copy(
+            update={"data": f"item_view:{item_id_str}:{key}:{sub_suffix}:{cat_page}"}
+        )
         await view_shop_item(fake_cb, db, state)
         return
-
     if action in ("inc", "dec", "rem"):
         item_id_str, key, sub_suffix = parts[2], parts[3], parts[4]
+        cat_page = parts[5] if len(parts) > 5 else "0"
         cur_qty = int(cart.get(item_id_str, 0))
 
         if action == "inc":
@@ -468,7 +506,9 @@ async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
             cart.pop(item_id_str, None)
 
         await state.update_data(cart=cart)
-        fake_cb = callback.model_copy(update={"data": f"item_view:{item_id_str}:{key}:{sub_suffix}"})
+        fake_cb = callback.model_copy(
+            update={"data": f"item_view:{item_id_str}:{key}:{sub_suffix}:{cat_page}"}
+        )
         await view_shop_item(fake_cb, db, state)
         return
 
@@ -525,6 +565,7 @@ async def cart_actions(callback: CallbackQuery, db, state: FSMContext):
         await safe_render_menu(callback, "\n".join(lines), kb)
         if action == "view":
             await callback.answer()
+
 
 # ==========================================
 # 1.1 ОФОРМЛЕНИЕ ЗАКАЗА (ТОЛЬКО РУЧНЫЕ КООРДИНАТЫ X Z)
@@ -598,6 +639,8 @@ async def checkout_manual_start(
         kb,
     )
     await callback.answer()
+
+
 @router.message(CheckoutOrder.enter_manual_coords)
 async def checkout_manual_receive(
     message: Message,
@@ -696,7 +739,6 @@ async def checkout_manual_receive(
         reply_markup=kb,
         parse_mode="HTML",
     )
-
 
 @router.callback_query(CheckoutOrder.confirm_position, F.data == "checkout:confirm")
 async def checkout_confirm_order(
@@ -884,6 +926,8 @@ async def checkout_confirm_order(
             f"🔄 Весь заказанный лут появится на этой точке после ближайшего рестарта сервера.",
             kb,
         )
+
+
 # ==========================================
 # 2. КОШЕЛЁК, ЕЖЕДНЕВНЫЙ БОНУС И ПЕРЕВОДЫ
 # ==========================================
@@ -923,6 +967,7 @@ async def wallet(callback: CallbackQuery, db, state: FSMContext | None = None):
         await safe_render_menu(callback, text, kb)
         await callback.answer()
 
+
 @router.callback_query(F.data == "daily_bonus")
 async def claim_daily(callback: CallbackQuery, db):
     user = await db.get_user(callback.from_user.id)
@@ -934,7 +979,6 @@ async def claim_daily(callback: CallbackQuery, db):
     await callback.answer(msg, show_alert=True)
     if ok:
         await wallet(callback, db)
-
 @router.callback_query(F.data == "transfer:start")
 async def transfer_start(callback: CallbackQuery, state: FSMContext):
     await state.set_state(Transfer.nick)
@@ -943,6 +987,7 @@ async def transfer_start(callback: CallbackQuery, state: FSMContext):
         parse_mode="HTML",
     )
     await callback.answer()
+
 
 @router.message(Transfer.nick)
 async def transfer_nick(message: Message, db, state: FSMContext):
@@ -968,6 +1013,8 @@ async def transfer_nick(message: Message, db, state: FSMContext):
         "Введите сумму перевода целым положительным числом:",
         parse_mode="HTML",
     )
+
+
 @router.message(Transfer.amount)
 async def transfer_amount(message: Message, db, state: FSMContext):
     raw = (message.text or "").strip()
@@ -1008,11 +1055,13 @@ async def transfer_amount(message: Message, db, state: FSMContext):
         parse_mode="HTML",
     )
 
+
 @router.callback_query(Transfer.confirm, F.data == "transfer:no")
 async def transfer_no(callback: CallbackQuery, state: FSMContext):
     await state.set_state(None)
     await callback.message.edit_text("❌ Перевод отменён.")
     await callback.answer()
+
 
 @router.callback_query(Transfer.confirm, F.data == "transfer:yes")
 async def transfer_yes(callback: CallbackQuery, db, state: FSMContext):
