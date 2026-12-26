@@ -37,6 +37,7 @@ COLOR_SUFFIXES = (
     "_Blue", "_Red", "_Yellow", "_White", "_Grey", "_Gray", "_Pink", "_Orange",
     "_Beige", "_Khaki", "_Dark", "_Light", "_Camo1", "_Camo2",
     "_Desert", "_Winter", "_Gold", "_Natural", "_Woodland", "_Autumn", "_Summer",
+    "_Wine", "_DarkGrey", "_NavyBlue", "_TK",
     "_BackLeft", "_BackRight", "_FrontLeft", "_FrontRight", "_Driver", "_CoDriver",
 )
 
@@ -48,11 +49,26 @@ CLASSNAME_ALIASES: dict[str, str] = {
     "AmmoBox_12gaSlug_10rnd": "12ga Rifled Slugs",
     "AmmoBox_12gaRubberSlug_10Rnd": "12ga Rubber Slugs",
     "CivSedanDoors": "Olga 24",
+    "CivSedanHood": "Olga 24",
     "HatchbackDoors": "Ada 4x4",
     "Hatchback_02_Door": "Gunter 2",
     "Sedan_02_Door": "Sarka 120",
     "Truck_01_Door": "M3S",
     "Offroad_02_Door": "M1025",
+    "MilitaryBeret": "Military Beret",
+    "LinenVest": "Linen Vest",
+    "AyranBottle": "Ayran Bottle",
+    "PileOfBricks": "Pile of Bricks",
+    "SaltyMix": "Salty Mix",
+    "SarmaCan": "Sarma Can",
+    "SmallGlassBottle": "Small Glass Bottle",
+    "SmallGlassBottle_Afza": "Afza",
+    "SmallGlassBottle_Jallab": "Jallab",
+    "SodaCan_Takola": "Takola",
+    "SodaCan_ZumZam": "ZumZam",
+    "Lassi_Mango": "Lassi",
+    "Lassi_Masala": "Lassi",
+    "Lassi_Mint": "Lassi",
 }
 
 
@@ -88,6 +104,11 @@ def _build_query_variants(classname: str, display_name: str) -> list[str]:
         _add(classname)
         if base_cls != classname:
             _add(base_cls)
+
+        # Разделение CamelCase пробелами: AyranBottle -> Ayran Bottle
+        for src in (classname, base_cls):
+            camel_spaced = re.sub(r"([a-z])([A-Z])", r"\1 \2", src).replace("_", " ")
+            _add(camel_spaced)
 
         # Разделение букв и цифр дефисом и пробелом: AK101 -> AK-101 / AK 101, CZ527 -> CZ-527 / CZ 527
         for src in (classname, base_cls):
@@ -174,7 +195,6 @@ async def _download_bytes(
         diag.setdefault("dl_err", f"DL {type(err).__name__}: {err}")
     return None
 
-
 async def _fetch_and_download_any_wiki(
     session: aiohttp.ClientSession,
     query: str,
@@ -187,7 +207,6 @@ async def _fetch_and_download_any_wiki(
             if img_bytes:
                 return img_bytes
     return None
-
 
 async def _get_telegram_file_id(
     bot: Bot,
@@ -218,7 +237,6 @@ async def _get_telegram_file_id(
             if attempt == 0:
                 await asyncio.sleep(1.5)
     return None
-
 
 async def sync_missing_shop_images(
     bot: Bot,
@@ -335,7 +353,6 @@ async def sync_missing_shop_images(
             f"{missing_preview}"
         ),
     )
-
 
 async def _safe_edit_status(bot: Bot, chat_id: int, message_id: int, text: str) -> None:
     try:
