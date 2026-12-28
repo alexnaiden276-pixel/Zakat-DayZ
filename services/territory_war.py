@@ -1,10 +1,11 @@
 import asyncio
+from datetime import datetime, timedelta
 import html
 import logging
 import math
-import random
-from datetime import datetime, timedelta
+import re
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
@@ -15,6 +16,36 @@ from services.nitrado_api import NitradoAPI
 logger = logging.getLogger(__name__)
 
 WEEKDAY_NAMES_SHORT = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+SERVER_TZ = ZoneInfo("Europe/Berlin")
+ADM_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
+
+
+def _parse_adm_event_dt_msk(time_str: str | None, file_name: str | None) -> datetime:
+    """Переводит время события из ADM-лога (Франкфурт) в МСК с защитой от перехода через полночь."""
+    now_msk = datetime.now(MSK_TZ)
+    if not time_str:
+        return now_msk
+    try:
+        parts = [int(p) for p in str(time_str).strip().split(":")[:3]]
+        h, m, s = parts[0], parts[1], (parts[2] if len(parts) > 2 else 0)
+        base_date = now_msk.astimezone(SERVER_TZ).date()
+
+        if file_name:
+            m_date = ADM_DATE_RE.search(str(file_name))
+            if m_date:
+                base_date = datetime.strptime(m_date.group(1), "%Y-%m-%d").date()
+
+        server_dt = datetime(
+            base_date.year, base_date.month, base_date.day, h, m, s, tzinfo=SERVER_TZ
+        )
+        if file_name and server_dt.hour < 4:
+            m_time = re.search(r"\d{4}-\d{2}-\d{2}_(\d{2})-", str(file_name))
+            if m_time and int(m_time.group(1)) >= 20:
+                server_dt += timedelta(days=1)
+
+        return server_dt.astimezone(MSK_TZ)
+    except Exception:
+        return now_msk
 
 
 async def _send_tw_msg(
@@ -42,22 +73,24 @@ async def _send_tw_msg(
         except Exception as err:
             logger.error("[TERRITORY] Ошибка отправки сообщения: %s", err)
             return
-
-
 class TerritoryWarService:
-    """Управляет состоянием Битвы за территорию, захватом флага и проверкой арены."""
+    """Управляет Битвой за территорию в цикле от рестарта до рестарта (3 территории, x3 ЗП)."""
 
     def __init__(self, db: Database, nitrado: NitradoAPI, terrain_map: Any = None):
         self.db = db
         self.nitrado = nitrado
         self.terrain_map = terrain_map
         self.current_event: dict[str, Any] | None = None
-        self._last_preset_id: int | None = None
         self._lock = asyncio.Lock()
 
     def is_inside_arena(self, x: float, z: float, extra_margin: float = 50.0) -> bool:
-        """Возвращает True, если координаты попадают в активную или анонсированную арену битвы."""
-        if not self.current_event or self.current_event.get("status") not in ("announced", "active"):
+        """Возвращает True, если координаты попадают в активную или закрывающуюся арену битвы."""
+        if not self.current_event or self.current_event.get("status") not in (
+            "prepared",
+            "announced",
+            "active",
+            "closing",
+        ):
             return False
         ex = float(self.current_event["x"])
         ez = float(self.current_event["z"])
@@ -65,59 +98,210 @@ class TerritoryWarService:
         return math.hypot(x - ex, z - ez) <= rad
 
     def is_near_flagpole(self, x: float, z: float, pole_radius: float = 45.0) -> bool:
-        """Проверяет, что поднятие флага произошло рядом с флагштоком активного ивента."""
-        if not self.current_event or self.current_event.get("status") != "active":
+        """Проверяет, что поднятие флага произошло у флагштока активной (или закрывающейся) битвы."""
+        if not self.current_event or self.current_event.get("status") not in ("active", "closing"):
             return False
         ex = float(self.current_event["x"])
         ez = float(self.current_event["z"])
         return math.hypot(x - ex, z - ez) <= pole_radius
 
+    def get_active_holder_bonus(self) -> tuple[int | None, float]:
+        """
+        Возвращает (group_id, множитель_ЗП) для клана, чей флаг сейчас висит над активной территорией.
+        Пока флаг висит и не сбит другим кланом — бойцы получают x3 зарплату.
+        """
+        ev = self.current_event
+        if not ev or ev.get("status") != "active":
+            return None, 1.0
+        gid = ev.get("holder_group_id")
+        if not gid:
+            return None, 1.0
+        return int(gid), 3.0
+
     async def sync_from_db(self) -> None:
         row = await self.db.get_current_territory_event()
         self.current_event = dict(row) if row else None
 
-    async def launch_event(
-        self,
-        preset_id: int,
-        announce_minutes: int | None = None,
-        duration_minutes: int | None = None,
-    ) -> dict[str, Any] | None:
-        preset_row = await self.db.get_territory_preset(preset_id)
-        if not preset_row:
+    async def _pick_next_preset(self) -> dict[str, Any] | None:
+        presets = await self.db.get_territory_presets(only_enabled=True)
+        if not presets:
             return None
-        preset = dict(preset_row)
         cfg = await self.db.get_territory_config()
+        last_pid = int(cfg.get("tw_last_preset_id") or 0)
+        ordered = [dict(p) for p in presets]
+        if len(ordered) == 1:
+            return ordered[0]
+        for idx, p in enumerate(ordered):
+            if int(p["id"]) == last_pid:
+                return ordered[(idx + 1) % len(ordered)]
+        return ordered[0]
+    async def prepare_before_restart(
+        self,
+        bot: Bot,
+        next_restart_msk: datetime,
+        chat_id: int | None,
+        thread_id: int | None = None,
+        preset_id: int | None = None,
+    ) -> dict[str, Any] | None:
+        """
+        Вызывается за ~20 минут до планового рестарта сервера:
+        записывает единственный объект TerritoryFlag в JSON и анонсирует старт после рестарта.
+        """
+        async with self._lock:
+            existing = await self.db.get_current_territory_event()
+            if existing:
+                self.current_event = dict(existing)
+                return None
 
-        ann_min = max(0, int(announce_minutes if announce_minutes is not None else cfg["tw_announce_min"]))
-        dur_min = max(5, int(duration_minutes if duration_minutes is not None else cfg["tw_duration_min"]))
-        hold_min = max(1, int(cfg["tw_hold_min"]))
-        reward_coins = max(0, int(cfg["tw_reward_coins"]))
-        spawn_crate = 1 if int(cfg["tw_spawn_crate"]) == 1 else 0
+            cfg = await self.db.get_territory_config()
+            if preset_id is None:
+                if int(cfg.get("tw_enabled", 1)) != 1:
+                    return None
+                allowed_days = {
+                    int(d.strip())
+                    for d in str(cfg.get("tw_days", "0,2,4")).split(",")
+                    if d.strip().isdigit()
+                }
+                if next_restart_msk.weekday() not in allowed_days:
+                    return None
 
-        now = datetime.now(MSK_TZ)
-        starts_at = now + timedelta(minutes=ann_min)
-        ends_at = starts_at + timedelta(minutes=dur_min)
-        status = "active" if ann_min == 0 else "announced"
+                min_online = int(cfg.get("tw_min_online", 0))
+                if min_online > 0:
+                    gs = await self.nitrado.get_server_status()
+                    cur_online = int((gs or {}).get("query", {}).get("player_current") or 0)
+                    if cur_online < min_online:
+                        logger.info("[TERRITORY] Подготовка пропущена: онлайн %d < %d", cur_online, min_online)
+                        return None
 
-        px, pz = float(preset["x"]), float(preset["z"])
-        await self.nitrado.spawn_territory_arena(x=px, z=pz, terrain_map=self.terrain_map)
+                chosen = await self._pick_next_preset()
+            else:
+                row_p = await self.db.get_territory_preset(preset_id)
+                chosen = dict(row_p) if row_p else None
 
-        row = await self.db.create_territory_event(
-            preset_id=int(preset["id"]),
-            name=str(preset["name"]),
-            x=px,
-            z=pz,
-            radius=float(preset["radius"]),
-            status=status,
-            hold_required_min=hold_min,
-            reward_coins=reward_coins,
-            spawn_crate=spawn_crate,
-            starts_at=starts_at.isoformat(),
-            ends_at=ends_at.isoformat(),
-        )
-        self._last_preset_id = int(preset["id"])
-        self.current_event = dict(row) if row else None
-        return self.current_event
+            if not chosen:
+                return None
+
+            px, pz = float(chosen["x"]), float(chosen["z"])
+            ok_spawn = await self.nitrado.spawn_territory_arena(x=px, z=pz, terrain_map=self.terrain_map)
+            if not ok_spawn:
+                logger.error("[TERRITORY] Не удалось записать флагшток в JSON перед рестартом!")
+                return None
+
+            reward_coins = max(0, int(cfg.get("tw_reward_coins", 10000)))
+            hold_mult = max(1, int(cfg.get("tw_hold_salary_mult", 3)))
+            est_end = next_restart_msk + timedelta(hours=2)
+
+            row = await self.db.create_territory_event(
+                preset_id=int(chosen["id"]),
+                name=str(chosen["name"]),
+                x=px,
+                z=pz,
+                radius=float(chosen.get("radius", 150.0)),
+                status="prepared",
+                hold_required_min=0,
+                reward_coins=reward_coins,
+                spawn_crate=0,
+                starts_at=next_restart_msk.isoformat(),
+                ends_at=est_end.isoformat(),
+            )
+            self.current_event = dict(row) if row else None
+
+            if self.current_event:
+                await _send_tw_msg(
+                    bot=bot,
+                    chat_id=chat_id,
+                    thread_id=thread_id,
+                    text=(
+                        f"📣 <b>РАЗВЕДСВОДКА: ПОДГОТОВКА К БИТВЕ ЗА ТЕРРИТОРИЮ!</b>\n\n"
+                        f"📍 <b>Локация:</b> {html.escape(str(chosen['name']))}\n"
+                        f"🧭 <b>Координаты флагштока:</b> <code>X={int(px)}, Z={int(pz)}</code>\n"
+                        f"🔄 <b>Старт сражения:</b> сразу после ближайшего рестарта (в <b>{next_restart_msk.strftime('%H:%M')} МСК</b>)\n"
+                        f"💰 <b>Бонус за удержание:</b> <b>x{hold_mult} зарплата</b> клану, пока висит его флаг!\n"
+                        f"🏆 <b>Итог:</b> территория и <b>{reward_coins} 🪙</b> достанутся клану, чей флаг останется последним до следующего рестарта."
+                    ),
+                )
+            return self.current_event
+    async def activate_after_restart(
+        self,
+        bot: Bot,
+        next_restart_msk: datetime | None,
+        chat_id: int | None,
+        thread_id: int | None = None,
+    ) -> bool:
+        """
+        Вызывается мониторингом сразу после рестарта сервера:
+        если территория была подготовлена ('prepared'), запускает активную фазу и постит в разведсводку.
+        """
+        async with self._lock:
+            row = await self.db.get_current_territory_event()
+            if not row or row["status"] != "prepared":
+                return False
+
+            ev = dict(row)
+            now = datetime.now(MSK_TZ)
+            ends_at = next_restart_msk or (now + timedelta(hours=2))
+            await self.db.update_territory_event_status(
+                int(ev["id"]),
+                "active",
+                starts_at=now.isoformat(),
+                ends_at=ends_at.isoformat(),
+            )
+            ev["status"] = "active"
+            ev["starts_at"] = now.isoformat()
+            ev["ends_at"] = ends_at.isoformat()
+            self.current_event = ev
+
+            cfg = await self.db.get_territory_config()
+            hold_mult = max(1, int(cfg.get("tw_hold_salary_mult", 3)))
+
+            await _send_tw_msg(
+                bot=bot,
+                chat_id=chat_id,
+                thread_id=thread_id,
+                text=(
+                    f"🔥 <b>РАЗВЕДСВОДКА: ЗАХВАТ ТЕРРИТОРИИ ЗАПУЩЕН!</b>\n\n"
+                    f"📍 <b>Территория:</b> {html.escape(str(ev['name']))}\n"
+                    f"🚩 <b>Флагшток установлен:</b> <code>X={int(ev['x'])}, Z={int(ev['z'])}</code>\n"
+                    f"💵 <b>Бонус удержания:</b> пока над точкой висит флаг вашего клана — всем бойцам идёт <b>x{hold_mult} зарплата</b>!\n"
+                    f"⏳ <b>Длительность битвы:</b> до следующего рестарта сервера (<b>~{ends_at.strftime('%H:%M')} МСК</b>).\n\n"
+                    f"<i>Побеждает клан, чей флаг останется на флагштоке последним перед рестартом!</i>"
+                ),
+            )
+            return True
+
+    async def on_next_restart(self) -> bool:
+        """
+        Вызывается мониторингом при следующем рестарте сервера, если шла активная битва:
+        очищает JSON (убирает флагшток с карты) и переводит битву в режим ожидания дочитки логов ('closing').
+        """
+        async with self._lock:
+            row = await self.db.get_current_territory_event()
+            if not row or row["status"] != "active":
+                return False
+
+            ev = dict(row)
+            await self.nitrado.clear_territory_arena()
+
+            cfg = await self.db.get_territory_config()
+            grace_min = max(1, int(cfg.get("tw_log_grace_min", 20)))
+            now = datetime.now(MSK_TZ)
+            grace_until = now + timedelta(minutes=grace_min)
+
+            await self.db.update_territory_event_status(
+                int(ev["id"]),
+                "closing",
+                ends_at=grace_until.isoformat(),
+            )
+            ev["status"] = "closing"
+            ev["ends_at"] = grace_until.isoformat()
+            self.current_event = ev
+            logger.info(
+                "[TERRITORY] Рестарт зафиксирован: флагшток удалён, ждём дочитку ADM-логов %d мин. (до %s МСК).",
+                grace_min,
+                grace_until.strftime("%H:%M:%S"),
+            )
+            return True
+
     async def handle_flag_raise(
         self,
         bot: Bot,
@@ -126,20 +310,41 @@ class TerritoryWarService:
         z: float,
         chat_id: int | None,
         thread_id: int | None = None,
+        event_time_str: str | None = None,
+        log_filename: str | None = None,
     ) -> bool:
         """
-        Обрабатывает поднятие флага игроком на арене ивента.
-        Возвращает True, если событие относится к Битве за территорию (чтобы не сработала привязка базы).
+        Обрабатывает поднятие флага игроком на арене ивента (с учётом задержки логов Nitrado).
         """
         if not self.is_near_flagpole(x, z):
             return False
 
         async with self._lock:
             row = await self.db.get_current_territory_event()
-            if not row or row["status"] != "active":
+            if not row or row["status"] not in ("active", "closing"):
                 return False
             ev = dict(row)
             self.current_event = ev
+
+            event_dt = _parse_adm_event_dt_msk(event_time_str, log_filename)
+
+            # Если ивент в стадии 'closing' (после рестарта дочитываем хвост логов),
+            # игнорируем события, которые произошли ПОСЛЕ фактического рестарта
+            if ev["status"] == "closing":
+                cfg = await self.db.get_territory_config()
+                grace_min = max(1, int(cfg.get("tw_log_grace_min", 20)))
+                restart_approx_dt = datetime.fromisoformat(str(ev["ends_at"])) - timedelta(minutes=grace_min)
+                if event_dt > restart_approx_dt + timedelta(seconds=30):
+                    return True
+
+            # Защита от устаревших строк при задержке логов: принимаем только события новее текущего hold_started_at
+            if ev.get("hold_started_at"):
+                try:
+                    prev_hold_dt = datetime.fromisoformat(str(ev["hold_started_at"]))
+                    if event_dt < prev_hold_dt:
+                        return True
+                except ValueError:
+                    pass
 
             user = await self.db.get_user_by_nick(nick)
             if not user or not user["group_id"]:
@@ -149,7 +354,7 @@ class TerritoryWarService:
                         chat_id=int(user["telegram_id"]),
                         thread_id=None,
                         text=(
-                            "⚠️ <b>Захватить точку может только участник зарегистрированного клана!</b>\n"
+                            "⚠️ <b>Захватить территорию может только участник зарегистрированного клана!</b>\n"
                             "Вступите в клан или создайте свой в меню бота."
                         ),
                     )
@@ -159,33 +364,29 @@ class TerritoryWarService:
             group = await self.db.get_group_by_id(gid)
             gname = str(group["name"]) if group else f"Клан #{gid}"
 
-            # Если этот клан уже удерживает флаг — не сбрасываем его таймер
             if ev.get("holder_group_id") and int(ev["holder_group_id"]) == gid:
                 return True
 
             prev_gid = int(ev["holder_group_id"]) if ev.get("holder_group_id") else None
             prev_gname = str(ev.get("holder_group_name") or "")
 
-            now = datetime.now(MSK_TZ)
-            hold_min = int(ev["hold_required_min"])
-            win_time_str = (now + timedelta(minutes=hold_min)).strftime("%H:%M:%S")
-
             await self.db.set_territory_flag_holder(
                 event_id=int(ev["id"]),
                 group_id=gid,
                 group_name=gname,
                 holder_nick=nick,
-                hold_started_at=now.isoformat(),
+                hold_started_at=event_dt.isoformat(),
             )
             ev["holder_group_id"] = gid
             ev["holder_group_name"] = gname
             ev["holder_nick"] = nick
-            ev["hold_started_at"] = now.isoformat()
+            ev["hold_started_at"] = event_dt.isoformat()
             self.current_event = ev
 
             loc_name = html.escape(str(ev["name"]))
             safe_gname = html.escape(gname)
             safe_nick = html.escape(nick)
+            time_label = event_dt.strftime("%H:%M:%S")
 
             if prev_gid and prev_gid != gid:
                 await _send_tw_msg(
@@ -193,10 +394,10 @@ class TerritoryWarService:
                     chat_id=chat_id,
                     thread_id=thread_id,
                     text=(
-                        f"⚔️ <b>ПЕРЕХВАТ ФЛАГА НА ТОЧКЕ «{loc_name}»!</b>\n\n"
+                        f"⚔️ <b>ПЕРЕХВАТ ТЕРРИТОРИИ «{loc_name}»!</b>\n\n"
                         f"🚩 Боец <code>{safe_nick}</code> из клана <b>«{safe_gname}»</b> сбил флаг "
-                        f"клана <b>«{html.escape(prev_gname)}»</b> и поднял свой!\n"
-                        f"⏳ Новый таймер удержания: <b>{hold_min} мин.</b> (победа в <b>{win_time_str} МСК</b>)"
+                        f"клана <b>«{html.escape(prev_gname)}»</b> (в <code>{time_label} МСК</code>)!\n"
+                        f"💵 Бонус <b>x3 к зарплате</b> теперь переходит клану <b>«{safe_gname}»</b>!"
                     ),
                 )
                 prev_members = await self.db.get_group_members(prev_gid)
@@ -207,9 +408,9 @@ class TerritoryWarService:
                             chat_id=int(m["telegram_id"]),
                             thread_id=None,
                             text=(
-                                f"🚨 <b>ВНИМАНИЕ! Ваш флаг на точке «{loc_name}» сбит!</b>\n"
-                                f"Клан <b>«{safe_gname}»</b> перехватил инициативу. "
-                                f"У вас есть <b>{hold_min} мин.</b>, чтобы отбить высоту!"
+                                f"🚨 <b>ВНИМАНИЕ! Ваш флаг на территории «{loc_name}» сбит!</b>\n"
+                                f"Клан <b>«{safe_gname}»</b> перехватил контроль и бонус <b>x3 ЗП</b>. "
+                                f"Успейте отбить точку до рестарта сервера!"
                             ),
                         )
             else:
@@ -218,28 +419,32 @@ class TerritoryWarService:
                     chat_id=chat_id,
                     thread_id=thread_id,
                     text=(
-                        f"🚩 <b>ФЛАГ ПОДНЯТ НА ТОЧКЕ «{loc_name}»!</b>\n\n"
-                        f"🛡 Клан <b>«{safe_gname}»</b> (боец <code>{safe_nick}</code>) захватил высоту!\n"
-                        f"⏳ Для победы нужно удержать флаг <b>{hold_min} мин.</b> (до <b>{win_time_str} МСК</b>)"
+                        f"🚩 <b>ФЛАГ ПОДНЯТ НА ТЕРРИТОРИИ «{loc_name}»!</b>\n\n"
+                        f"🛡 Клан <b>«{safe_gname}»</b> (боец <code>{safe_nick}</code>) захватил точку в <code>{time_label} МСК</code>!\n"
+                        f"💵 Пока висит флаг — всем бойцам клана начисляется <b>x3 зарплата</b>!"
                     ),
                 )
             return True
-    async def finish_with_winner(
+
+    async def finalize_after_log_grace(
         self,
         bot: Bot,
         event: dict[str, Any],
         chat_id: int | None,
         thread_id: int | None = None,
-        reason_label: str = "удержал флаг положенное время",
     ) -> None:
-        """Завершает битву, награждает клан-победитель и очищает временный JSON арены."""
+        """Завершает битву после дочитки финальных логов и объявляет победителя в разведсводке."""
         async with self._lock:
+            fresh_row = await self.db.get_current_territory_event()
+            final_ev = dict(fresh_row) if fresh_row else event
+
             await self.db.finish_all_territory_events()
             self.current_event = None
             await self.nitrado.clear_territory_arena()
 
-            loc_name = html.escape(str(event["name"]))
-            winner_gid = event.get("holder_group_id")
+            loc_name = html.escape(str(final_ev["name"]))
+            preset_id = int(final_ev["preset_id"])
+            winner_gid = final_ev.get("holder_group_id")
 
             if not winner_gid:
                 await _send_tw_msg(
@@ -247,25 +452,25 @@ class TerritoryWarService:
                     chat_id=chat_id,
                     thread_id=thread_id,
                     text=(
-                        f"🏁 <b>Битва за территорию «{loc_name}» завершена!</b>\n"
-                        f"Ни один клан не смог удержать флаг на точке — территория остаётся нейтральной."
+                        f"🏁 <b>РАЗВЕДСВОДКА: ИТОГИ БИТВЫ ЗА ТЕРРИТОРИЮ «{loc_name}»</b>\n\n"
+                        f"Ни один клан не удержал флаг до рестарта — территория остаётся нейтральной."
                     ),
                 )
                 return
 
             gid = int(winner_gid)
-            gname = str(event.get("holder_group_name") or f"Клан #{gid}")
+            gname = str(final_ev.get("holder_group_name") or f"Клан #{gid}")
             safe_gname = html.escape(gname)
-            reward_coins = int(event.get("reward_coins") or 0)
-            spawn_crate = int(event.get("spawn_crate") or 0) == 1
+            reward_coins = int(final_ev.get("reward_coins") or 0)
             cfg = await self.db.get_territory_config()
-            bonus_pct = int(cfg.get("tw_bonus_salary_pct", 20))
+            bonus_pct = int(cfg.get("tw_bonus_salary_pct", 10))
 
             now = datetime.now(MSK_TZ)
             await self.db.set_territory_owner(
+                preset_id=preset_id,
                 group_id=gid,
                 group_name=gname,
-                location_name=str(event["name"]),
+                location_name=str(final_ev["name"]),
                 captured_at=now.isoformat(),
                 bonus_salary_pct=bonus_pct,
             )
@@ -281,39 +486,11 @@ class TerritoryWarService:
                             (share, int(m["id"])),
                         )
                     reward_lines.append(
-                        f"💰 <b>Премия бойцам:</b> по <b>{share} 🪙</b> каждому (всего {reward_coins} 🪙)"
+                        f"💰 <b>Итоговая премия бойцам:</b> по <b>{share} 🪙</b> каждому (фонд {reward_coins} 🪙)"
                     )
-
-            if spawn_crate:
-                raw_items = str(cfg.get("tw_crate_items") or "SeaChest:1").split(",")
-                spawn_list: list[dict[str, Any]] = []
-                for entry in raw_items:
-                    part = entry.strip()
-                    if not part:
-                        continue
-                    if ":" in part:
-                        cls_name, qty_str = part.split(":", 1)
-                        qty = int(qty_str) if qty_str.strip().isdigit() else 1
-                    else:
-                        cls_name, qty = part, 1
-                    spawn_list.append({"game_classname": cls_name.strip(), "qty": max(1, qty)})
-
-                if spawn_list:
-                    ok_spawn = await self.nitrado.append_json_spawn_orders(
-                        items=spawn_list,
-                        x=float(event["x"]),
-                        y_height=100.0,
-                        z=float(event["z"]),
-                        radius=3.0,
-                        terrain_map=self.terrain_map,
-                    )
-                    if ok_spawn:
-                        reward_lines.append(
-                            "📦 <b>Трофейный ящик:</b> заспавнен у флагштока (появится после рестарта)"
-                        )
 
             reward_lines.append(
-                f"👑 <b>Статус «Хозяева территории»:</b> +{bonus_pct}% к зарплате за онлайн до следующей битвы"
+                f"👑 <b>Контроль территории «{loc_name}»:</b> +{bonus_pct}% к зарплате клана до следующего захвата этой точки"
             )
 
             await _send_tw_msg(
@@ -321,8 +498,8 @@ class TerritoryWarService:
                 chat_id=chat_id,
                 thread_id=thread_id,
                 text=(
-                    f"🏆 <b>ПОБЕДА В БИТВЕ ЗА ТЕРРИТОРИЮ!</b>\n\n"
-                    f"🚩 Клан <b>«{safe_gname}»</b> {reason_label} на точке <b>«{loc_name}»</b>!\n\n"
+                    f"🏆 <b>РАЗВЕДСВОДКА: ПОБЕДИТЕЛЬ БИТВЫ ЗА ТЕРРИТОРИЮ!</b>\n\n"
+                    f"🚩 Территорию <b>«{loc_name}»</b> удержал до рестарта клан <b>«{safe_gname}»</b>!\n\n"
                     + "\n".join(reward_lines)
                 ),
             )
@@ -332,6 +509,8 @@ class TerritoryWarService:
             await self.db.finish_all_territory_events()
             self.current_event = None
             await self.nitrado.clear_territory_arena()
+
+
 async def start_territory_war_scheduler(
     bot: Bot,
     db: Database,
@@ -340,151 +519,31 @@ async def start_territory_war_scheduler(
     chat_id: int | None = None,
     thread_id: int | None = None,
 ) -> None:
-    """Фоновый планировщик Битвы за территорию по дням недели и часам МСК."""
-    logger.info("[TERRITORY] Планировщик Битвы за территорию запущен.")
+    """Фоновый контроль завершения буфера дочитки логов после рестарта."""
+    logger.info("[TERRITORY] Контроллер Битвы за территорию запущен.")
     await territory_service.sync_from_db()
-    triggered_slots: set[str] = set()
 
     while True:
         try:
             now = datetime.now(MSK_TZ)
             row = await db.get_current_territory_event()
             current = dict(row) if row else None
+            territory_service.current_event = current
 
-            if current:
-                starts_at = datetime.fromisoformat(current["starts_at"])
-                ends_at = datetime.fromisoformat(current["ends_at"])
-                loc_name = html.escape(str(current["name"]))
-
-                # 1. Проверяем досрочную победу по таймеру удержания флага
-                if (
-                    current["status"] == "active"
-                    and current.get("holder_group_id")
-                    and current.get("hold_started_at")
-                ):
-                    hold_start = datetime.fromisoformat(current["hold_started_at"])
-                    hold_req = timedelta(minutes=int(current["hold_required_min"]))
-                    if now >= hold_start + hold_req:
-                        await territory_service.finish_with_winner(
-                            bot=bot,
-                            event=current,
-                            chat_id=chat_id,
-                            thread_id=thread_id,
-                            reason_label=f"удержал флаг {int(current['hold_required_min'])} мин.",
-                        )
-                        await asyncio.sleep(10)
-                        continue
-
-                # 2. Общее время битвы вышло
-                if now >= ends_at:
-                    await territory_service.finish_with_winner(
+            if current and current["status"] == "closing":
+                grace_until = datetime.fromisoformat(str(current["ends_at"]))
+                if now >= grace_until:
+                    await territory_service.finalize_after_log_grace(
                         bot=bot,
                         event=current,
                         chat_id=chat_id,
                         thread_id=thread_id,
-                        reason_label="удержал контроль до конца сражения",
                     )
-
-                # 3. Переход из анонса в активную фазу
-                elif current["status"] == "announced" and now >= starts_at:
-                    await db.update_territory_event_status(int(current["id"]), "active")
-                    current["status"] = "active"
-                    territory_service.current_event = current
-                    await _send_tw_msg(
-                        bot=bot,
-                        chat_id=chat_id,
-                        thread_id=thread_id,
-                        text=(
-                            f"🔥 <b>БИТВА ЗА ТЕРРИТОРИЮ НАЧАЛАСЬ!</b>\n\n"
-                            f"📍 <b>Точка:</b> {loc_name} (<code>X={int(current['x'])}, Z={int(current['z'])}</code>)\n"
-                            f"🚩 <b>Задача:</b> поднять флаг на флагштоке и удержать его <b>{int(current['hold_required_min'])} мин.</b>\n"
-                            f"💰 <b>Награда:</b> <b>{int(current['reward_coins'])} 🪙</b> + статус Хозяев территории\n"
-                            f"⏳ <b>Окончание битвы:</b> в <b>{ends_at.strftime('%H:%M')} МСК</b>"
-                        ),
-                    )
-                else:
-                    territory_service.current_event = current
-
-            else:
-                territory_service.current_event = None
-                cfg = await db.get_territory_config()
-                if int(cfg.get("tw_enabled", 1)) == 1:
-                    allowed_days = {
-                        int(d.strip())
-                        for d in str(cfg.get("tw_days", "")).split(",")
-                        if d.strip().isdigit()
-                    }
-                    allowed_hours = sorted({
-                        int(h.strip())
-                        for h in str(cfg.get("tw_hours", "")).split(",")
-                        if h.strip().isdigit() and 0 <= int(h.strip()) <= 23
-                    })
-                    ann_min = max(0, int(cfg.get("tw_announce_min", 15)))
-                    min_online = int(cfg.get("tw_min_online", 0))
-
-                    today_prefix = now.strftime("%Y-%m-%d")
-                    tomorrow_prefix = (now + timedelta(days=1)).strftime("%Y-%m-%d")
-                    triggered_slots = {
-                        s for s in triggered_slots
-                        if s.startswith(today_prefix) or s.startswith(tomorrow_prefix)
-                    }
-
-                    for day_offset in (0, 1):
-                        target_day = now + timedelta(days=day_offset)
-                        if target_day.weekday() not in allowed_days:
-                            continue
-                        for hour in allowed_hours:
-                            target_start = target_day.replace(hour=hour, minute=0, second=0, microsecond=0)
-                            window_start = target_start - timedelta(minutes=ann_min) if ann_min > 0 else target_start
-                            window_end = target_start if ann_min > 0 else target_start + timedelta(minutes=2)
-                            slot_key = target_start.strftime("%Y-%m-%d-%H")
-
-                            if window_start <= now < window_end and slot_key not in triggered_slots:
-                                triggered_slots.add(slot_key)
-
-                                if min_online > 0:
-                                    status_data = await nitrado.get_server_status()
-                                    cur_online = int((status_data or {}).get("query", {}).get("player_current") or 0)
-                                    if cur_online < min_online:
-                                        logger.info(
-                                            "[TERRITORY] Автозапуск пропущен: онлайн %d < %d",
-                                            cur_online,
-                                            min_online,
-                                        )
-                                        break
-
-                                presets = await db.get_territory_presets(only_enabled=True)
-                                if not presets:
-                                    break
-
-                                candidates = [
-                                    dict(p) for p in presets
-                                    if len(presets) == 1 or int(p["id"]) != territory_service._last_preset_id
-                                ]
-                                chosen = random.choice(candidates)
-                                ev = await territory_service.launch_event(preset_id=int(chosen["id"]))
-                                if ev:
-                                    await _send_tw_msg(
-                                        bot=bot,
-                                        chat_id=chat_id,
-                                        thread_id=thread_id,
-                                        text=(
-                                            f"📣 <b>АНОНС: БИТВА ЗА ТЕРРИТОРИЮ!</b>\n\n"
-                                            f"📍 <b>Локация:</b> {html.escape(str(ev['name']))}\n"
-                                            f"🧭 <b>Координаты флагштока:</b> <code>X={int(ev['x'])}, Z={int(ev['z'])}</code>\n"
-                                            f"🕒 <b>Старт сражения:</b> в <b>{datetime.fromisoformat(ev['starts_at']).strftime('%H:%M')} МСК</b>\n"
-                                            f"🚩 <b>Условие победы:</b> удержать флаг <b>{int(ev['hold_required_min'])} мин.</b>\n"
-                                            f"💰 <b>Призовой фонд:</b> <b>{int(ev['reward_coins'])} 🪙</b>\n\n"
-                                            f"<i>Готовьте снаряжение и клановые флаги!</i>"
-                                        ),
-                                    )
-                                break
 
         except asyncio.CancelledError:
-            logger.info("[TERRITORY] Планировщик остановлен.")
+            logger.info("[TERRITORY] Контроллер остановлен.")
             raise
         except Exception:
-            logger.exception("[TERRITORY] Ошибка в цикле планировщика")
+            logger.exception("[TERRITORY] Ошибка в цикле контроллера территорий")
 
         await asyncio.sleep(10)
-
