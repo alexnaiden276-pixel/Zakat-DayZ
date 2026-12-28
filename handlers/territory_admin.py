@@ -23,6 +23,7 @@ router = Router(name="territory_admin")
 class TerritoryAdminStates(StatesGroup):
     waiting_setting_value = State()
     waiting_new_preset = State()
+    waiting_edit_preset = State()
 
 
 async def _check_admin(db: Database, settings: Settings, tg_id: int) -> bool:
@@ -48,6 +49,57 @@ def _format_days_label(days_raw: str) -> str:
     if not indices:
         return "не выбраны"
     return ", ".join(WEEKDAY_NAMES_SHORT[i] for i in indices)
+
+
+def _parse_preset_input(raw_text: str) -> tuple[str, float, float, float] | None:
+    """Разбирает строку вида 'Название X Z [Радиус]' (поддерживает запятые и точки)."""
+    cleaned = raw_text.replace(",", " ").strip()
+    parts = cleaned.split()
+    if len(parts) < 3:
+        return None
+
+    def _is_float(val: str) -> bool:
+        try:
+            float(val)
+            return True
+        except ValueError:
+            return False
+
+    try:
+        if len(parts) >= 4 and _is_float(parts[-1]) and _is_float(parts[-2]) and _is_float(parts[-3]):
+            radius = float(parts[-1])
+            z = float(parts[-2])
+            x = float(parts[-3])
+            name = " ".join(parts[:-3]).strip()
+        elif _is_float(parts[-1]) and _is_float(parts[-2]):
+            radius = 150.0
+            z = float(parts[-1])
+            x = float(parts[-2])
+            name = " ".join(parts[:-2]).strip()
+        else:
+            return None
+    except ValueError:
+        return None
+
+    if not name:
+        return None
+    return name, x, z, max(10.0, radius)
+
+
+async def _sync_json_after_admin_change(
+    db: Database,
+    territory_service: TerritoryWarService,
+) -> None:
+    """Обновляет custom/territory_event.json после изменения координат или режимов в админке."""
+    cur = territory_service.current_event
+    open_id = (
+        int(cur["preset_id"])
+        if cur and cur.get("status") in ("prepared", "active")
+        else None
+    )
+    await territory_service.apply_enclosures_state(open_preset_id=open_id)
+
+
 async def _render_main_menu(
     db: Database,
     territory_service: TerritoryWarService,
@@ -62,6 +114,10 @@ async def _render_main_menu(
     bonus_pct = int(cfg.get("tw_bonus_salary_pct", 10))
     min_online = int(cfg.get("tw_min_online", 0))
 
+    enclosures_on = (await db.get_setting("tw_enclosures_enabled") or "1") == "1"
+    cal_pid_raw = await db.get_setting("tw_calibration_preset_id")
+    cal_pid = int(cal_pid_raw) if cal_pid_raw and cal_pid_raw.isdigit() else 0
+
     presets = await db.get_territory_presets(only_enabled=False)
     owners = await db.get_all_territory_owners()
     owners_by_pid = {
@@ -70,14 +126,18 @@ async def _render_main_menu(
         if o["group_id"] and o["group_name"]
     }
 
+    cal_name = ""
     terr_lines: list[str] = []
     for idx, p in enumerate(presets[:3], start=1):
         pid = int(p["id"])
         st = "🟢" if int(p["enabled"]) == 1 else "🔴"
         own = owners_by_pid.get(pid)
         own_label = f"👑 «{html.escape(str(own['group_name']))}»" if own else "<i>нейтральна</i>"
+        cal_tag = " 📐" if cal_pid == pid else ""
+        if cal_pid == pid:
+            cal_name = str(p["name"])
         terr_lines.append(
-            f"  {idx}. {st} <b>{html.escape(str(p['name']))}</b> "
+            f"  {idx}. {st} <b>{html.escape(str(p['name']))}</b>{cal_tag} "
             f"(<code>{int(p['x'])}, {int(p['z'])}</code>) — {own_label}"
         )
     if not terr_lines:
@@ -86,8 +146,8 @@ async def _render_main_menu(
     cur = territory_service.current_event
     if cur and cur.get("status") in ("prepared", "announced", "active", "closing"):
         st_map = {
-            "prepared": "📣 Подготовлен флагшток (ждём рестарт)",
-            "announced": "📣 Подготовлен флагшток (ждём рестарт)",
+            "prepared": "📣 Ограждение снято (ждём рестарт)",
+            "announced": "📣 Ограждение снято (ждём рестарт)",
             "active": "🔥 Идёт захват территории",
             "closing": "⏳ Дочитка финальных логов после рестарта",
         }
@@ -104,12 +164,20 @@ async def _render_main_menu(
     else:
         active_block = ""
 
+    cal_status_line = (
+        f"📐 <b>Тест-разметка + стройка:</b> 🟡 ВКЛ ({html.escape(cal_name)})\n"
+        if cal_pid and cal_name
+        else "📐 <b>Тест-разметка + стройка:</b> ⚪ ВЫКЛ\n"
+    )
+
     text = (
         f"🚩 <b>УПРАВЛЕНИЕ: БИТВА ЗА ТЕРРИТОРИЮ (3 ЗОНЫ)</b>\n"
         f"{active_block}\n"
         f"• <b>Автозапуск:</b> {'🟢 Включён' if enabled else '🔴 Выключен'}\n"
+        f"• <b>Бетонная защита флагштоков:</b> {'🧱 ВКЛ' if enclosures_on else '🔓 ВЫКЛ (можно строить/переносить)'}\n"
+        f"• {cal_status_line.strip()}\n"
         f"• <b>Дни недели (3 дня):</b> {days_str}\n"
-        f"• <b>Спавн флагштока до рестарта:</b> за <b>{prep_min} мин.</b>\n"
+        f"• <b>Снятие бетона до рестарта:</b> за <b>{prep_min} мин.</b> (возврат за 10 мин.)\n"
         f"• <b>Буфер дочитки логов после рестарта:</b> <b>{grace_min} мин.</b>\n"
         f"• <b>Множитель ЗП при удержании флага:</b> <b>x{hold_mult}</b>\n"
         f"• <b>Премия победителю (после рестарта):</b> <b>{reward_coins} 🪙</b>\n"
@@ -120,11 +188,21 @@ async def _render_main_menu(
 
     rows: list[list[InlineKeyboardButton]] = []
     if cur and cur.get("status") in ("prepared", "announced", "active", "closing"):
-        rows.append([InlineKeyboardButton(text="🛑 Остановить / сбросить текущую битву", callback_data="tw:stop_now")])
+        rows.append([InlineKeyboardButton(text="🛑 Остановить битву и вернуть защиту", callback_data="tw:stop_now")])
     else:
-        rows.append([InlineKeyboardButton(text="🚀 Подготовить флагшток к рестарту", callback_data="tw:launch_menu")])
+        rows.append([InlineKeyboardButton(text="🚀 Открыть точку к рестарту", callback_data="tw:launch_menu")])
 
     rows.extend([
+        [
+            InlineKeyboardButton(
+                text="🧱 Защита бетоном: ВКЛ" if enclosures_on else "🔓 Защита бетоном: ВЫКЛ",
+                callback_data="tw:toggle_enclosures",
+            ),
+            InlineKeyboardButton(
+                text="📐 Разметка: ВКЛ" if cal_pid else "📐 Тест-разметка",
+                callback_data="tw:cal_menu",
+            ),
+        ],
         [
             InlineKeyboardButton(
                 text="🔴 Выключить авто" if enabled else "🟢 Включить авто",
@@ -134,7 +212,7 @@ async def _render_main_menu(
         ],
         [
             InlineKeyboardButton(text="📅 Дни недели", callback_data="tw:days"),
-            InlineKeyboardButton(text="⏱ Спавн до рестарта", callback_data="tw:set:tw_prep_min"),
+            InlineKeyboardButton(text="⏱ Снятие до рестарта", callback_data="tw:set:tw_prep_min"),
         ],
         [
             InlineKeyboardButton(text="📡 Буфер логов (мин)", callback_data="tw:set:tw_log_grace_min"),
@@ -208,6 +286,97 @@ async def cb_tw_toggle_enabled(
     await call.answer("Статус автозапуска обновлён")
 
 
+# ==================== БЕТОННАЯ ЗАЩИТА И ТЕСТ-РАЗМЕТКА ДЛЯ КАЛИБРОВКИ ====================
+
+@router.callback_query(F.data == "tw:toggle_enclosures")
+async def cb_tw_toggle_enclosures(
+    call: CallbackQuery,
+    db: Database,
+    settings: Settings,
+    territory_service: TerritoryWarService,
+) -> None:
+    if not await _check_admin(db, settings, call.from_user.id):
+        return
+    cur_on = (await db.get_setting("tw_enclosures_enabled") or "1") == "1"
+    new_val = "0" if cur_on else "1"
+    await db.set_setting("tw_enclosures_enabled", new_val)
+    await _sync_json_after_admin_change(db, territory_service)
+
+    text, kb = await _render_main_menu(db, territory_service)
+    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    msg = (
+        "🧱 Бетонная защита ВКЛЮЧЕНА в JSON (вступит в силу после рестарта)."
+        if new_val == "1"
+        else "🔓 Бетонная защита ОТКЛЮЧЕНА (после рестарта можно строить/переносить флагштоки)."
+    )
+    await call.answer(msg, show_alert=True)
+
+
+@router.callback_query(F.data == "tw:cal_menu")
+async def cb_tw_cal_menu(call: CallbackQuery, db: Database, settings: Settings) -> None:
+    if not await _check_admin(db, settings, call.from_user.id):
+        return
+    presets = await db.get_territory_presets(only_enabled=False)
+    cal_pid_raw = await db.get_setting("tw_calibration_preset_id")
+    cal_pid = int(cal_pid_raw) if cal_pid_raw and cal_pid_raw.isdigit() else 0
+
+    buttons: list[list[InlineKeyboardButton]] = []
+    if cal_pid:
+        buttons.append([
+            InlineKeyboardButton(text="⚪ Выключить тест-разметку и вернуть бетон", callback_data="tw:cal_set:0")
+        ])
+
+    for p in presets[:3]:
+        pid = int(p["id"])
+        mark = "✅ " if cal_pid == pid else "📐 "
+        buttons.append([
+            InlineKeyboardButton(
+                text=f"{mark}{p['name']} ({int(p['x'])}, {int(p['z'])})",
+                callback_data=f"tw:cal_set:{pid}",
+            )
+        ])
+    buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="tw:menu")])
+
+    await call.message.edit_text(
+        "📐 <b>Калибровка точки: тест-разметка + полный набор стройки</b>\n\n"
+        "• Выберите территорию — бот запишет в <code>custom/territory_event.json</code> "
+        "разметку <code>TerritoryFlag</code> ровно по координатам из базы и разложит вокруг неё "
+        "полный комплект для постройки (кувалда, молоток, лопата, верёвка, проволока, гвозди, 10 брёвен, 32 камня).\n"
+        "• После рестарта постройте настоящий флагшток точно на месте разметки, а затем выключите разметку здесь — "
+        "после следующего рестарта она исчезнет, а флагшток окажется ровно внутри бетонного короба.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@router.callback_query(F.data.startswith("tw:cal_set:"))
+async def cb_tw_cal_set(
+    call: CallbackQuery,
+    db: Database,
+    settings: Settings,
+    territory_service: TerritoryWarService,
+) -> None:
+    if not await _check_admin(db, settings, call.from_user.id):
+        return
+    pid = int(call.data.split(":")[-1])
+    await db.set_setting("tw_calibration_preset_id", str(pid))
+    await _sync_json_after_admin_change(db, territory_service)
+
+    text, kb = await _render_main_menu(db, territory_service)
+    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+    if pid > 0:
+        await call.answer(
+            "📐 Тест-разметка и комплект стройматериалов записаны в JSON! Появятся после ближайшего рестарта.",
+            show_alert=True,
+        )
+    else:
+        await call.answer(
+            "⚪ Тест-разметка отключена, бетонное ограждение возвращено в JSON.",
+            show_alert=True,
+        )
+
+
 # ==================== ВЫБОР ДНЕЙ НЕДЕЛИ (ПН-ВС) ====================
 
 @router.callback_query(F.data == "tw:days")
@@ -235,7 +404,7 @@ async def cb_tw_days(call: CallbackQuery, db: Database, settings: Settings) -> N
 
     await call.message.edit_text(
         "📅 <b>Выберите дни недели для Битвы за территорию:</b>\n"
-        "<i>Схема недели: 3 дня — Территории (например, Пн, Ср, Пт), 2 дня — Опасные зоны (Вт, Чт), 2 дня — Рейд-тайм (Сб, Вс).</i>",
+        "<i>Схема недели: 3 дня — Территории (Пн, Ср, Пт), 2 дня — Опасные зоны (Вт, Чт), 2 дня — Рейд-тайм (Сб, Вс).</i>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         parse_mode="HTML",
     )
@@ -284,14 +453,13 @@ async def cb_tw_launch_menu(call: CallbackQuery, db: Database, settings: Setting
     buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="tw:menu")])
 
     await call.message.edit_text(
-        "🚀 <b>Выберите территорию для подготовки к ближайшему рестарту:</b>\n"
-        "<i>Бот сразу запишет флагшток в JSON и отправит предупреждение в Разведсводку. "
+        "🚀 <b>Выберите территорию для открытия к ближайшему рестарту:</b>\n"
+        "<i>Бот сразу снимет бетонный короб с этой точки в JSON и отправит предупреждение в Разведсводку. "
         "Сам захват откроется автоматически сразу после рестарта сервера.</i>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         parse_mode="HTML",
     )
     await call.answer()
-
 
 @router.callback_query(F.data.startswith("tw:start_preset:"))
 async def cb_tw_start_preset(
@@ -312,7 +480,6 @@ async def cb_tw_start_preset(
     else:
         preset_id = int(target)
 
-    # Определяем время ближайшего рестарта из данных мониторинга
     now_msk = datetime.now(MSK_TZ)
     raw_started = await db.get_setting("monitor_server_started_ts")
     raw_deadline = await db.get_setting("monitor_deadline_minutes")
@@ -335,13 +502,12 @@ async def cb_tw_start_preset(
         preset_id=preset_id,
     )
     if not ev:
-        await call.answer("Не удалось подготовить флагшток (проверьте статус или FTP)", show_alert=True)
+        await call.answer("Не удалось подготовить точку (проверьте статус или FTP)", show_alert=True)
         return
 
     text, kb = await _render_main_menu(db, territory_service)
     await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    await call.answer(f"Флагшток подготовлен: {ev['name']}! Старт после рестарта.", show_alert=True)
-
+    await call.answer(f"Ограждение снято для: {ev['name']}! Старт после рестарта.", show_alert=True)
 
 @router.callback_query(F.data == "tw:stop_now")
 async def cb_tw_stop_now(
@@ -355,8 +521,7 @@ async def cb_tw_stop_now(
     await territory_service.stop_event()
     text, kb = await _render_main_menu(db, territory_service)
     await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    await call.answer("Битва остановлена, флагшток удалён из JSON", show_alert=True)
-
+    await call.answer("Битва остановлена, бетонное ограждение возвращено в JSON", show_alert=True)
 
 # ==================== УПРАВЛЕНИЕ ЛОКАЦИЯМИ (МАКСИМУМ 3) ====================
 
@@ -371,7 +536,7 @@ async def cb_tw_presets(call: CallbackQuery, db: Database, settings: Settings, s
     if len(presets) < 3:
         buttons.append([InlineKeyboardButton(text="➕ Добавить территорию (макс. 3)", callback_data="tw:preset_add")])
 
-    for p in presets[:3]:
+    for p in presets:
         pid = int(p["id"])
         st = "🟢" if int(p["enabled"]) == 1 else "🔴"
         buttons.append([
@@ -379,14 +544,23 @@ async def cb_tw_presets(call: CallbackQuery, db: Database, settings: Settings, s
                 text=f"{st} {p['name']} ({int(p['x'])}, {int(p['z'])}, R={int(p['radius'])})",
                 callback_data=f"tw:preset_toggle:{pid}",
             ),
+            InlineKeyboardButton(text="✏️", callback_data=f"tw:preset_edit:{pid}"),
             InlineKeyboardButton(text="🗑", callback_data=f"tw:preset_del:{pid}"),
         ])
     buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="tw:menu")])
 
+    limit_note = (
+        "\n⚠️ <i>Достигнут лимит 3 территории. Чтобы добавить новую, удалите (🗑) одну из текущих или отредактируйте (✏️) существующую.</i>"
+        if len(presets) >= 3
+        else ""
+    )
+
     await call.message.edit_text(
         f"📍 <b>Территории для захвата ({len(presets)}/3):</b>\n"
-        "• Нажмите на название, чтобы включить/выключить точку в ротации (🟢/🔴).\n"
-        "• Нажмите 🗑, чтобы удалить территорию (после этого можно добавить новую).",
+        "• Нажмите на название — включить/выключить в ротации (🟢/🔴).\n"
+        "• Нажмите ✏️ — изменить название, координаты X Z и радиус (бетон переедет сам).\n"
+        "• Нажмите 🗑 — удалить территорию."
+        f"{limit_note}",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         parse_mode="HTML",
     )
@@ -400,14 +574,85 @@ async def cb_tw_preset_toggle(call: CallbackQuery, db: Database, settings: Setti
     await db.toggle_territory_preset(pid)
     await cb_tw_presets(call, db, settings, state)
 
-
 @router.callback_query(F.data.startswith("tw:preset_del:"))
-async def cb_tw_preset_del(call: CallbackQuery, db: Database, settings: Settings, state: FSMContext) -> None:
+async def cb_tw_preset_del(
+    call: CallbackQuery,
+    db: Database,
+    settings: Settings,
+    territory_service: TerritoryWarService,
+    state: FSMContext,
+) -> None:
     if not await _check_admin(db, settings, call.from_user.id):
         return
     pid = int(call.data.split(":")[-1])
+    cal_pid_raw = await db.get_setting("tw_calibration_preset_id")
+    if cal_pid_raw and cal_pid_raw.isdigit() and int(cal_pid_raw) == pid:
+        await db.set_setting("tw_calibration_preset_id", "0")
     await db.delete_territory_preset(pid)
+    await _sync_json_after_admin_change(db, territory_service)
     await cb_tw_presets(call, db, settings, state)
+@router.callback_query(F.data.startswith("tw:preset_edit:"))
+async def cb_tw_preset_edit(call: CallbackQuery, db: Database, settings: Settings, state: FSMContext) -> None:
+    if not await _check_admin(db, settings, call.from_user.id):
+        return
+    pid = int(call.data.split(":")[-1])
+    preset = await db.get_territory_preset(pid)
+    if not preset:
+        await call.answer("Локация не найдена", show_alert=True)
+        return
+
+    await state.set_state(TerritoryAdminStates.waiting_edit_preset)
+    await state.update_data(edit_preset_id=pid)
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="tw:presets")]])
+    await call.message.edit_text(
+        f"✏️ <b>Редактирование территории</b>\n\n"
+        f"Текущие данные:\n"
+        f"<code>{html.escape(str(preset['name']))} {int(preset['x'])} {int(preset['z'])} {int(preset['radius'])}</code>\n\n"
+        f"Отправьте новые данные одним сообщением в формате:\n"
+        f"<code>Название X Z Радиус</code>\n\n"
+        f"<i>Координаты бетонной защиты в JSON обновятся автоматически.</i>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await call.answer()
+
+
+@router.message(TerritoryAdminStates.waiting_edit_preset)
+async def msg_tw_preset_edit(
+    message: Message,
+    db: Database,
+    settings: Settings,
+    territory_service: TerritoryWarService,
+    state: FSMContext,
+) -> None:
+    if not message.from_user or not await _check_admin(db, settings, message.from_user.id):
+        return
+    data = await state.get_data()
+    pid = int(data.get("edit_preset_id") or 0)
+    if not pid:
+        await state.clear()
+        return
+
+    parsed = _parse_preset_input(message.text or "")
+    if not parsed:
+        await message.answer(
+            "⚠️ Неверный формат. Укажите: <code>Название X Z</code> или <code>Название X Z Радиус</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    name, x, z, radius = parsed
+    await db.update_territory_preset(preset_id=pid, name=name, x=x, z=z, radius=radius)
+    await _sync_json_after_admin_change(db, territory_service)
+    await state.clear()
+    await message.answer(
+        f"✅ Территория обновлена: <b>«{html.escape(name)}»</b> (<code>X={int(x)}, Z={int(z)}, R={int(radius)}</code>)!\n"
+        f"🧱 Координаты бетонного ограждения обновлены в JSON.",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="📍 К списку территорий", callback_data="tw:presets")]]
+        ),
+        parse_mode="HTML",
+    )
 
 
 @router.callback_query(F.data == "tw:preset_add")
@@ -416,7 +661,7 @@ async def cb_tw_preset_add(call: CallbackQuery, db: Database, settings: Settings
         return
     presets = await db.get_territory_presets(only_enabled=False)
     if len(presets) >= 3:
-        await call.answer("Уже добавлено максимум 3 территории!", show_alert=True)
+        await call.answer("Уже добавлено максимум 3 территории! Удалите лишнюю или отредактируйте текущую.", show_alert=True)
         return
 
     await state.set_state(TerritoryAdminStates.waiting_new_preset)
@@ -434,34 +679,27 @@ async def cb_tw_preset_add(call: CallbackQuery, db: Database, settings: Settings
 
 
 @router.message(TerritoryAdminStates.waiting_new_preset)
-async def msg_tw_preset_add(message: Message, db: Database, settings: Settings, state: FSMContext) -> None:
+async def msg_tw_preset_add(
+    message: Message,
+    db: Database,
+    settings: Settings,
+    territory_service: TerritoryWarService,
+    state: FSMContext,
+) -> None:
     if not message.from_user or not await _check_admin(db, settings, message.from_user.id):
         return
-    parts = (message.text or "").strip().split()
-    if len(parts) < 3:
-        await message.answer("⚠️ Неверный формат. Укажите минимум: <code>Название X Z</code>", parse_mode="HTML")
+    parsed = _parse_preset_input(message.text or "")
+    if not parsed:
+        await message.answer(
+            "⚠️ Неверный формат. Укажите: <code>Название X Z</code> или <code>Название X Z Радиус</code>",
+            parse_mode="HTML",
+        )
         return
 
-    try:
-        if len(parts) >= 4 and parts[-1].replace(".", "", 1).isdigit():
-            radius = float(parts[-1])
-            z = float(parts[-2])
-            x = float(parts[-3])
-            name = " ".join(parts[:-3])
-        else:
-            radius = 150.0
-            z = float(parts[-1])
-            x = float(parts[-2])
-            name = " ".join(parts[:-2])
-    except ValueError:
-        await message.answer("⚠️ Координаты X, Z и радиус должны быть числами.", parse_mode="HTML")
-        return
-
-    if not name.strip():
-        await message.answer("⚠️ Укажите название локации перед координатами.", parse_mode="HTML")
-        return
-
+    name, x, z, radius = parsed
     ok, err_msg = await db.add_territory_preset(name=name, x=x, z=z, radius=radius)
+    if ok:
+        await _sync_json_after_admin_change(db, territory_service)
     await state.clear()
     if not ok:
         await message.answer(
@@ -485,7 +723,7 @@ async def msg_tw_preset_add(message: Message, db: Database, settings: Settings, 
 # ==================== РЕДАКТИРОВАНИЕ ПАРАМЕТРОВ ====================
 
 SETTING_PROMPTS: dict[str, str] = {
-    "tw_prep_min": "За сколько минут до рестарта записывать флагшток в JSON и анонсировать битву (по умолчанию <code>20</code>):",
+    "tw_prep_min": "За сколько минут до рестарта снимать бетонное ограждение в JSON и анонсировать битву (по умолчанию <code>20</code>):",
     "tw_log_grace_min": "Сколько минут после рестарта ждать дочитки финальных ADM-логов перед объявлением победителя (по умолчанию <code>20</code>):",
     "tw_hold_salary_mult": "Множитель зарплаты для клана, пока его флаг висит на активной территории (по умолчанию <code>3</code>, то есть x3):",
     "tw_reward_coins": "Итоговая премия в монетах клану, который удержит флаг до рестарта (делится поровну между бойцами), например: <code>10000</code>",
