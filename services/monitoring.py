@@ -37,7 +37,6 @@ STATUS_MAP = {
     "suspended": "⛔ Приостановлен",
 }
 
-
 def parse_adm_naive_dt(adm_filename: str | None, first_lines: str | None = None) -> datetime | None:
     """
     Извлекает наивное локальное время старта лога:
@@ -63,7 +62,6 @@ def parse_adm_naive_dt(adm_filename: str | None, first_lines: str | None = None)
 
     return None
 
-
 def resolve_adm_started_ts(
     adm_naive_dt: datetime,
     now_utc: datetime,
@@ -88,14 +86,14 @@ def resolve_adm_started_ts(
     berlin_dt = adm_naive_dt.replace(tzinfo=BERLIN_TZ)
     offset_sec = int(berlin_dt.utcoffset().total_seconds())
     return berlin_dt.timestamp(), offset_sec
+
 def calculate_next_restart_msk(
     started_ts: float | None,
     deadline_minutes: int,
     now_msk: datetime | None = None,
 ) -> datetime | None:
     """
-    Максимально простой и точный расчёт следующего рестарта по МСК:
-    берёт зафиксированный момент старта миссии и прибавляет длительность цикла из messages.xml.
+    Берёт зафиксированный момент старта миссии и прибавляет длительность цикла из messages.xml.
     """
     if not started_ts or started_ts <= 0:
         return None
@@ -108,7 +106,6 @@ def calculate_next_restart_msk(
         return current + timedelta(minutes=1)
 
     return restart_msk_dt
-
 
 def format_restart_line(status_raw: str, next_restart_msk: datetime | None) -> str:
     """Формирует строку с обратным отсчётом и точным временем рестарта по МСК."""
@@ -139,8 +136,6 @@ def format_restart_line(status_raw: str, next_restart_msk: datetime | None) -> s
         countdown_str = f"{minutes} мин."
 
     return f"⏳ <b>До рестарта:</b> <code>{countdown_str}</code> (в <code>{exact_time_str}</code>)\n"
-
-
 def format_raid_block(raid_cfg: dict | None, now_msk: datetime | None = None) -> str:
     """Формирует блок со статусом и расписанием рейд-тайма по МСК."""
     cfg = raid_cfg or {}
@@ -173,7 +168,6 @@ def format_raid_block(raid_cfg: dict | None, now_msk: datetime | None = None) ->
 
     return f"{status_line}\n{schedule_line}\n"
 
-
 def format_wipe_block(wipe_cfg: dict | None) -> str:
     """Формирует блок со временем следующего вайпа сервера и транспорта."""
     cfg = wipe_cfg or {}
@@ -186,6 +180,7 @@ def format_wipe_block(wipe_cfg: dict | None) -> str:
         lines.append(f"🚗 <b>Следующий вайп авто:</b> <code>{format_ts_msk(int(cfg['car_next_ts']))}</code>")
 
     return ("\n".join(lines) + "\n") if lines else ""
+
 def format_season_block(season_cfg: dict | None, now_msk: datetime | None = None) -> str:
     """Формирует блок с текущим сезоном, временем до смены и названием следующего сезона."""
     cfg = season_cfg or {}
@@ -227,7 +222,6 @@ def format_season_block(season_cfg: dict | None, now_msk: datetime | None = None
         )
 
     return "\n".join(lines) + "\n"
-
 
 def format_territory_block(
     territory_presets: list[dict[str, Any]],
@@ -346,7 +340,6 @@ def format_server_info(
     sections.append(f"🔄 <i>Обновлено: {now_str} (каждые {interval_min} мин.)</i>")
 
     return "\n\n".join(sections)
-
 
 async def _process_post_restart_orders(
     bot: Bot,
@@ -467,6 +460,7 @@ async def start_server_monitoring(
     if await db.get_setting("monitor_pending_xml_cleanup") == "1":
         logger.info("[MONITOR] Обнаружена незавершённая очистка JSON после перезапуска бота — возобновляем...")
         _schedule_xml_cleanup(tag="recovery", delay=120)
+
     try:
         while True:
             try:
@@ -537,9 +531,6 @@ async def start_server_monitoring(
                                     await db.set_setting("monitor_pending_xml_cleanup", "1")
                                     _schedule_xml_cleanup(tag="restart", delay=POST_RESTART_CLEANUP_DELAY_SECONDS)
 
-                                    # Управление циклом Битвы за территорию на рестарте:
-                                    # 1) Если шёл захват ('active') — закрываем цикл, убираем флагшток и ждём 20 мин дочитки логов
-                                    # 2) Если была подготовка ('prepared') — запускаем захват и пишем в Разведсводку
                                     if territory_service:
                                         est_next = calculate_next_restart_msk(
                                             started_ts=server_started_ts,
@@ -574,23 +565,31 @@ async def start_server_monitoring(
                     now_msk=now_msk,
                 )
 
-                # За ~20 минут до планового рестарта записываем единственный флагшток TerritoryFlag в JSON
+                # Автоматизация цикла Битвы за территорию перед плановым рестартом:
+                # 1) Если идёт активная битва — за 10 мин до рестарта возвращаем бетонную защиту в JSON
+                # 2) Если битва не запущена — за 20 мин до рестарта открываем выбранную территорию и анонсируем
                 if (
                     territory_service
                     and server_data
                     and str(server_data.get("status", "")).lower() == "started"
                     and next_restart_msk is not None
                 ):
-                    tw_cfg = await db.get_territory_config()
-                    prep_min = max(5, int(tw_cfg.get("tw_prep_min", 20)))
                     seconds_to_restart = (next_restart_msk - now_msk).total_seconds()
-                    if 180 <= seconds_to_restart <= prep_min * 60:
-                        await territory_service.prepare_before_restart(
-                            bot=bot,
-                            next_restart_msk=next_restart_msk,
-                            chat_id=tw_chat_id,
-                            thread_id=tw_thread_id,
-                        )
+                    cur_tw = territory_service.current_event
+
+                    if cur_tw and cur_tw.get("status") == "active":
+                        if 60 <= seconds_to_restart <= 600:
+                            await territory_service.seal_before_restart()
+                    elif not cur_tw:
+                        tw_cfg = await db.get_territory_config()
+                        prep_min = max(5, int(tw_cfg.get("tw_prep_min", 20)))
+                        if 180 <= seconds_to_restart <= prep_min * 60:
+                            await territory_service.prepare_before_restart(
+                                bot=bot,
+                                next_restart_msk=next_restart_msk,
+                                chat_id=tw_chat_id,
+                                thread_id=tw_thread_id,
+                            )
 
                 presets_rows = await db.get_territory_presets(only_enabled=False)
                 territory_presets = [dict(r) for r in presets_rows]
