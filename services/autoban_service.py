@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 LOGOUT_RETURN_MINUTES = 15
 
+
 def _format_ban_hours(hours: int) -> str:
     """Форматирует срок бана в часах в читаемый вид."""
     h = int(hours or 0)
@@ -35,15 +36,18 @@ def _format_ban_hours(hours: int) -> str:
         return f"{days} дней ({h} ч.)"
     return f"{h} ч."
 
+
 def _in_zone(px: float, pz: float, zone) -> bool:
     zx = float(zone["x"])
     zz = float(zone["z"])
     radius = float(zone["radius"])
     return math.hypot(px - zx, pz - zz) <= radius
 
+
 def _extract_zone_reason(zone, fallback: str) -> str:
     raw = str(zone["reason"] or "").strip() if "reason" in zone.keys() else ""
     return raw or fallback
+
 
 async def _is_exempt_admin(db: Database, settings: Settings, nick: str) -> bool:
     """Проверяет, является ли игрок администратором (таких игроков гео-автобан не банит)."""
@@ -51,6 +55,7 @@ async def _is_exempt_admin(db: Database, settings: Settings, nick: str) -> bool:
     if not user:
         return False
     return is_user_admin(user, settings, int(user["telegram_id"]))
+
 
 def _build_unban_markup(nick: str) -> InlineKeyboardMarkup | None:
     cb_data = f"ban:unban_direct:{nick}"
@@ -274,12 +279,7 @@ async def start_autoban_service(
     territory_service: TerritoryWarService | None = None,
 ) -> None:
     """
-    Фоновая служба гео-автобана, охраны клановых баз, сигнализации и авторазбана:
-    - Привязывает охрану базы при поднятии флага Главой клана (или передаёт событие в Битву за территорию).
-    - Банит нарушителей в админ-зонах (стройка, убийство, выход из игры).
-    - Банит посторонних за разбор (демонтаж) и невозврат после выхода на клановых базах.
-    - Автоматически отключает бан за разбор во время рейд-тайма.
-    - Автоматически разбанивает игроков по истечении срока временного бана.
+    Фоновая служба гео-автобана, охраны клановых баз, защиты 3 флагштоков территорий и авторазбана.
     """
     logger.info("[AUTOBAN] Служба гео-автобана и охраны клановых баз запущена.")
 
@@ -388,7 +388,51 @@ async def start_autoban_service(
                     if nick:
                         event_coords[nick] = (px, pz)
 
-                    # На время активной Битвы за территорию не баним за демонтаж в зоне арены
+                    # 1. Мгновенный автобан за попытку разобрать/сложить любой из 3 флагштоков территорий (даже в рейд-тайм)
+                    if territory_service and await territory_service.is_protected_flagpole_structure(px, pz):
+                        if await _is_exempt_admin(db, settings, nick):
+                            logger.info("[AUTOBAN] Админ %s демонтировал объект у флагштока территории — пропущено.", nick)
+                            continue
+                        if nick.lower() not in banned_in_batch:
+                            banned_in_batch.add(nick.lower())
+                            obj_name = str(ev.get("item", "TerritoryFlag")).strip()
+                            reason_text = f"Попытка разбора флагштока Битвы за территорию ({obj_name}) | Срок бана: Перманентно"
+                            ok = await nitrado.ban_player(nick)
+                            logger.warning(
+                                "[AUTOBAN] Попытка разбора флагштока территории: игрок=%s, объект=%s, X=%.1f Z=%.1f, бан=%s",
+                                nick,
+                                obj_name,
+                                px,
+                                pz,
+                                ok,
+                            )
+                            if ok:
+                                await _notify_public_and_player(
+                                    bot=bot,
+                                    db=db,
+                                    settings=settings,
+                                    nick=nick,
+                                    zone_name="Территория захвата (флагшток)",
+                                    reason_text=reason_text,
+                                )
+                            if settings.admin_chat_id:
+                                markup = _build_unban_markup(nick)
+                                status_str = "⛔ Забанен в Nitrado" if ok else "⚠️ Ошибка выдачи бана через API"
+                                await _send_safe(
+                                    bot=bot,
+                                    chat_id=settings.admin_chat_id,
+                                    text=(
+                                        f"🚨 <b>АВТОБАН: Попытка разбора флагштока территории</b>\n\n"
+                                        f"👤 <b>Игрок:</b> <code>{html.escape(nick)}</code>\n"
+                                        f"🚩 <b>Объект:</b> <code>{html.escape(obj_name)}</code>\n"
+                                        f"🧭 <b>Координаты:</b> <code>X: {px:.1f} | Z: {pz:.1f}</code>\n"
+                                        f"📊 <b>Статус:</b> {status_str}"
+                                    ),
+                                    markup=markup,
+                                )
+                        continue
+
+                    # 2. На время активной Битвы за территорию не баним за разбор укреплений в остальной зоне арены
                     if territory_service and territory_service.is_inside_arena(px, pz):
                         continue
 
@@ -506,6 +550,7 @@ async def start_autoban_service(
                             ),
                             markup=markup,
                         )
+
                 elif ev["type"] == "flag_raise":
                     nick = str(ev["nick"]).strip()
                     if ev.get("x") is None or ev.get("z") is None:
@@ -902,7 +947,6 @@ async def start_autoban_service(
                             zone_name=w_zone,
                         )
                         continue
-
                     try:
                         exp_dt = datetime.fromisoformat(str(w["expires_at"]))
                         if exp_dt.tzinfo is None:
