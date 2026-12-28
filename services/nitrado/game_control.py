@@ -1,626 +1,1004 @@
 import asyncio
-from datetime import datetime, timedelta
-import html
+from ftplib import FTP, error_perm
+from io import BytesIO
+import json
 import logging
 import math
+import os
+from pathlib import Path
 import re
+import tempfile
 from typing import Any
-from zoneinfo import ZoneInfo
 
-from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
-
-from database.db import Database, MSK_TZ
-from services.nitrado_api import NitradoAPI
+from services.nitrado.ftp_client import NitradoFTPMixin
 
 logger = logging.getLogger(__name__)
 
-WEEKDAY_NAMES_SHORT = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
-SERVER_TZ = ZoneInfo("Europe/Berlin")
-ADM_DATE_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
+class NitradoControlMixin(NitradoFTPMixin):
+    """Управление сервером: бан-лист, JSON-спавны магазина, ограждения/калибровка территорий, рейд-тайм, вайпы и погода."""
 
-def _parse_adm_event_dt_msk(time_str: str | None, file_name: str | None) -> datetime:
-    """Переводит время события из ADM-лога (Франкфурт) в МСК с защитой от перехода через полночь."""
-    now_msk = datetime.now(MSK_TZ)
-    if not time_str:
-        return now_msk
-    try:
-        parts = [int(p) for p in str(time_str).strip().split(":")[:3]]
-        h, m, s = parts[0], parts[1], (parts[2] if len(parts) > 2 else 0)
-        base_date = now_msk.astimezone(SERVER_TZ).date()
+    SHOP_JSON_FILENAME = "custom/shop_spawns.json"
+    TERRITORY_JSON_FILENAME = "custom/territory_event.json"
 
-        if file_name:
-            m_date = ADM_DATE_RE.search(str(file_name))
-            if m_date:
-                base_date = datetime.strptime(m_date.group(1), "%Y-%m-%d").date()
+    backup_dir: Path
+    _bans_lock: asyncio.Lock
+    _xml_lock: asyncio.Lock
 
-        server_dt = datetime(
-            base_date.year, base_date.month, base_date.day, h, m, s, tzinfo=SERVER_TZ
-        )
-        if file_name and server_dt.hour < 4:
-            m_time = re.search(r"\d{4}-\d{2}-\d{2}_(\d{2})-", str(file_name))
-            if m_time and int(m_time.group(1)) >= 20:
-                server_dt += timedelta(days=1)
+    async def restart_server(self, message: str | None = None) -> bool:
+        raise NotImplementedError
 
-        return server_dt.astimezone(MSK_TZ)
-    except Exception:
-        return now_msk
-async def _send_tw_msg(
-    bot: Bot,
-    chat_id: int | None,
-    thread_id: int | None,
-    text: str,
-) -> None:
-    if not chat_id:
-        return
-    for _ in range(2):
+    async def stop_server(self) -> bool:
+        raise NotImplementedError
+
+    async def start_server(self) -> bool:
+        raise NotImplementedError
+
+    async def get_settings(self) -> dict[str, Any] | None:
+        raise NotImplementedError
+
+    async def update_setting(self, category: str, key: str, value: str) -> bool:
+        raise NotImplementedError
+
+    # ==================== БАН-ЛИСТ NITRADO ====================
+
+    async def get_ban_list(self) -> list[str]:
+        """Возвращает актуальный список забаненных игроков из настроек Nitrado (general.bans)."""
+        settings_dict = await self.get_settings()
+        if not settings_dict:
+            return []
+        raw_bans = (settings_dict.get("general") or {}).get("bans", "") or ""
+        return [line.strip() for line in str(raw_bans).splitlines() if line.strip()]
+
+    async def get_banned_players(self) -> list[str]:
+        """Алиас для совместимости с handlers/ban_admin.py."""
+        return await self.get_ban_list()
+
+    async def ban_player(self, identifier: str) -> bool:
+        """Добавляет 44-символьный Bohemia/PSN ID (или ник) игрока в бан-лист Nitrado (general.bans)."""
+        clean_id = identifier.strip()
+        if not clean_id:
+            return False
+
+        target_id = clean_id
+        find_id = getattr(self, "find_player_id_in_logs", None)
+        if callable(find_id) and len(clean_id) < 30:
+            resolved_id = await find_id(clean_id)
+            if resolved_id:
+                target_id = resolved_id
+
+        async with self._bans_lock:
+            settings_dict = await self.get_settings()
+            if settings_dict is None:
+                logger.error(
+                    "Не удалось загрузить текущие настройки Nitrado перед баном %s — отмена во избежание затирания бан-листа",
+                    target_id,
+                )
+                return False
+            raw_bans = (settings_dict.get("general") or {}).get("bans", "") or ""
+            current = [line.strip() for line in str(raw_bans).splitlines() if line.strip()]
+            if any(item.lower() in (clean_id.lower(), target_id.lower()) for item in current):
+                return True
+            current.append(target_id)
+            ok = await self.update_setting("general", "bans", "\n".join(current))
+            if ok:
+                await asyncio.sleep(0.5)
+            return ok
+
+    async def unban_player(self, identifier: str, db: Any = None) -> bool:
+        """Удаляет ник и/или 44-символьный Bohemia/PSN ID игрока из бан-листа Nitrado (general.bans)."""
+        clean_id = identifier.strip()
+        if not clean_id:
+            return False
+
+        candidates = {clean_id}
+        if len(clean_id) < 30:
+            find_id = getattr(self, "find_player_id_in_logs", None)
+            if callable(find_id):
+                resolved_id = await find_id(clean_id)
+                if resolved_id:
+                    candidates.add(resolved_id)
+
+            if db is not None and hasattr(db, "get_known_player_full_id_by_nick"):
+                cached_id = await db.get_known_player_full_id_by_nick(clean_id)
+                if cached_id:
+                    candidates.add(cached_id)
+
+        candidates_lower = {c.lower() for c in candidates}
+
+        async with self._bans_lock:
+            settings_dict = await self.get_settings()
+            if settings_dict is None:
+                logger.error("Не удалось загрузить текущие настройки Nitrado перед разбаном %s", clean_id)
+                return False
+            raw_bans = (settings_dict.get("general") or {}).get("bans", "") or ""
+            current = [line.strip() for line in str(raw_bans).splitlines() if line.strip()]
+            updated = [item for item in current if item.lower() not in candidates_lower]
+            if len(updated) == len(current):
+                return True
+            ok = await self.update_setting("general", "bans", "\n".join(updated))
+            if ok:
+                await asyncio.sleep(0.5)
+            return ok
+    # ==================== УПРАВЛЕНИЕ JSON-СПАВНАМИ МАГАЗИНА ====================
+
+    @staticmethod
+    def _append_json_spawns_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        items: list[dict[str, Any]],
+        x: float,
+        y_height: float,
+        z: float,
+        radius: float = 4.0,
+        terrain_map: Any = None,
+    ) -> bool:
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=8)
         try:
-            await bot.send_message(
-                chat_id=chat_id,
-                message_thread_id=thread_id or None,
-                text=text,
-                parse_mode="HTML",
-            )
-            return
-        except TelegramRetryAfter as e:
-            await asyncio.sleep(e.retry_after + 0.5)
-        except TelegramAPIError as err:
-            logger.error("[TERRITORY] Ошибка Telegram API: %s", err)
-            return
+            custom_dir = NitradoFTPMixin._find_custom_dir_sync(ftp)
+            if not custom_dir:
+                return False
+
+            ftp.cwd("/")
+            ftp.cwd(custom_dir)
+
+            existing_objects: list[dict[str, Any]] = []
+            try:
+                buf = BytesIO()
+                ftp.retrbinary("RETR shop_spawns.json", buf.write)
+                raw_text = buf.getvalue().decode("utf-8", errors="ignore").strip()
+                if raw_text:
+                    parsed = json.loads(raw_text)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("Objects"), list):
+                        existing_objects = parsed["Objects"]
+            except Exception:
+                existing_objects = []
+
+            idx = 0
+            max_radius = max(radius, 1.5)
+            for item in items:
+                safe_cls = re.sub(r"[^A-Za-z0-9_]", "", str(item["game_classname"]).strip())
+                if not safe_cls:
+                    continue
+                qty = max(1, int(item.get("qty", 1)))
+                for _ in range(qty):
+                    if idx == 0:
+                        px, pz = round(x, 3), round(z, 3)
+                    else:
+                        ring = (idx - 1) // 6 + 1
+                        slot = (idx - 1) % 6
+                        angle = (slot * (2 * math.pi / 6)) + (ring * 0.5)
+                        offset = min(max_radius, ring * 1.2)
+                        px = round(x + math.cos(angle) * offset, 3)
+                        pz = round(z + math.sin(angle) * offset, 3)
+
+                    if terrain_map is not None and getattr(terrain_map, "is_loaded", False):
+                        ground_y = terrain_map.get_height(px, pz)
+                        base_y = ground_y if ground_y is not None else y_height
+                        py = round(base_y + 0.25, 3)
+                    else:
+                        py = round(y_height + 0.15, 3)
+
+                    existing_objects.append({
+                        "name": safe_cls,
+                        "pos": [px, py, pz],
+                        "ypr": [0.0, 0.0, 0.0],
+                        "scale": 1.0,
+                        "enableCEPersistency": 0,
+                        "customString": "",
+                    })
+                    idx += 1
+
+            payload = json.dumps({"Objects": existing_objects}, ensure_ascii=False, indent=4).encode("utf-8")
+            NitradoFTPMixin._atomic_ftp_write(ftp, "shop_spawns.json", payload)
+            logger.info("Записано %d объектов в %s/shop_spawns.json (всего в файле: %d)", idx, custom_dir, len(existing_objects))
+            return True
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def append_json_spawn_orders(
+        self,
+        items: list[dict[str, Any]],
+        x: float,
+        y_height: float,
+        z: float,
+        radius: float = 4.0,
+        terrain_map: Any = None,
+    ) -> bool:
+        """Добавляет заказанные товары в custom/shop_spawns.json с 3D-координатами [X, Высота, Z]."""
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return False
+        try:
+            async with self._xml_lock, self._ftp_semaphore:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._append_json_spawns_sync,
+                        *creds,
+                        items,
+                        x,
+                        y_height,
+                        z,
+                        radius,
+                        terrain_map,
+                    ),
+                    timeout=12.0,
+                )
+        except Exception as e:
+            logger.error("Ошибка при записи позиций в %s: %s", self.SHOP_JSON_FILENAME, e)
+            return False
+
+    @staticmethod
+    def _clear_json_spawns_sync(host: str, port: int, username: str, password: str) -> bool:
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=8)
+        try:
+            custom_dir = NitradoFTPMixin._find_custom_dir_sync(ftp)
+            if not custom_dir:
+                return False
+
+            ftp.cwd("/")
+            ftp.cwd(custom_dir)
+
+            empty_payload = json.dumps({"Objects": []}, ensure_ascii=False, indent=4).encode("utf-8")
+            NitradoFTPMixin._atomic_ftp_write(ftp, "shop_spawns.json", empty_payload)
+            logger.info("Файл %s/shop_spawns.json успешно очищен после рестарта.", custom_dir)
+            return True
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def clear_json_spawn_orders(self) -> bool:
+        """Очищает custom/shop_spawns.json после рестарта сервера."""
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return False
+        try:
+            async with self._xml_lock, self._ftp_semaphore:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(self._clear_json_spawns_sync, *creds),
+                    timeout=12.0,
+                )
+        except Exception as e:
+            logger.error("Ошибка при очистке %s: %s", self.SHOP_JSON_FILENAME, e)
+            return False
+    # ==================== ОГРАЖДЕНИЯ И КАЛИБРОВКА ТЕРРИТОРИЙ (JSON) ====================
+
+    @staticmethod
+    def _ensure_spawner_in_cfggameplay(ftp: FTP, mission_dir: str, spawner_rel_path: str) -> None:
+        """Гарантирует, что путь к JSON-файлу территорий прописан в objectSpawnersArr внутри cfggameplay.json."""
+        try:
+            ftp.cwd("/")
+            ftp.cwd(mission_dir)
+            buf = BytesIO()
+            ftp.retrbinary("RETR cfggameplay.json", buf.write)
+            raw_json = buf.getvalue().decode("utf-8", errors="ignore")
+            data = json.loads(raw_json)
+            if not isinstance(data, dict):
+                return
+
+            worlds_data = data.setdefault("WorldsData", {})
+            spawners = worlds_data.get("objectSpawnersArr")
+            if not isinstance(spawners, list):
+                spawners = []
+                worlds_data["objectSpawnersArr"] = spawners
+
+            if spawner_rel_path not in spawners:
+                spawners.append(spawner_rel_path)
+                updated_bytes = json.dumps(data, ensure_ascii=False, indent=4).encode("utf-8")
+                NitradoFTPMixin._atomic_ftp_write(ftp, "cfggameplay.json", updated_bytes)
+                logger.info("[TERRITORY] Добавлен %s в objectSpawnersArr (cfggameplay.json)", spawner_rel_path)
         except Exception as err:
-            logger.error("[TERRITORY] Ошибка отправки сообщения: %s", err)
-            return
+            logger.warning("[TERRITORY] Не удалось проверить/обновить cfggameplay.json: %s", err)
 
+    @staticmethod
+    def _sync_territory_enclosures_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        presets: list[dict[str, Any]],
+        open_preset_ids: set[int],
+        calibration_preset: dict[str, Any] | None = None,
+        enclosures_enabled: bool = True,
+        y_fallback: float = 100.0,
+        terrain_map: Any = None,
+    ) -> bool:
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=10)
+        try:
+            mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
+            custom_dir = NitradoFTPMixin._find_custom_dir_sync(ftp)
+            if not custom_dir:
+                return False
 
-class TerritoryWarService:
-    """Управляет Битвой за территорию, бетонными ограждениями 3 флагштоков и калибровкой разметкой."""
+            has_any_objects = bool(calibration_preset) or (
+                enclosures_enabled and any(int(p["id"]) not in open_preset_ids for p in presets)
+            )
+            if mission_dir and has_any_objects:
+                NitradoControlMixin._ensure_spawner_in_cfggameplay(
+                    ftp, mission_dir, NitradoControlMixin.TERRITORY_JSON_FILENAME
+                )
 
-    def __init__(self, db: Database, nitrado: NitradoAPI, terrain_map: Any = None):
-        self.db = db
-        self.nitrado = nitrado
-        self.terrain_map = terrain_map
-        self.current_event: dict[str, Any] | None = None
-        self._sealed_event_id: int | None = None
-        self._lock = asyncio.Lock()
+            ftp.cwd("/")
+            ftp.cwd(custom_dir)
 
-    def is_inside_arena(self, x: float, z: float, extra_margin: float = 50.0) -> bool:
-        """Возвращает True, если координаты попадают в активную или закрывающуюся арену битвы."""
-        if not self.current_event or self.current_event.get("status") not in (
-            "prepared",
-            "announced",
-            "active",
-            "closing",
-        ):
+            def _get_y(px: float, pz: float, offset: float = 0.0) -> float:
+                if terrain_map is not None and getattr(terrain_map, "is_loaded", False):
+                    gy = terrain_map.get_height(px, pz)
+                    if gy is not None:
+                        return round(float(gy) + offset, 3)
+                return round(float(y_fallback) + offset, 3)
+
+            objects: list[dict[str, Any]] = []
+            cal_pid = int(calibration_preset["id"]) if calibration_preset else None
+
+            # 1. Режим калибровки: спавним разметку TerritoryFlag + полный комплект стройматериалов и инструментов
+            if calibration_preset:
+                kx = round(float(calibration_preset["x"]), 3)
+                kz = round(float(calibration_preset["z"]), 3)
+                objects.append({
+                    "name": "TerritoryFlag",
+                    "pos": [kx, _get_y(kx, kz, 0.0), kz],
+                    "ypr": [0.0, 0.0, 0.0],
+                    "scale": 1.0,
+                    "enableCEPersistency": 0,
+                    "customString": "territory_calibration_kit",
+                })
+
+                kit_items: list[tuple[str, int]] = [
+                    ("Sledgehammer", 1),
+                    ("Hammer", 1),
+                    ("Shovel", 1),
+                    ("Rope", 1),
+                    ("MetalWire", 1),
+                    ("NailBox", 2),
+                    ("WoodenLog", 10),
+                    ("Stone", 32),
+                ]
+                idx = 0
+                for cls_name, qty in kit_items:
+                    for _ in range(qty):
+                        ring = idx // 12 + 1
+                        slot = idx % 12
+                        angle = (slot * (2 * math.pi / 12)) + (ring * 0.25)
+                        dist = 1.6 + (ring - 1) * 0.85
+                        ix = round(kx + math.cos(angle) * dist, 3)
+                        iz = round(kz + math.sin(angle) * dist, 3)
+                        objects.append({
+                            "name": cls_name,
+                            "pos": [ix, _get_y(ix, iz, 0.15), iz],
+                            "ypr": [0.0, 0.0, 0.0],
+                            "scale": 1.0,
+                            "enableCEPersistency": 0,
+                            "customString": "",
+                        })
+                        idx += 1
+
+            # 2. Бетонные саркофаги вокруг всех закрытых флагштоков (4 стены + бетонная крыша сверху)
+            if enclosures_enabled:
+                for p in presets:
+                    pid = int(p["id"])
+                    if pid in open_preset_ids or (cal_pid is not None and pid == cal_pid):
+                        continue
+
+                    cx = round(float(p["x"]), 3)
+                    cz = round(float(p["z"]), 3)
+                    base_y = _get_y(cx, cz, 0.0)
+
+                    wall_offsets = (
+                        (0.0, 2.1, 0.0),
+                        (0.0, -2.1, 180.0),
+                        (2.1, 0.0, 90.0),
+                        (-2.1, 0.0, -90.0),
+                    )
+                    for dx, dz, yaw in wall_offsets:
+                        wx = round(cx + dx, 3)
+                        wz = round(cz + dz, 3)
+                        objects.append({
+                            "name": "Land_Mil_ConcreteWall",
+                            "pos": [wx, base_y, wz],
+                            "ypr": [yaw, 0.0, 0.0],
+                            "scale": 1.0,
+                            "enableCEPersistency": 0,
+                            "customString": "territory_enclosure",
+                        })
+
+                    objects.append({
+                        "name": "Land_Mil_ConcreteWall",
+                        "pos": [cx, round(base_y + 3.4, 3), cz],
+                        "ypr": [0.0, 90.0, 0.0],
+                        "scale": 1.0,
+                        "enableCEPersistency": 0,
+                        "customString": "territory_enclosure_roof",
+                    })
+
+            payload = json.dumps({"Objects": objects}, ensure_ascii=False, indent=4).encode("utf-8")
+            NitradoFTPMixin._atomic_ftp_write(ftp, "territory_event.json", payload)
+            logger.info(
+                "[TERRITORY] Обновлён %s/territory_event.json: объектов=%d (защита=%s, открыто=%s, калибровка=%s)",
+                custom_dir,
+                len(objects),
+                enclosures_enabled,
+                sorted(open_preset_ids),
+                cal_pid,
+            )
+            return True
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+    async def sync_territory_enclosures(
+        self,
+        presets: list[dict[str, Any]],
+        open_preset_ids: set[int] | None = None,
+        calibration_preset: dict[str, Any] | None = None,
+        enclosures_enabled: bool = True,
+        y_fallback: float = 100.0,
+        terrain_map: Any = None,
+    ) -> bool:
+        """Синхронизирует бетонные ограждения флагштоков и тест-разметку в custom/territory_event.json."""
+        creds = await self._get_ftp_credentials()
+        if not creds:
             return False
-        ex = float(self.current_event["x"])
-        ez = float(self.current_event["z"])
-        rad = float(self.current_event.get("radius", 150.0)) + extra_margin
-        return math.hypot(x - ex, z - ez) <= rad
-
-    def is_near_flagpole(self, x: float, z: float, pole_radius: float = 35.0) -> bool:
-        """Проверяет, что поднятие флага произошло у флагштока активной (или закрывающейся) битвы."""
-        if not self.current_event or self.current_event.get("status") not in ("active", "closing"):
-            return False
-        ex = float(self.current_event["x"])
-        ez = float(self.current_event["z"])
-        return math.hypot(x - ex, z - ez) <= pole_radius
-    async def is_protected_flagpole_structure(self, x: float, z: float, pole_radius: float = 12.0) -> bool:
-        """
-        Возвращает True, если координаты попадают в радиус любого из 3 установленных флагштоков
-        (и при этом не отключена бетонная защита в админке и не идёт калибровка этой точки).
-        Используется для мгновенного автобана при попытке разобрать мачту.
-        """
-        enclosures_on = (await self.db.get_setting("tw_enclosures_enabled") or "1") == "1"
-        if not enclosures_on:
+        try:
+            async with self._xml_lock, self._ftp_semaphore:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._sync_territory_enclosures_sync,
+                        *creds,
+                        presets,
+                        open_preset_ids or set(),
+                        calibration_preset,
+                        enclosures_enabled,
+                        y_fallback,
+                        terrain_map,
+                    ),
+                    timeout=15.0,
+                )
+        except Exception as err:
+            logger.error("[TERRITORY] Ошибка синхронизации ограждений/разметки: %s", err)
             return False
 
-        cal_pid_raw = await self.db.get_setting("tw_calibration_preset_id")
-        cal_pid = int(cal_pid_raw) if cal_pid_raw and cal_pid_raw.isdigit() else 0
+    # ==================== УПРАВЛЕНИЕ РЕЙД-ТАЙМОМ (cfggameplay.json) ====================
 
-        presets = await self.db.get_territory_presets(only_enabled=False)
-        for p in presets:
-            if cal_pid and int(p["id"]) == cal_pid:
+    @staticmethod
+    def _set_raid_mode_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        raid_enabled: bool,
+    ) -> bool:
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=8)
+        try:
+            mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
+            if not mission_dir:
+                logger.error("Не найдена папка миссии для изменения cfggameplay.json")
+                return False
+
+            ftp.cwd("/")
+            ftp.cwd(mission_dir)
+            buf = BytesIO()
+            ftp.retrbinary("RETR cfggameplay.json", buf.write)
+            raw_json = buf.getvalue().decode("utf-8", errors="ignore")
+
+            flag_val = "false" if raid_enabled else "true"
+            updated_json, count1 = re.subn(
+                r'("disableBaseDamage"\s*:\s*)(?:true|false|0|1)',
+                rf'\g<1>{flag_val}',
+                raw_json,
+                flags=re.IGNORECASE,
+            )
+            updated_json, count2 = re.subn(
+                r'("disableContainerDamage"\s*:\s*)(?:true|false|0|1)',
+                rf'\g<1>{flag_val}',
+                updated_json,
+                flags=re.IGNORECASE,
+            )
+
+            if count1 == 0 and count2 == 0:
+                logger.warning("В cfggameplay.json не найдены ключи disableBaseDamage / disableContainerDamage")
+                return False
+
+            NitradoFTPMixin._atomic_ftp_write(ftp, "cfggameplay.json", updated_json.encode("utf-8"))
+            logger.info(
+                "Обновлён cfggameplay.json: raid_enabled=%s (disableBaseDamage=%s)",
+                raid_enabled,
+                flag_val,
+            )
+            return True
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def set_raid_mode(self, raid_enabled: bool) -> bool:
+        """Включает или отключает урон по постройкам и палаткам в cfggameplay.json."""
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return False
+        try:
+            async with self._xml_lock, self._ftp_semaphore:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(self._set_raid_mode_sync, *creds, raid_enabled),
+                    timeout=12.0,
+                )
+        except Exception as e:
+            logger.error("Ошибка при обновлении cfggameplay.json: %s", e)
+            return False
+    # ==================== УПРАВЛЕНИЕ ВАЙПАМИ (КОНСОЛЬНЫЙ DAYZ PS4/PS5) ====================
+
+    def _get_economy_backup_path(self) -> Path:
+        self.backup_dir.mkdir(parents=True, exist_ok=True)
+        return self.backup_dir / f"economy_backup_{self.service_id}.xml"
+
+    def _save_backup_to_disk_sync(self, xml_content: str) -> None:
+        path = self._get_economy_backup_path()
+        fd, tmp_path = tempfile.mkstemp(dir=str(self.backup_dir), suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(xml_content)
+            os.replace(tmp_path, path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            raise
+
+    def _load_backup_from_disk_sync(self) -> str | None:
+        path = self._get_economy_backup_path()
+        if path.exists():
+            return path.read_text(encoding="utf-8")
+        return None
+
+    def _remove_backup_from_disk_sync(self) -> None:
+        path = self._get_economy_backup_path()
+        if path.exists():
+            try:
+                path.unlink()
+            except Exception as err:
+                logger.warning("Не удалось удалить временный бэкап %s: %s", path, err)
+
+    @staticmethod
+    def _resolve_db_xml_path(ftp: FTP, mission_dir: str, filename: str) -> str:
+        """Возвращает путь к XML-файлу экономики (db/<filename> или <filename>)."""
+        for sub in ("db", ""):
+            candidate_dir = f"{mission_dir}/{sub}".rstrip("/")
+            try:
+                ftp.cwd("/")
+                ftp.cwd(candidate_dir)
+                files = {f.rstrip("/").split("/")[-1].lower() for f in ftp.nlst()}
+                if filename.lower() in files:
+                    return f"{candidate_dir}/{filename}"
+            except error_perm:
                 continue
-            if math.hypot(x - float(p["x"]), z - float(p["z"])) <= pole_radius:
+        return f"{mission_dir}/db/{filename}"
+
+    @staticmethod
+    def _resolve_events_xml_path(ftp: FTP, mission_dir: str) -> str:
+        return NitradoControlMixin._resolve_db_xml_path(ftp, mission_dir, "events.xml")
+
+    @staticmethod
+    def _set_economy_vehicles_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        disable_vehicles: bool,
+        backup_xml: str | None = None,
+    ) -> tuple[bool, str | None]:
+        """
+        При disable_vehicles=True выставляет <vehicles init="0" load="0" respawn="0" save="0"/> в db/economy.xml.
+        При disable_vehicles=False восстанавливает исходный economy.xml из backup_xml.
+        """
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=15)
+        try:
+            mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
+            if not mission_dir:
+                return False, None
+
+            economy_path = NitradoControlMixin._resolve_db_xml_path(ftp, mission_dir, "economy.xml")
+            if not disable_vehicles and backup_xml:
+                NitradoFTPMixin._atomic_ftp_write(ftp, economy_path, backup_xml.encode("utf-8"))
+                return True, None
+
+            buf = BytesIO()
+            ftp.retrbinary(f"RETR {economy_path}", buf.write)
+            original_xml = buf.getvalue().decode("utf-8", errors="ignore")
+
+            vehicles_re = re.compile(r"<vehicles\b[^>]*/>", flags=re.IGNORECASE)
+            if not vehicles_re.search(original_xml):
+                logger.error("В %s не найден тег <vehicles .../>", economy_path)
+                return False, None
+
+            modified_xml = vehicles_re.sub(
+                '<vehicles init="0" load="0" respawn="0" save="0"/>',
+                original_xml,
+                count=1,
+            )
+            NitradoFTPMixin._atomic_ftp_write(ftp, economy_path, modified_xml.encode("utf-8"))
+            return True, original_xml
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def _wait_for_status(self, target_statuses: tuple[str, ...], max_wait: int = 120) -> bool:
+        """Ожидает перехода сервера Nitrado в один из целевых статусов."""
+        elapsed = 0
+        targets = {s.lower() for s in target_statuses}
+        while elapsed < max_wait:
+            await asyncio.sleep(5)
+            elapsed += 5
+            gs = await self.get_server_status()
+            if gs and str(gs.get("status", "")).lower() in targets:
                 return True
         return False
 
-    def get_active_holder_bonus(self) -> tuple[int | None, float]:
-        """Возвращает (group_id, множитель_ЗП) для клана, чей флаг сейчас висит над активной территорией."""
-        ev = self.current_event
-        if not ev or ev.get("status") != "active":
-            return None, 1.0
-        gid = ev.get("holder_group_id")
-        if not gid:
-            return None, 1.0
-        return int(gid), 3.0
-
-    async def apply_enclosures_state(self, open_preset_id: int | None = None) -> bool:
-        """Синхронизирует JSON-файл ограждений/калибровки с текущими настройками в БД."""
-        presets_rows = await self.db.get_territory_presets(only_enabled=False)
-        presets = [dict(p) for p in presets_rows]
-
-        enclosures_on = (await self.db.get_setting("tw_enclosures_enabled") or "1") == "1"
-        cal_pid_raw = await self.db.get_setting("tw_calibration_preset_id")
-        cal_pid = int(cal_pid_raw) if cal_pid_raw and cal_pid_raw.isdigit() else 0
-        cal_preset = next((p for p in presets if int(p["id"]) == cal_pid), None) if cal_pid else None
-
-        open_ids: set[int] = set()
-        if open_preset_id is not None:
-            open_ids.add(int(open_preset_id))
-
-        return await self.nitrado.sync_territory_enclosures(
-            presets=presets,
-            open_preset_ids=open_ids,
-            calibration_preset=cal_preset,
-            enclosures_enabled=enclosures_on,
-            terrain_map=self.terrain_map,
-        )
-
-    async def sync_from_db(self) -> None:
-        row = await self.db.get_current_territory_event()
-        self.current_event = dict(row) if row else None
-        open_id = (
-            int(self.current_event["preset_id"])
-            if self.current_event and self.current_event.get("status") in ("prepared", "active")
-            else None
-        )
-        await self.apply_enclosures_state(open_preset_id=open_id)
-
-    async def _pick_next_preset(self) -> dict[str, Any] | None:
-        presets = await self.db.get_territory_presets(only_enabled=True)
-        if not presets:
-            return None
-        cfg = await self.db.get_territory_config()
-        last_pid = int(cfg.get("tw_last_preset_id") or 0)
-        ordered = [dict(p) for p in presets]
-        if len(ordered) == 1:
-            return ordered[0]
-        for idx, p in enumerate(ordered):
-            if int(p["id"]) == last_pid:
-                return ordered[(idx + 1) % len(ordered)]
-        return ordered[0]
-
-    async def prepare_before_restart(
-        self,
-        bot: Bot,
-        next_restart_msk: datetime,
-        chat_id: int | None,
-        thread_id: int | None = None,
-        preset_id: int | None = None,
-    ) -> dict[str, Any] | None:
+    async def restore_pending_events_backup(self) -> bool:
         """
-        Вызывается за ~20 минут до планового рестарта сервера:
-        убирает бетонное ограждение вокруг выбранного флагштока в JSON и анонсирует старт после рестарта.
+        Проверяет при старте бота, не остался ли незавершённый бэкап db/economy.xml после вайпа авто.
+        Если бэкап найден на диске, останавливает сервер, возвращает economy.xml и запускает сервер.
         """
-        async with self._lock:
-            existing = await self.db.get_current_territory_event()
-            if existing:
-                self.current_event = dict(existing)
-                return None
-
-            cfg = await self.db.get_territory_config()
-            if preset_id is None:
-                if int(cfg.get("tw_enabled", 1)) != 1:
-                    return None
-                allowed_days = {
-                    int(d.strip())
-                    for d in str(cfg.get("tw_days", "0,2,4")).split(",")
-                    if d.strip().isdigit()
-                }
-                if next_restart_msk.weekday() not in allowed_days:
-                    return None
-
-                min_online = int(cfg.get("tw_min_online", 0))
-                if min_online > 0:
-                    gs = await self.nitrado.get_server_status()
-                    cur_online = int((gs or {}).get("query", {}).get("player_current") or 0)
-                    if cur_online < min_online:
-                        logger.info("[TERRITORY] Подготовка пропущена: онлайн %d < %d", cur_online, min_online)
-                        return None
-
-                chosen = await self._pick_next_preset()
-            else:
-                row_p = await self.db.get_territory_preset(preset_id)
-                chosen = dict(row_p) if row_p else None
-
-            if not chosen:
-                return None
-
-            chosen_id = int(chosen["id"])
-            px, pz = float(chosen["x"]), float(chosen["z"])
-
-            # Снимаем бетонный саркофаг только с выбранной территории (остальные 2 остаются закрытыми)
-            ok_sync = await self.apply_enclosures_state(open_preset_id=chosen_id)
-            if not ok_sync:
-                logger.error("[TERRITORY] Не удалось открыть ограждение территории в JSON перед рестартом!")
-                return None
-
-            reward_coins = max(0, int(cfg.get("tw_reward_coins", 10000)))
-            hold_mult = max(1, int(cfg.get("tw_hold_salary_mult", 3)))
-            est_end = next_restart_msk + timedelta(hours=2)
-
-            row = await self.db.create_territory_event(
-                preset_id=chosen_id,
-                name=str(chosen["name"]),
-                x=px,
-                z=pz,
-                radius=float(chosen.get("radius", 150.0)),
-                status="prepared",
-                hold_required_min=0,
-                reward_coins=reward_coins,
-                spawn_crate=0,
-                starts_at=next_restart_msk.isoformat(),
-                ends_at=est_end.isoformat(),
-            )
-            self._sealed_event_id = None
-            self.current_event = dict(row) if row else None
-
-            if self.current_event:
-                await _send_tw_msg(
-                    bot=bot,
-                    chat_id=chat_id,
-                    thread_id=thread_id,
-                    text=(
-                        f"📣 <b>РАЗВЕДСВОДКА: ПОДГОТОВКА К БИТВЕ ЗА ТЕРРИТОРИЮ!</b>\n\n"
-                        f"📍 <b>Локация:</b> {html.escape(str(chosen['name']))}\n"
-                        f"🧭 <b>Координаты флагштока:</b> <code>X={int(px)}, Z={int(pz)}</code>\n"
-                        f"🔄 <b>Старт сражения:</b> сразу после ближайшего рестарта (в <b>{next_restart_msk.strftime('%H:%M')} МСК</b> — бетонное ограждение будет снято)\n"
-                        f"💰 <b>Бонус за удержание:</b> <b>x{hold_mult} зарплата</b> клану, пока висит его флаг!\n"
-                        f"🏆 <b>Итог:</b> территория и <b>{reward_coins} 🪙</b> достанутся клану, чей флаг останется последним до следующего рестарта."
-                    ),
-                )
-            return self.current_event
-    async def activate_after_restart(
-        self,
-        bot: Bot,
-        next_restart_msk: datetime | None,
-        chat_id: int | None,
-        thread_id: int | None = None,
-    ) -> bool:
-        """
-        Вызывается мониторингом сразу после рестарта сервера:
-        если территория была подготовлена ('prepared'), запускает активную фазу и постит в разведсводку.
-        """
-        async with self._lock:
-            row = await self.db.get_current_territory_event()
-            if not row or row["status"] != "prepared":
-                return False
-
-            ev = dict(row)
-            now = datetime.now(MSK_TZ)
-            ends_at = next_restart_msk or (now + timedelta(hours=2))
-            await self.db.update_territory_event_status(
-                int(ev["id"]),
-                "active",
-                starts_at=now.isoformat(),
-                ends_at=ends_at.isoformat(),
-            )
-            ev["status"] = "active"
-            ev["starts_at"] = now.isoformat()
-            ev["ends_at"] = ends_at.isoformat()
-            self.current_event = ev
-
-            cfg = await self.db.get_territory_config()
-            hold_mult = max(1, int(cfg.get("tw_hold_salary_mult", 3)))
-
-            await _send_tw_msg(
-                bot=bot,
-                chat_id=chat_id,
-                thread_id=thread_id,
-                text=(
-                    f"🔥 <b>РАЗВЕДСВОДКА: ЗАХВАТ ТЕРРИТОРИИ ЗАПУЩЕН!</b>\n\n"
-                    f"📍 <b>Территория:</b> {html.escape(str(ev['name']))}\n"
-                    f"🚩 <b>Флагшток открыт:</b> <code>X={int(ev['x'])}, Z={int(ev['z'])}</code> (ограждение снято)\n"
-                    f"💵 <b>Бонус удержания:</b> пока над точкой висит флаг вашего клана — всем бойцам идёт <b>x{hold_mult} зарплата</b>!\n"
-                    f"⏳ <b>Длительность битвы:</b> до следующего рестарта сервера (<b>~{ends_at.strftime('%H:%M')} МСК</b>).\n\n"
-                    f"<i>Побеждает клан, чей флаг останется на флагштоке последним перед рестартом!</i>"
-                ),
-            )
-            return True
-
-    async def seal_before_restart(self) -> bool:
-        """
-        Вызывается мониторингом за ~10 минут до рестарта сервера, если идёт активная битва:
-        заранее возвращает бетонный саркофаг в JSON, чтобы сразу после перезагрузки точка
-        оказалась запечатанной (до рестарта бетон на карте не появляется, битва идёт до последней секунды).
-        """
-        async with self._lock:
-            row = await self.db.get_current_territory_event()
-            if not row or row["status"] != "active":
-                return False
-
-            ev_id = int(row["id"])
-            if self._sealed_event_id == ev_id:
-                return False
-
-            ok = await self.apply_enclosures_state(open_preset_id=None)
-            if ok:
-                self._sealed_event_id = ev_id
-                logger.info(
-                    "[TERRITORY] За 10 мин до рестарта бетонное ограждение возвращено в JSON (вступит в силу после рестарта)."
-                )
-            return ok
-
-    async def on_next_restart(self) -> bool:
-        """
-        Вызывается мониторингом при следующем рестарте сервера, если шла активная битва:
-        гарантирует возврат бетонного ограждения в JSON и переводит битву в режим
-        ожидания дочитки финальных ADM-логов ('closing').
-        """
-        async with self._lock:
-            row = await self.db.get_current_territory_event()
-            if not row or row["status"] != "active":
-                return False
-
-            ev = dict(row)
-            ev_id = int(ev["id"])
-            if self._sealed_event_id != ev_id:
-                await self.apply_enclosures_state(open_preset_id=None)
-                self._sealed_event_id = ev_id
-
-            cfg = await self.db.get_territory_config()
-            grace_min = max(1, int(cfg.get("tw_log_grace_min", 20)))
-            now = datetime.now(MSK_TZ)
-            grace_until = now + timedelta(minutes=grace_min)
-
-            await self.db.update_territory_event_status(
-                ev_id,
-                "closing",
-                ends_at=grace_until.isoformat(),
-            )
-            ev["status"] = "closing"
-            ev["ends_at"] = grace_until.isoformat()
-            self.current_event = ev
-            logger.info(
-                "[TERRITORY] Рестарт зафиксирован: ограждение возвращено, ждём дочитку ADM-логов %d мин. (до %s МСК).",
-                grace_min,
-                grace_until.strftime("%H:%M:%S"),
-            )
-            return True
-    async def handle_flag_raise(
-        self,
-        bot: Bot,
-        nick: str,
-        x: float,
-        z: float,
-        chat_id: int | None,
-        thread_id: int | None = None,
-        event_time_str: str | None = None,
-        log_filename: str | None = None,
-    ) -> bool:
-        """
-        Обрабатывает поднятие флага игроком на арене ивента (с учётом задержки логов Nitrado).
-        """
-        if not self.is_near_flagpole(x, z):
+        backup_xml = await asyncio.to_thread(self._load_backup_from_disk_sync)
+        if not backup_xml:
             return False
 
-        async with self._lock:
-            row = await self.db.get_current_territory_event()
-            if not row or row["status"] not in ("active", "closing"):
-                return False
-            ev = dict(row)
-            self.current_event = ev
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            logger.error("Найден незавершённый бэкап economy.xml, но не удалось получить FTP-реквизиты")
+            return False
 
-            event_dt = _parse_adm_event_dt_msk(event_time_str, log_filename)
-
-            # Если ивент в стадии 'closing' (после рестарта дочитываем хвост логов),
-            # игнорируем события, которые произошли ПОСЛЕ фактического рестарта
-            if ev["status"] == "closing":
-                cfg = await self.db.get_territory_config()
-                grace_min = max(1, int(cfg.get("tw_log_grace_min", 20)))
-                restart_approx_dt = datetime.fromisoformat(str(ev["ends_at"])) - timedelta(minutes=grace_min)
-                if event_dt > restart_approx_dt + timedelta(seconds=30):
-                    return True
-
-            # Защита от устаревших строк при задержке логов: принимаем только события новее текущего hold_started_at
-            if ev.get("hold_started_at"):
-                try:
-                    prev_hold_dt = datetime.fromisoformat(str(ev["hold_started_at"]))
-                    if event_dt < prev_hold_dt:
-                        return True
-                except ValueError:
-                    pass
-
-            user = await self.db.get_user_by_nick(nick)
-            if not user or not user["group_id"]:
-                if user and user["telegram_id"]:
-                    await _send_tw_msg(
-                        bot=bot,
-                        chat_id=int(user["telegram_id"]),
-                        thread_id=None,
-                        text=(
-                            "⚠️ <b>Захватить территорию может только участник зарегистрированного клана!</b>\n"
-                            "Вступите в клан или создайте свой в меню бота."
-                        ),
-                    )
-                return True
-
-            gid = int(user["group_id"])
-            group = await self.db.get_group_by_id(gid)
-            gname = str(group["name"]) if group else f"Клан #{gid}"
-
-            if ev.get("holder_group_id") and int(ev["holder_group_id"]) == gid:
-                return True
-
-            prev_gid = int(ev["holder_group_id"]) if ev.get("holder_group_id") else None
-            prev_gname = str(ev.get("holder_group_name") or "")
-
-            await self.db.set_territory_flag_holder(
-                event_id=int(ev["id"]),
-                group_id=gid,
-                group_name=gname,
-                holder_nick=nick,
-                hold_started_at=event_dt.isoformat(),
-            )
-            ev["holder_group_id"] = gid
-            ev["holder_group_name"] = gname
-            ev["holder_nick"] = nick
-            ev["hold_started_at"] = event_dt.isoformat()
-            self.current_event = ev
-
-            loc_name = html.escape(str(ev["name"]))
-            safe_gname = html.escape(gname)
-            safe_nick = html.escape(nick)
-            time_label = event_dt.strftime("%H:%M:%S")
-
-            if prev_gid and prev_gid != gid:
-                await _send_tw_msg(
-                    bot=bot,
-                    chat_id=chat_id,
-                    thread_id=thread_id,
-                    text=(
-                        f"⚔️ <b>ПЕРЕХВАТ ТЕРРИТОРИИ «{loc_name}»!</b>\n\n"
-                        f"🚩 Боец <code>{safe_nick}</code> из клана <b>«{safe_gname}»</b> сбил флаг "
-                        f"клана <b>«{html.escape(prev_gname)}»</b> (в <code>{time_label} МСК</code>)!\n"
-                        f"💵 Бонус <b>x3 к зарплате</b> теперь переходит клану <b>«{safe_gname}»</b>!"
-                    ),
-                )
-                prev_members = await self.db.get_group_members(prev_gid)
-                for m in prev_members:
-                    if m["telegram_id"]:
-                        await _send_tw_msg(
-                            bot=bot,
-                            chat_id=int(m["telegram_id"]),
-                            thread_id=None,
-                            text=(
-                                f"🚨 <b>ВНИМАНИЕ! Ваш флаг на территории «{loc_name}» сбит!</b>\n"
-                                f"Клан <b>«{safe_gname}»</b> перехватил контроль и бонус <b>x3 ЗП</b>. "
-                                f"Успейте отбить точку до рестарта сервера!"
-                            ),
-                        )
-            else:
-                await _send_tw_msg(
-                    bot=bot,
-                    chat_id=chat_id,
-                    thread_id=thread_id,
-                    text=(
-                        f"🚩 <b>ФЛАГ ПОДНЯТ НА ТЕРРИТОРИИ «{loc_name}»!</b>\n\n"
-                        f"🛡 Клан <b>«{safe_gname}»</b> (боец <code>{safe_nick}</code>) захватил точку в <code>{time_label} МСК</code>!\n"
-                        f"💵 Пока висит флаг — всем бойцам клана начисляется <b>x3 зарплата</b>!"
-                    ),
-                )
-            return True
-    async def finalize_after_log_grace(
-        self,
-        bot: Bot,
-        event: dict[str, Any],
-        chat_id: int | None,
-        thread_id: int | None = None,
-    ) -> None:
-        """Завершает битву после дочитки финальных логов и объявляет победителя в разведсводке."""
-        async with self._lock:
-            fresh_row = await self.db.get_current_territory_event()
-            final_ev = dict(fresh_row) if fresh_row else event
-
-            await self.db.finish_all_territory_events()
-            self.current_event = None
-            self._sealed_event_id = None
-            await self.apply_enclosures_state(open_preset_id=None)
-
-            loc_name = html.escape(str(final_ev["name"]))
-            preset_id = int(final_ev["preset_id"])
-            winner_gid = final_ev.get("holder_group_id")
-
-            if not winner_gid:
-                await _send_tw_msg(
-                    bot=bot,
-                    chat_id=chat_id,
-                    thread_id=thread_id,
-                    text=(
-                        f"🏁 <b>РАЗВЕДСВОДКА: ИТОГИ БИТВЫ ЗА ТЕРРИТОРИЮ «{loc_name}»</b>\n\n"
-                        f"Ни один клан не удержал флаг до рестарта — территория остаётся нейтральной."
-                    ),
-                )
-                return
-
-            gid = int(winner_gid)
-            gname = str(final_ev.get("holder_group_name") or f"Клан #{gid}")
-            safe_gname = html.escape(gname)
-            reward_coins = int(final_ev.get("reward_coins") or 0)
-            cfg = await self.db.get_territory_config()
-            bonus_pct = int(cfg.get("tw_bonus_salary_pct", 10))
-
-            now = datetime.now(MSK_TZ)
-            await self.db.set_territory_owner(
-                preset_id=preset_id,
-                group_id=gid,
-                group_name=gname,
-                location_name=str(final_ev["name"]),
-                captured_at=now.isoformat(),
-                bonus_salary_pct=bonus_pct,
-            )
-
-            reward_lines: list[str] = []
-            if reward_coins > 0:
-                members = await self.db.get_group_members(gid)
-                if members:
-                    share = max(1, reward_coins // len(members))
-                    for m in members:
-                        await self.db.execute(
-                            "UPDATE users SET balance = balance + ? WHERE id = ?",
-                            (share, int(m["id"])),
-                        )
-                    reward_lines.append(
-                        f"💰 <b>Итоговая премия бойцам:</b> по <b>{share} 🪙</b> каждому (фонд {reward_coins} 🪙)"
-                    )
-
-            reward_lines.append(
-                f"👑 <b>Контроль территории «{loc_name}»:</b> +{bonus_pct}% к зарплате клана до следующего захвата этой точки"
-            )
-
-            await _send_tw_msg(
-                bot=bot,
-                chat_id=chat_id,
-                thread_id=thread_id,
-                text=(
-                    f"🏆 <b>РАЗВЕДСВОДКА: ПОБЕДИТЕЛЬ БИТВЫ ЗА ТЕРРИТОРИЮ!</b>\n\n"
-                    f"🚩 Территорию <b>«{loc_name}»</b> удержал до рестарта клан <b>«{safe_gname}»</b>!\n\n"
-                    + "\n".join(reward_lines)
-                ),
-            )
-
-    async def stop_event(self) -> None:
-        async with self._lock:
-            await self.db.finish_all_territory_events()
-            self.current_event = None
-            self._sealed_event_id = None
-            await self.apply_enclosures_state(open_preset_id=None)
-
-async def start_territory_war_scheduler(
-    bot: Bot,
-    db: Database,
-    nitrado: NitradoAPI,
-    territory_service: TerritoryWarService,
-    chat_id: int | None = None,
-    thread_id: int | None = None,
-) -> None:
-    """Фоновый контроль завершения буфера дочитки логов после рестарта и синхронизации ограждений."""
-    logger.info("[TERRITORY] Контроллер Битвы за территорию запущен.")
-    await territory_service.sync_from_db()
-
-    while True:
         try:
-            now = datetime.now(MSK_TZ)
-            row = await db.get_current_territory_event()
-            current = dict(row) if row else None
-            territory_service.current_event = current
+            await self.stop_server()
+            await self._wait_for_status(("stopped",), max_wait=90)
+            await asyncio.sleep(5)
+            async with self._xml_lock, self._ftp_semaphore:
+                ok_restore, _ = await asyncio.wait_for(
+                    asyncio.to_thread(self._set_economy_vehicles_sync, *creds, False, backup_xml),
+                    timeout=15.0,
+                )
+            if ok_restore:
+                await asyncio.to_thread(self._remove_backup_from_disk_sync)
+                await self.start_server()
+                logger.info("Незавершённый бэкап economy.xml успешно восстановлен после перезапуска бота")
+                return True
+        except Exception as e:
+            logger.error("Ошибка при восстановлении бэкапа economy.xml при старте: %s", e)
+        return False
 
-            if current and current["status"] == "closing":
-                grace_until = datetime.fromisoformat(str(current["ends_at"]))
-                if now >= grace_until:
-                    await territory_service.finalize_after_log_grace(
-                        bot=bot,
-                        event=current,
-                        chat_id=chat_id,
-                        thread_id=thread_id,
+    async def _wipe_cars_console_economy_xml(self) -> tuple[bool, str]:
+        """
+        Консольный вайп автомобилей (DayZ PS4/PS5):
+        1. Останавливает сервер и ставит <vehicles init="0" load="0" respawn="0" save="0"/> в db/economy.xml.
+        2. Запускает сервер и ждёт загрузки миссии, чтобы движок удалил весь транспорт (включая базы).
+        3. Останавливает сервер, возвращает исходный economy.xml и запускает сервер для нового спавна.
+        """
+        if not await self.stop_server():
+            return False, "Не удалось остановить сервер перед вайпом автомобилей."
+
+        if not await self._wait_for_status(("stopped",), max_wait=90):
+            return False, "Сервер не остановился за 90 секунд. Вайп авто отменён."
+
+        await asyncio.sleep(5)
+
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            await self.start_server()
+            return False, "Не удалось получить FTP-реквизиты Nitrado."
+
+        async with self._xml_lock:
+            async with self._ftp_semaphore:
+                ok_disable, backup_xml = await asyncio.wait_for(
+                    asyncio.to_thread(self._set_economy_vehicles_sync, *creds, True, None),
+                    timeout=15.0,
+                )
+            if not ok_disable or not backup_xml:
+                await self.start_server()
+                return False, "Не удалось обновить тег <vehicles> в db/economy.xml."
+
+            await asyncio.to_thread(self._save_backup_to_disk_sync, backup_xml)
+
+            if not await self.start_server():
+                async with self._ftp_semaphore:
+                    ok_rb, _ = await asyncio.wait_for(
+                        asyncio.to_thread(self._set_economy_vehicles_sync, *creds, False, backup_xml),
+                        timeout=15.0,
                     )
+                if ok_rb:
+                    await asyncio.to_thread(self._remove_backup_from_disk_sync)
+                return False, "Не удалось запустить сервер после изменения economy.xml."
 
-        except asyncio.CancelledError:
-            logger.info("[TERRITORY] Контроллер остановлен.")
-            raise
-        except Exception:
-            logger.exception("[TERRITORY] Ошибка в цикле контроллера территорий")
+        # Ждём полной загрузки миссии и сохранения пустого списка транспорта
+        started_ok = await self._wait_for_status(("started",), max_wait=240)
+        await asyncio.sleep(45 if started_ok else 120)
 
-        await asyncio.sleep(10)
+        # Останавливаем сервер, возвращаем исходный economy.xml и запускаем финально
+        await self.stop_server()
+        await self._wait_for_status(("stopped",), max_wait=90)
+        await asyncio.sleep(5)
+
+        creds_after = await self._get_ftp_credentials() or creds
+        async with self._xml_lock, self._ftp_semaphore:
+            ok_restore, _ = await asyncio.wait_for(
+                asyncio.to_thread(self._set_economy_vehicles_sync, *creds_after, False, backup_xml),
+                timeout=15.0,
+            )
+        if not ok_restore:
+            await self.start_server()
+            return False, "Старые авто удалены, но не удалось вернуть исходный economy.xml (бэкап сохранён на диске)!"
+
+        await asyncio.to_thread(self._remove_backup_from_disk_sync)
+        await self.start_server()
+        return True, (
+            "Транспорт очищен через db/economy.xml (включая базы и пустой онлайн), "
+            "штатный спавн восстановлен. Сервер запускается."
+        )
+
+    async def wipe_server(self, wipe_type: str = "full") -> tuple[bool, str]:
+        """Выполняет полный вайп ('full') или вайп автомобилей ('cars') для консольного сервера Nitrado."""
+        if wipe_type == "cars":
+            try:
+                return await self._wipe_cars_console_economy_xml()
+            except Exception as e:
+                logger.error("Ошибка при консольном вайпе авто: %s", e, exc_info=True)
+                return False, f"Ошибка при вайпе транспорта: {e}"
+
+        # Полный вайп консольного сервера через Nitrado Wipe/Reset API
+        if not await self.stop_server():
+            return False, "Не удалось остановить сервер перед полным вайпом."
+
+        if not await self._wait_for_status(("stopped",), max_wait=90):
+            return False, "Сервер не успел остановиться за 90 секунд. Полный вайп отменён."
+
+        await asyncio.sleep(5)
+        req_fn = getattr(self, "_request", None)
+        if callable(req_fn):
+            ok_wipe, _ = await req_fn(
+                "POST",
+                "gameservers/games/wipe",
+                action_label="полный вайп консольного сервера",
+            )
+            if ok_wipe:
+                await asyncio.sleep(5)
+                await self.start_server()
+                return True, "Полный вайп миссии и персонажей выполнен через Nitrado API. Сервер запускается."
+
+        await self.start_server()
+        return False, "Nitrado API отклонил запрос полного вайпа (проверьте права токена или выполните в панели Nitrado)."
+
+    # ==================== УПРАВЛЕНИЕ СЕЗОНАМИ И ПОГОДОЙ ====================
+
+    @staticmethod
+    def _build_cfgweather_xml(
+        overcast_min: float,
+        overcast_max: float,
+        fog_min: float,
+        fog_max: float,
+        rain_chance: int,
+        wind_max: float,
+        is_winter: bool = False,
+    ) -> str:
+        """Генерирует валидный cfgweather.xml для DayZ Chernarus (PS4/PS5) со сбросом кэша погоды (reset="1")."""
+        ov_min = max(0.0, min(1.0, round(overcast_min, 2)))
+        ov_max = max(ov_min, min(1.0, round(overcast_max, 2)))
+        fg_min = max(0.0, min(1.0, round(fog_min, 2)))
+        fg_max = max(fg_min, min(1.0, round(fog_max, 2)))
+        w_max = max(1.0, min(20.0, round(float(wind_max), 1)))
+        w_min = round(max(0.5, w_max * 0.25), 1)
+
+        if is_winter:
+            # Только для зимы: дождь и грозы строго выключены, процент идёт в <snowfall>
+            r_current, r_max, r_change, r_thresh = 0.0, 0.0, 0.0, 1.0
+            s_max = 1.0 if rain_chance > 0 else 0.0
+            s_current = round(s_max * 0.3, 2)
+            s_change = s_max
+            s_thresh = round(max(0.25, min(0.95, 1.0 - (rain_chance / 125.0))), 2)
+            storm_density = 0.0
+        else:
+            # Весна, лето, осень — без изменений
+            r_max = 1.0 if rain_chance > 0 else 0.0
+            r_current = round(r_max * 0.3, 2)
+            r_change = 1.0
+            r_thresh = round(max(0.25, min(0.95, 1.0 - (rain_chance / 125.0))), 2)
+            s_current, s_max, s_change, s_thresh = 0.0, 0.0, 0.0, 1.0
+            storm_density = 0.8 if rain_chance >= 40 else (0.3 if rain_chance > 0 else 0.0)
+
+        return (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n'
+            '<weather reset="1" enable="1">\n'
+            "    <overcast>\n"
+            f'        <current actual="{round((ov_min + ov_max) / 2, 2)}" time="120" duration="240" />\n'
+            f'        <limits min="{ov_min}" max="{ov_max}" />\n'
+            '        <timelimits min="900" max="1500" />\n'
+            '        <changelimits min="0.0" max="0.8" />\n'
+            "    </overcast>\n"
+            "    <fog>\n"
+            f'        <current actual="{round((fg_min + fg_max) / 2, 2)}" time="120" duration="240" />\n'
+            f'        <limits min="{fg_min}" max="{fg_max}" />\n'
+            '        <timelimits min="900" max="1500" />\n'
+            '        <changelimits min="0.0" max="0.8" />\n'
+            "    </fog>\n"
+            "    <rain>\n"
+            f'        <current actual="{r_current}" time="120" duration="240" />\n'
+            f'        <limits min="0.0" max="{r_max}" />\n'
+            '        <timelimits min="300" max="900" />\n'
+            f'        <changelimits min="0.0" max="{r_change}" />\n'
+            f'        <thresholds min="{r_thresh}" max="1.0" end="120" />\n'
+            "    </rain>\n"
+            "    <windMagnitude>\n"
+            f'        <current actual="{round((w_min + w_max) / 2, 1)}" time="120" duration="240" />\n'
+            f'        <limits min="{w_min}" max="{w_max}" />\n'
+            '        <timelimits min="120" max="240" />\n'
+            '        <changelimits min="0.0" max="5.0" />\n'
+            "    </windMagnitude>\n"
+            "    <windDirection>\n"
+            '        <current actual="0.0" time="120" duration="240" />\n'
+            '        <limits min="-3.14" max="3.14" />\n'
+            '        <timelimits min="60" max="120" />\n'
+            '        <changelimits min="-1.0" max="1.0" />\n'
+            "    </windDirection>\n"
+            "    <snowfall>\n"
+            f'        <current actual="{s_current}" time="0" duration="32768" />\n'
+            f'        <limits min="0.0" max="{s_max}" />\n'
+            '        <timelimits min="300" max="3600" />\n'
+            f'        <changelimits min="0.0" max="{s_change}" />\n'
+            f'        <thresholds min="{s_thresh}" max="1.0" end="120" />\n'
+            "    </snowfall>\n"
+            f'    <storm density="{storm_density}" threshold="0.88" timeout="60"/>\n'
+            "</weather>\n"
+        )
+    @staticmethod
+    def _update_gameplay_cfg_in_ftp(ftp: FTP, temp_c: int, night_darkness: int) -> bool:
+        """Обновляет температуру (все 12 месяцев) и lightingConfig в cfggameplay.json (DayZ 1.30)."""
+        buf = BytesIO()
+        try:
+            ftp.retrbinary("RETR cfggameplay.json", buf.write)
+        except Exception as err:
+            logger.warning("Не удалось скачать cfggameplay.json: %s", err)
+            return False
+
+        raw_json = buf.getvalue().decode("utf-8", errors="ignore")
+        try:
+            data = json.loads(raw_json)
+        except Exception as err:
+            logger.warning("Ошибка парсинга cfggameplay.json: %s", err)
+            return False
+
+        worlds_data = data.get("WorldsData")
+        if not isinstance(worlds_data, dict):
+            logger.warning("В cfggameplay.json отсутствует блок WorldsData")
+            return False
+
+        max_temp = float(temp_c)
+        min_temp = float(round(temp_c - 10.0, 1))
+
+        # Заполняем все 12 месяцев, чтобы работало при включённом «Системном времени»
+        worlds_data["environmentMinTemps"] = [min_temp] * 12
+        worlds_data["environmentMaxTemps"] = [max_temp] * 12
+        worlds_data["lightingConfig"] = 1 if night_darkness else 0
+
+        updated_json = json.dumps(data, ensure_ascii=False, indent=4)
+        NitradoFTPMixin._atomic_ftp_write(ftp, "cfggameplay.json", updated_json.encode("utf-8"))
+        return True
+
+    @staticmethod
+    def _apply_season_ftp_sync(
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        weather_xml: str,
+        christmas_events_enabled: bool,
+        temp_c: int,
+        night_darkness: int,
+    ) -> tuple[bool, str]:
+        ftp = NitradoFTPMixin._open_ftp(host, port, username, password, timeout=12)
+        try:
+            mission_dir = NitradoFTPMixin._find_mission_dir_sync(ftp)
+            if not mission_dir:
+                return False, "Не найдена папка миссии на FTP Nitrado."
+
+            # 1. Записываем cfgweather.xml и обновляем температуру/ночь в cfggameplay.json
+            ftp.cwd("/")
+            ftp.cwd(mission_dir)
+            NitradoFTPMixin._atomic_ftp_write(ftp, "cfgweather.xml", weather_xml.encode("utf-8"))
+            gameplay_ok = NitradoControlMixin._update_gameplay_cfg_in_ftp(ftp, temp_c, night_darkness)
+
+            # 2. Переключаем новогодние ивенты (ёлки и сани Санты) в events.xml
+            events_path = NitradoControlMixin._resolve_events_xml_path(ftp, mission_dir)
+            buf = BytesIO()
+            ftp.retrbinary(f"RETR {events_path}", buf.write)
+            events_xml = buf.getvalue().decode("utf-8", errors="ignore")
+
+            active_val = "1" if christmas_events_enabled else "0"
+            xmas_names = (
+                "StaticChristmasTree",
+                "StaticSantaCrash",
+                "ChristmasTree",
+                "ChristmasTree_1",
+                "StaticSanta",
+                "SantaSleigh",
+                "Sleigh",
+            )
+
+            def _toggle_xmas_block(m: re.Match) -> str:
+                block = m.group(0)
+                if "<active>" in block:
+                    block = re.sub(r"<active>\d+</active>", f"<active>{active_val}</active>", block)
+                return block
+
+            pattern = r'<event\s+name="(?:' + "|".join(xmas_names) + r')"[^>]*>.*?</event>'
+            updated_events, changed_count = re.subn(
+                pattern,
+                _toggle_xmas_block,
+                events_xml,
+                flags=re.DOTALL | re.IGNORECASE,
+            )
+
+            if changed_count > 0:
+                NitradoFTPMixin._atomic_ftp_write(ftp, events_path, updated_events.encode("utf-8"))
+
+            gp_note = f"cfggameplay.json ({temp_c:+d}°C): {'OK' if gameplay_ok else 'ошибка'}."
+            xmas_note = (
+                f"Новогодние ивенты (ёлки/Санта): {'ВКЛ' if christmas_events_enabled else 'ВЫКЛ'} "
+                f"(обновлено блоков: {changed_count})."
+            )
+            return True, f"cfgweather.xml обновлён. {gp_note} {xmas_note}"
+        finally:
+            NitradoFTPMixin._close_ftp(ftp)
+
+    async def apply_season_settings(self, season_preset: dict[str, Any]) -> tuple[bool, str]:
+        """
+        Применяет настройки сезона на сервере Nitrado:
+        - lightingConfig, serverNightTimeAcceleration через Settings API (без перезаписи системного времени)
+        - cfggameplay.json (температура + ночь), cfgweather.xml и events.xml через FTP
+        """
+        night_darkness = int(season_preset.get("night_darkness", 1))
+        night_accel = float(season_preset.get("night_accel", 4.0))
+        rain_chance = int(season_preset.get("rain_chance", 30))
+        fog_density = int(season_preset.get("fog_density", 20))
+        wind_max = float(season_preset.get("wind_max", 10.0))
+        temp_c = int(season_preset.get("temp_c", 18))
+        christmas_events = bool(season_preset.get("christmas_events", False))
+        is_winter = bool(season_preset.get("is_winter", False))
+
+        ov_min = 0.05 if temp_c >= 20 else (0.25 if temp_c >= 5 else 0.45)
+        ov_max = min(1.0, max(ov_min + 0.15, (rain_chance / 100.0) + 0.25))
+        fg_max = round(max(0.05, min(0.85, fog_density / 100.0)), 2)
+        fg_min = round(fg_max * 0.15, 2)
+
+        weather_xml = self._build_cfgweather_xml(
+            overcast_min=ov_min,
+            overcast_max=ov_max,
+            fog_min=fg_min,
+            fog_max=fg_max,
+            rain_chance=rain_chance,
+            wind_max=wind_max,
+            is_winter=is_winter,
+        )
+
+        # 1. Обновляем параметры ночи в Nitrado Settings API (системное время не трогаем)
+        light_ok = await self.update_setting("config", "lightingConfig", str(1 if night_darkness else 0))
+        accel_ok = await self.update_setting("config", "serverNightTimeAcceleration", str(night_accel))
+
+        api_status = "OK" if (light_ok and accel_ok) else (
+            f"частично (ночь={light_ok}, ускорение={accel_ok})"
+        )
+        api_note = f"Настройки ночи Nitrado: {api_status}."
+
+        # 2. Обновляем cfggameplay.json, cfgweather.xml и events.xml по FTP
+        creds = await self._get_ftp_credentials()
+        if not creds:
+            return False, f"{api_note} Не удалось получить FTP-реквизиты."
+
+        try:
+            async with self._xml_lock, self._ftp_semaphore:
+                ok_ftp, ftp_msg = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        self._apply_season_ftp_sync,
+                        *creds,
+                        weather_xml,
+                        christmas_events,
+                        temp_c,
+                        night_darkness,
+                    ),
+                    timeout=15.0,
+                )
+            return ok_ftp, f"{ftp_msg} {api_note}"
+        except Exception as e:
+            logger.error("Ошибка при применении сезона по FTP: %s", e, exc_info=True)
+            return False, f"{api_note} Ошибка FTP при обновлении сезона: {e}"
