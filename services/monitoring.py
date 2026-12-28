@@ -10,10 +10,12 @@ from zoneinfo import ZoneInfo
 from aiogram import Bot
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 
+from config.settings import Settings
 from database.db import Database
 from services.nitrado_api import NitradoAPI
 from services.raid_scheduler import format_days_list, is_raid_active_at, load_raid_config
 from services.season_scheduler import SEASON_META, get_next_season_key, load_season_config
+from services.territory_war import TerritoryWarService
 from services.wipe_scheduler import format_ts_msk, load_wipe_config
 
 logger = logging.getLogger(__name__)
@@ -122,7 +124,6 @@ def format_restart_line(status_raw: str, next_restart_msk: datetime | None) -> s
     total_seconds = int(round(delta.total_seconds()))
     total_minutes = max(0, total_seconds // 60)
 
-    # Округляем отображаемое время рестарта до ближайшей минуты (например, 14:59:55 -> 15:00)
     rounded_restart_dt = next_restart_msk + timedelta(seconds=30)
     exact_time_str = rounded_restart_dt.strftime("%H:%M МСК")
 
@@ -185,8 +186,6 @@ def format_wipe_block(wipe_cfg: dict | None) -> str:
         lines.append(f"🚗 <b>Следующий вайп авто:</b> <code>{format_ts_msk(int(cfg['car_next_ts']))}</code>")
 
     return ("\n".join(lines) + "\n") if lines else ""
-
-
 def format_season_block(season_cfg: dict | None, now_msk: datetime | None = None) -> str:
     """Формирует блок с текущим сезоном, временем до смены и названием следующего сезона."""
     cfg = season_cfg or {}
@@ -231,37 +230,53 @@ def format_season_block(season_cfg: dict | None, now_msk: datetime | None = None
 
 
 def format_territory_block(
-    territory_owner: dict[str, Any] | None,
+    territory_presets: list[dict[str, Any]],
+    territory_owners: list[dict[str, Any]],
     territory_event: dict[str, Any] | None,
 ) -> str:
-    """Формирует блок со статусом текущих хозяев территории и активной битвы."""
+    """Формирует блок со статусом 3 территорий, их владельцами и активным захватом."""
+    owners_by_pid = {
+        int(o["preset_id"]): o
+        for o in (territory_owners or [])
+        if o.get("group_id") and o.get("group_name")
+    }
+
     lines: list[str] = []
-
-    if territory_owner and territory_owner.get("group_name"):
-        gname = html.escape(str(territory_owner["group_name"]))
-        loc = html.escape(str(territory_owner.get("location_name") or ""))
-        bonus_pct = int(territory_owner.get("bonus_salary_pct") or 0)
-        bonus_tag = f" (бонус <b>+{bonus_pct}% ЗП</b>)" if bonus_pct > 0 else ""
-        loc_tag = f" — {loc}" if loc else ""
-        lines.append(f"👑 <b>Хозяева территории:</b> «{gname}»{loc_tag}{bonus_tag}")
+    if territory_presets:
+        for p in territory_presets[:3]:
+            pid = int(p["id"])
+            loc_name = html.escape(str(p["name"]))
+            own = owners_by_pid.get(pid)
+            if own:
+                gname = html.escape(str(own["group_name"]))
+                bonus_pct = int(own.get("bonus_salary_pct") or 0)
+                bonus_tag = f" (+{bonus_pct}% ЗП)" if bonus_pct > 0 else ""
+                lines.append(f"• <b>{loc_name}:</b> 👑 «{gname}»{bonus_tag}")
+            else:
+                lines.append(f"• <b>{loc_name}:</b> <i>нейтральна</i>")
     else:
-        lines.append("👑 <b>Хозяева территории:</b> <i>не определены</i>")
+        lines.append("• <i>Территории пока не настроены</i>")
 
-    if territory_event and territory_event.get("status") in ("announced", "active"):
+    if territory_event:
+        st = str(territory_event.get("status") or "")
         ev_name = html.escape(str(territory_event["name"]))
         ex = int(round(float(territory_event["x"])))
         ez = int(round(float(territory_event["z"])))
-        if territory_event["status"] == "active":
+        if st == "active":
             holder = territory_event.get("holder_group_name")
             holder_str = (
-                f" | Флаг держит: <b>«{html.escape(str(holder))}»</b>"
+                f" | Флаг: <b>«{html.escape(str(holder))}»</b> (<b>x3 ЗП</b>)"
                 if holder
                 else " | Флаг пока не поднят"
             )
-            lines.append(f"🔥 <b>Идёт битва:</b> {ev_name} (<code>X={ex}, Z={ez}</code>){holder_str}")
-        else:
+            lines.append(f"🔥 <b>Захват сейчас:</b> {ev_name} (<code>X={ex}, Z={ez}</code>){holder_str}")
+        elif st in ("prepared", "announced"):
             start_hhmm = datetime.fromisoformat(str(territory_event["starts_at"])).strftime("%H:%M")
-            lines.append(f"📣 <b>Анонс битвы:</b> {ev_name} (<code>X={ex}, Z={ez}</code>) в <code>{start_hhmm} МСК</code>")
+            lines.append(
+                f"📣 <b>Подготовка захвата:</b> {ev_name} (<code>X={ex}, Z={ez}</code>) — старт после рестарта в <code>{start_hhmm} МСК</code>"
+            )
+        elif st == "closing":
+            lines.append(f"⏳ <b>Подсчёт итогов:</b> {ev_name} (дочитка логов штабом...)")
 
     return ("\n".join(lines) + "\n") if lines else ""
 def format_server_info(
@@ -270,7 +285,8 @@ def format_server_info(
     raid_cfg: dict | None = None,
     wipe_cfg: dict | None = None,
     season_cfg: dict | None = None,
-    territory_owner: dict[str, Any] | None = None,
+    territory_presets: list[dict[str, Any]] | None = None,
+    territory_owners: list[dict[str, Any]] | None = None,
     territory_event: dict[str, Any] | None = None,
 ) -> str:
     now_msk = datetime.now(MSK)
@@ -304,7 +320,11 @@ def format_server_info(
     raid_block = format_raid_block(raid_cfg, now_msk).strip()
     season_block = format_season_block(season_cfg, now_msk).strip()
     wipe_block = format_wipe_block(wipe_cfg).strip()
-    territory_block = format_territory_block(territory_owner, territory_event).strip()
+    territory_block = format_territory_block(
+        territory_presets or [],
+        territory_owners or [],
+        territory_event,
+    ).strip()
 
     sections: list[str] = [
         "🎮 <b>МОНИТОРИНГ СЕРВЕРА DAYZ (PS)</b>",
@@ -315,7 +335,7 @@ def format_server_info(
             f"👥 <b>Онлайн:</b> <code>{players_online}/{slots}</code>\n"
             f"{restart_line}"
         ),
-        f"🚩 <b>КОНТРОЛЬ ТЕРРИТОРИИ</b>\n{territory_block}",
+        f"🚩 <b>КОНТРОЛЬ ТЕРРИТОРИЙ (3 ЗОНЫ)</b>\n{territory_block}",
         f"⚔️ <b>РЕЖИМ РЕЙДОВ</b>\n{raid_block}",
         f"🌍 <b>СЕЗОН И ПОГОДА</b>\n{season_block}",
     ]
@@ -381,8 +401,6 @@ async def _process_post_restart_orders(
         raise
     except Exception as e:
         logger.error("[MONITOR] Ошибка при обработке заказов после рестарта: %s", e, exc_info=True)
-
-
 async def start_server_monitoring(
     bot: Bot,
     db: Database,
@@ -390,9 +408,23 @@ async def start_server_monitoring(
     chat_id: int,
     thread_id: int | None = None,
     initial_message_id: int | None = None,
+    territory_service: TerritoryWarService | None = None,
+    settings: Settings | None = None,
 ) -> None:
-    """Фоновая задача для мониторинга статуса, времени рестарта и автоочистки заказов."""
+    """Фоновая задача для мониторинга статуса, времени рестарта, автоочистки заказов и Битвы за территорию."""
     logger.info("[MONITOR] Фоновая задача мониторинга запущена.")
+
+    # Определяем чат/топик Разведсводки для публикаций Битвы за территорию
+    tw_chat_id = (
+        getattr(settings, "hotzone_chat_id", None)
+        or getattr(settings, "raid_chat_id", None)
+        or chat_id
+    )
+    tw_thread_id = (
+        getattr(settings, "hotzone_thread_id", None)
+        if getattr(settings, "hotzone_chat_id", None)
+        else (getattr(settings, "raid_thread_id", None) if getattr(settings, "raid_chat_id", None) else thread_id)
+    )
 
     message_id = initial_message_id
     if not message_id:
@@ -444,11 +476,6 @@ async def start_server_monitoring(
                 raid_cfg = await load_raid_config(db)
                 wipe_cfg = await load_wipe_config(db)
                 season_cfg = await load_season_config(db)
-
-                owner_row = await db.get_territory_owner()
-                territory_owner = dict(owner_row) if owner_row else None
-                event_row = await db.get_current_territory_event()
-                territory_event = dict(event_row) if event_row else None
 
                 xml_deadline = await nitrado.get_restart_deadline_minutes(cache_ttl=1800)
                 if xml_deadline and xml_deadline != deadline_minutes:
@@ -509,6 +536,24 @@ async def start_server_monitoring(
                                     )
                                     await db.set_setting("monitor_pending_xml_cleanup", "1")
                                     _schedule_xml_cleanup(tag="restart", delay=POST_RESTART_CLEANUP_DELAY_SECONDS)
+
+                                    # Управление циклом Битвы за территорию на рестарте:
+                                    # 1) Если шёл захват ('active') — закрываем цикл, убираем флагшток и ждём 20 мин дочитки логов
+                                    # 2) Если была подготовка ('prepared') — запускаем захват и пишем в Разведсводку
+                                    if territory_service:
+                                        est_next = calculate_next_restart_msk(
+                                            started_ts=server_started_ts,
+                                            deadline_minutes=deadline_minutes,
+                                            now_msk=now_msk,
+                                        )
+                                        closed = await territory_service.on_next_restart()
+                                        if not closed:
+                                            await territory_service.activate_after_restart(
+                                                bot=bot,
+                                                next_restart_msk=est_next,
+                                                chat_id=tw_chat_id,
+                                                thread_id=tw_thread_id,
+                                            )
                                 else:
                                     logger.info(
                                         "[MONITOR] Инициализирован лог (%s) — время старта восстановлено: %s МСК.",
@@ -529,13 +574,39 @@ async def start_server_monitoring(
                     now_msk=now_msk,
                 )
 
+                # За ~20 минут до планового рестарта записываем единственный флагшток TerritoryFlag в JSON
+                if (
+                    territory_service
+                    and server_data
+                    and str(server_data.get("status", "")).lower() == "started"
+                    and next_restart_msk is not None
+                ):
+                    tw_cfg = await db.get_territory_config()
+                    prep_min = max(5, int(tw_cfg.get("tw_prep_min", 20)))
+                    seconds_to_restart = (next_restart_msk - now_msk).total_seconds()
+                    if 180 <= seconds_to_restart <= prep_min * 60:
+                        await territory_service.prepare_before_restart(
+                            bot=bot,
+                            next_restart_msk=next_restart_msk,
+                            chat_id=tw_chat_id,
+                            thread_id=tw_thread_id,
+                        )
+
+                presets_rows = await db.get_territory_presets(only_enabled=False)
+                territory_presets = [dict(r) for r in presets_rows]
+                owners_rows = await db.get_all_territory_owners()
+                territory_owners = [dict(r) for r in owners_rows]
+                event_row = await db.get_current_territory_event()
+                territory_event = dict(event_row) if event_row else None
+
                 text = format_server_info(
                     server_data=server_data,
                     next_restart_msk=next_restart_msk,
                     raid_cfg=raid_cfg,
                     wipe_cfg=wipe_cfg,
                     season_cfg=season_cfg,
-                    territory_owner=territory_owner,
+                    territory_presets=territory_presets,
+                    territory_owners=territory_owners,
                     territory_event=territory_event,
                 )
 
