@@ -1,7 +1,7 @@
 import html
 import logging
 import random
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from aiogram import F, Router
 from aiogram.filters import Command
@@ -10,9 +10,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from config.settings import Settings
-from database.db import Database
+from database.db import Database, MSK_TZ
 from filters.admin import is_user_admin
 from keyboards.menus import MenuBtn, admin_menu
+from services.monitoring import calculate_next_restart_msk
 from services.territory_war import TerritoryWarService, WEEKDAY_NAMES_SHORT
 
 logger = logging.getLogger(__name__)
@@ -53,28 +54,46 @@ async def _render_main_menu(
 ) -> tuple[str, InlineKeyboardMarkup]:
     cfg = await db.get_territory_config()
     enabled = int(cfg.get("tw_enabled", 1)) == 1
-    days_str = _format_days_label(cfg.get("tw_days", "1,3,5"))
-    hours_str = str(cfg.get("tw_hours", "20"))
-    ann_min = int(cfg.get("tw_announce_min", 15))
-    dur_min = int(cfg.get("tw_duration_min", 60))
-    hold_min = int(cfg.get("tw_hold_min", 15))
+    days_str = _format_days_label(cfg.get("tw_days", "0,2,4"))
+    prep_min = int(cfg.get("tw_prep_min", 20))
+    grace_min = int(cfg.get("tw_log_grace_min", 20))
+    hold_mult = int(cfg.get("tw_hold_salary_mult", 3))
     reward_coins = int(cfg.get("tw_reward_coins", 10000))
-    spawn_crate = int(cfg.get("tw_spawn_crate", 1)) == 1
-    bonus_pct = int(cfg.get("tw_bonus_salary_pct", 20))
+    bonus_pct = int(cfg.get("tw_bonus_salary_pct", 10))
+    min_online = int(cfg.get("tw_min_online", 0))
 
-    owner_row = await db.get_territory_owner()
-    owner_text = (
-        f"👑 <b>Текущие хозяева:</b> «{html.escape(str(owner_row['group_name']))}» "
-        f"({html.escape(str(owner_row['location_name']))})"
-        if owner_row and owner_row["group_name"]
-        else "👑 <b>Текущие хозяева:</b> <i>нет</i>"
-    )
+    presets = await db.get_territory_presets(only_enabled=False)
+    owners = await db.get_all_territory_owners()
+    owners_by_pid = {
+        int(o["preset_id"]): o
+        for o in owners
+        if o["group_id"] and o["group_name"]
+    }
+
+    terr_lines: list[str] = []
+    for idx, p in enumerate(presets[:3], start=1):
+        pid = int(p["id"])
+        st = "🟢" if int(p["enabled"]) == 1 else "🔴"
+        own = owners_by_pid.get(pid)
+        own_label = f"👑 «{html.escape(str(own['group_name']))}»" if own else "<i>нейтральна</i>"
+        terr_lines.append(
+            f"  {idx}. {st} <b>{html.escape(str(p['name']))}</b> "
+            f"(<code>{int(p['x'])}, {int(p['z'])}</code>) — {own_label}"
+        )
+    if not terr_lines:
+        terr_lines.append("  <i>Локации не добавлены</i>")
 
     cur = territory_service.current_event
-    if cur and cur.get("status") in ("announced", "active"):
-        st_label = "🔥 Идёт сражение" if cur["status"] == "active" else "📣 Анонсирована"
+    if cur and cur.get("status") in ("prepared", "announced", "active", "closing"):
+        st_map = {
+            "prepared": "📣 Подготовлен флагшток (ждём рестарт)",
+            "announced": "📣 Подготовлен флагшток (ждём рестарт)",
+            "active": "🔥 Идёт захват территории",
+            "closing": "⏳ Дочитка финальных логов после рестарта",
+        }
+        st_label = st_map.get(str(cur["status"]), str(cur["status"]))
         holder = (
-            f" | Флаг: <b>{html.escape(str(cur['holder_group_name']))}</b>"
+            f" | Флаг: <b>«{html.escape(str(cur['holder_group_name']))}»</b>"
             if cur.get("holder_group_name")
             else ""
         )
@@ -86,23 +105,24 @@ async def _render_main_menu(
         active_block = ""
 
     text = (
-        f"🚩 <b>УПРАВЛЕНИЕ: БИТВА ЗА ТЕРРИТОРИЮ</b>\n"
+        f"🚩 <b>УПРАВЛЕНИЕ: БИТВА ЗА ТЕРРИТОРИЮ (3 ЗОНЫ)</b>\n"
         f"{active_block}\n"
         f"• <b>Автозапуск:</b> {'🟢 Включён' if enabled else '🔴 Выключен'}\n"
-        f"• <b>Дни недели:</b> {days_str}\n"
-        f"• <b>Часы старта (МСК):</b> {hours_str}\n"
-        f"• <b>Анонс / Битва / Удержание:</b> {ann_min} / {dur_min} / <b>{hold_min} мин.</b>\n"
-        f"• <b>Награда монетами:</b> <b>{reward_coins} 🪙</b>\n"
-        f"• <b>Ящик с лутом:</b> {'📦 Да' if spawn_crate else '❌ Нет'}\n"
-        f"• <b>Бонус зарплаты хозяевам:</b> +{bonus_pct}%\n\n"
-        f"{owner_text}"
+        f"• <b>Дни недели (3 дня):</b> {days_str}\n"
+        f"• <b>Спавн флагштока до рестарта:</b> за <b>{prep_min} мин.</b>\n"
+        f"• <b>Буфер дочитки логов после рестарта:</b> <b>{grace_min} мин.</b>\n"
+        f"• <b>Множитель ЗП при удержании флага:</b> <b>x{hold_mult}</b>\n"
+        f"• <b>Премия победителю (после рестарта):</b> <b>{reward_coins} 🪙</b>\n"
+        f"• <b>Постоянный бонус за владение зоной:</b> +{bonus_pct}% ЗП\n"
+        f"• <b>Мин. онлайн для автозапуска:</b> {min_online} чел.\n\n"
+        f"🗺 <b>Территории и текущие владельцы:</b>\n" + "\n".join(terr_lines)
     )
 
     rows: list[list[InlineKeyboardButton]] = []
-    if cur and cur.get("status") in ("announced", "active"):
-        rows.append([InlineKeyboardButton(text="🛑 Остановить текущую битву", callback_data="tw:stop_now")])
+    if cur and cur.get("status") in ("prepared", "announced", "active", "closing"):
+        rows.append([InlineKeyboardButton(text="🛑 Остановить / сбросить текущую битву", callback_data="tw:stop_now")])
     else:
-        rows.append([InlineKeyboardButton(text="🚀 Запустить битву (выбор зоны)", callback_data="tw:launch_menu")])
+        rows.append([InlineKeyboardButton(text="🚀 Подготовить флагшток к рестарту", callback_data="tw:launch_menu")])
 
     rows.extend([
         [
@@ -110,32 +130,22 @@ async def _render_main_menu(
                 text="🔴 Выключить авто" if enabled else "🟢 Включить авто",
                 callback_data="tw:toggle_enabled",
             ),
-            InlineKeyboardButton(text="📍 Локации (+/-)", callback_data="tw:presets"),
+            InlineKeyboardButton(text="📍 Локации (до 3)", callback_data="tw:presets"),
         ],
         [
             InlineKeyboardButton(text="📅 Дни недели", callback_data="tw:days"),
-            InlineKeyboardButton(text="🕒 Часы (МСК)", callback_data="tw:set:tw_hours"),
+            InlineKeyboardButton(text="⏱ Спавн до рестарта", callback_data="tw:set:tw_prep_min"),
         ],
         [
-            InlineKeyboardButton(text="⏳ Удержание (мин)", callback_data="tw:set:tw_hold_min"),
-            InlineKeyboardButton(text="⏱ Длительность (мин)", callback_data="tw:set:tw_duration_min"),
+            InlineKeyboardButton(text="📡 Буфер логов (мин)", callback_data="tw:set:tw_log_grace_min"),
+            InlineKeyboardButton(text="💵 Множитель ЗП (x)", callback_data="tw:set:tw_hold_salary_mult"),
         ],
         [
-            InlineKeyboardButton(text="📣 Анонс (мин)", callback_data="tw:set:tw_announce_min"),
-            InlineKeyboardButton(text="💰 Награда (монеты)", callback_data="tw:set:tw_reward_coins"),
+            InlineKeyboardButton(text="💰 Премия (монеты)", callback_data="tw:set:tw_reward_coins"),
+            InlineKeyboardButton(text="📈 Бонус владения (%)", callback_data="tw:set:tw_bonus_salary_pct"),
         ],
         [
-            InlineKeyboardButton(
-                text="📦 Ящик лута: ВКЛ" if spawn_crate else "📦 Ящик лута: ВЫКЛ",
-                callback_data="tw:toggle_crate",
-            ),
-            InlineKeyboardButton(text="🎁 Состав ящика", callback_data="tw:set:tw_crate_items"),
-        ],
-        [
-            InlineKeyboardButton(text="📈 Бонус ЗП (%)", callback_data="tw:set:tw_bonus_salary_pct"),
             InlineKeyboardButton(text="👥 Мин. онлайн", callback_data="tw:set:tw_min_online"),
-        ],
-        [
             InlineKeyboardButton(text="⬅️ Назад в админку", callback_data="tw:back_admin"),
         ],
     ])
@@ -198,22 +208,6 @@ async def cb_tw_toggle_enabled(
     await call.answer("Статус автозапуска обновлён")
 
 
-@router.callback_query(F.data == "tw:toggle_crate")
-async def cb_tw_toggle_crate(
-    call: CallbackQuery,
-    db: Database,
-    settings: Settings,
-    territory_service: TerritoryWarService,
-) -> None:
-    if not await _check_admin(db, settings, call.from_user.id):
-        return
-    cfg = await db.get_territory_config()
-    new_val = "0" if int(cfg.get("tw_spawn_crate", 1)) == 1 else "1"
-    await db.set_setting("tw_spawn_crate", new_val)
-    text, kb = await _render_main_menu(db, territory_service)
-    await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    await call.answer("Настройка ящика с лутом обновлена")
-
 # ==================== ВЫБОР ДНЕЙ НЕДЕЛИ (ПН-ВС) ====================
 
 @router.callback_query(F.data == "tw:days")
@@ -223,7 +217,7 @@ async def cb_tw_days(call: CallbackQuery, db: Database, settings: Settings) -> N
     cfg = await db.get_territory_config()
     active_days = {
         int(d.strip())
-        for d in str(cfg.get("tw_days", "")).split(",")
+        for d in str(cfg.get("tw_days", "0,2,4")).split(",")
         if d.strip().isdigit() and 0 <= int(d.strip()) <= 6
     }
 
@@ -241,7 +235,7 @@ async def cb_tw_days(call: CallbackQuery, db: Database, settings: Settings) -> N
 
     await call.message.edit_text(
         "📅 <b>Выберите дни недели для Битвы за территорию:</b>\n"
-        "<i>Рекомендуется чередовать с днями Опасных зон (например, Вт, Чт, Сб).</i>",
+        "<i>Схема недели: 3 дня — Территории (например, Пн, Ср, Пт), 2 дня — Опасные зоны (Вт, Чт), 2 дня — Рейд-тайм (Сб, Вс).</i>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         parse_mode="HTML",
     )
@@ -256,7 +250,7 @@ async def cb_tw_day_toggle(call: CallbackQuery, db: Database, settings: Settings
     cfg = await db.get_territory_config()
     active_days = {
         int(d.strip())
-        for d in str(cfg.get("tw_days", "")).split(",")
+        for d in str(cfg.get("tw_days", "0,2,4")).split(",")
         if d.strip().isdigit() and 0 <= int(d.strip()) <= 6
     }
     if day_idx in active_days:
@@ -265,9 +259,7 @@ async def cb_tw_day_toggle(call: CallbackQuery, db: Database, settings: Settings
         active_days.add(day_idx)
     await db.set_setting("tw_days", ",".join(str(d) for d in sorted(active_days)))
     await cb_tw_days(call, db, settings)
-
-
-# ==================== РУЧНОЙ ЗАПУСК С ВЫБОРОМ ЛОКАЦИИ ====================
+# ==================== РУЧНАЯ ПОДГОТОВКА К БЛИЖАЙШЕМУ РЕСТАРТУ ====================
 
 @router.callback_query(F.data == "tw:launch_menu")
 async def cb_tw_launch_menu(call: CallbackQuery, db: Database, settings: Settings) -> None:
@@ -279,9 +271,9 @@ async def cb_tw_launch_menu(call: CallbackQuery, db: Database, settings: Setting
         return
 
     buttons: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text="🎲 Случайная локация (по настройкам)", callback_data="tw:start_preset:random")]
+        [InlineKeyboardButton(text="🔄 Следующая по ротации", callback_data="tw:start_preset:auto")]
     ]
-    for p in presets:
+    for p in presets[:3]:
         st = "🟢" if int(p["enabled"]) == 1 else "🔴"
         buttons.append([
             InlineKeyboardButton(
@@ -292,8 +284,9 @@ async def cb_tw_launch_menu(call: CallbackQuery, db: Database, settings: Setting
     buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="tw:menu")])
 
     await call.message.edit_text(
-        "🚀 <b>Выберите локацию для запуска Битвы за территорию:</b>\n"
-        "<i>После выбора бот запишет флагшток в JSON арены и опубликует анонс в топик.</i>",
+        "🚀 <b>Выберите территорию для подготовки к ближайшему рестарту:</b>\n"
+        "<i>Бот сразу запишет флагшток в JSON и отправит предупреждение в Разведсводку. "
+        "Сам захват откроется автоматически сразу после рестарта сервера.</i>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         parse_mode="HTML",
     )
@@ -310,19 +303,22 @@ async def cb_tw_start_preset(
     if not await _check_admin(db, settings, call.from_user.id):
         return
     target = call.data.split(":")[-1]
-    if target == "random":
+    if target == "auto":
         presets = await db.get_territory_presets(only_enabled=True) or await db.get_territory_presets()
         if not presets:
             await call.answer("Нет доступных локаций", show_alert=True)
             return
-        preset_id = int(random.choice(presets)["id"])
+        preset_id: int | None = int(random.choice(presets)["id"])
     else:
         preset_id = int(target)
 
-    ev = await territory_service.launch_event(preset_id=preset_id)
-    if not ev:
-        await call.answer("Не удалось запустить битву", show_alert=True)
-        return
+    # Определяем время ближайшего рестарта из данных мониторинга
+    now_msk = datetime.now(MSK_TZ)
+    raw_started = await db.get_setting("monitor_server_started_ts")
+    raw_deadline = await db.get_setting("monitor_deadline_minutes")
+    started_ts = float(raw_started) if raw_started else None
+    deadline_min = int(raw_deadline) if raw_deadline and str(raw_deadline).isdigit() else 120
+    next_restart = calculate_next_restart_msk(started_ts, deadline_min, now_msk) or (now_msk + timedelta(minutes=20))
 
     target_chat = getattr(settings, "hotzone_chat_id", None) or getattr(settings, "raid_chat_id", None)
     target_thread = (
@@ -331,37 +327,20 @@ async def cb_tw_start_preset(
         else getattr(settings, "raid_thread_id", None)
     )
 
-    if target_chat:
-        if ev["status"] == "active":
-            msg_text = (
-                f"🔥 <b>БИТВА ЗА ТЕРРИТОРИЮ НАЧАЛАСЬ!</b>\n\n"
-                f"📍 <b>Точка:</b> {html.escape(str(ev['name']))} (<code>X={int(ev['x'])}, Z={int(ev['z'])}</code>)\n"
-                f"🚩 <b>Задача:</b> поднять флаг на флагштоке и удержать его <b>{int(ev['hold_required_min'])} мин.</b>\n"
-                f"💰 <b>Награда:</b> <b>{int(ev['reward_coins'])} 🪙</b> + статус Хозяев территории"
-            )
-        else:
-            start_hhmm = datetime.fromisoformat(ev["starts_at"]).strftime("%H:%M")
-            msg_text = (
-                f"📣 <b>АНОНС: БИТВА ЗА ТЕРРИТОРИЮ!</b>\n\n"
-                f"📍 <b>Локация:</b> {html.escape(str(ev['name']))}\n"
-                f"🧭 <b>Координаты флагштока:</b> <code>X={int(ev['x'])}, Z={int(ev['z'])}</code>\n"
-                f"🕒 <b>Старт сражения:</b> в <b>{start_hhmm} МСК</b>\n"
-                f"🚩 <b>Условие победы:</b> удержать флаг <b>{int(ev['hold_required_min'])} мин.</b>\n"
-                f"💰 <b>Призовой фонд:</b> <b>{int(ev['reward_coins'])} 🪙</b>"
-            )
-        try:
-            await call.bot.send_message(
-                chat_id=target_chat,
-                message_thread_id=target_thread or None,
-                text=msg_text,
-                parse_mode="HTML",
-            )
-        except Exception as err:
-            logger.warning("[TERRITORY] Не удалось отправить анонс при ручном запуске: %s", err)
+    ev = await territory_service.prepare_before_restart(
+        bot=call.bot,
+        next_restart_msk=next_restart,
+        chat_id=target_chat,
+        thread_id=target_thread,
+        preset_id=preset_id,
+    )
+    if not ev:
+        await call.answer("Не удалось подготовить флагшток (проверьте статус или FTP)", show_alert=True)
+        return
 
     text, kb = await _render_main_menu(db, territory_service)
     await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    await call.answer(f"Битва запущена: {ev['name']}!", show_alert=True)
+    await call.answer(f"Флагшток подготовлен: {ev['name']}! Старт после рестарта.", show_alert=True)
 
 
 @router.callback_query(F.data == "tw:stop_now")
@@ -376,10 +355,10 @@ async def cb_tw_stop_now(
     await territory_service.stop_event()
     text, kb = await _render_main_menu(db, territory_service)
     await call.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
-    await call.answer("Битва остановлена, JSON арены очищен", show_alert=True)
+    await call.answer("Битва остановлена, флагшток удалён из JSON", show_alert=True)
 
 
-# ==================== УПРАВЛЕНИЕ ЛОКАЦИЯМИ (+/-) ====================
+# ==================== УПРАВЛЕНИЕ ЛОКАЦИЯМИ (МАКСИМУМ 3) ====================
 
 @router.callback_query(F.data == "tw:presets")
 async def cb_tw_presets(call: CallbackQuery, db: Database, settings: Settings, state: FSMContext) -> None:
@@ -388,10 +367,11 @@ async def cb_tw_presets(call: CallbackQuery, db: Database, settings: Settings, s
     await state.clear()
     presets = await db.get_territory_presets(only_enabled=False)
 
-    buttons: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text="➕ Добавить новую локацию", callback_data="tw:preset_add")]
-    ]
-    for p in presets:
+    buttons: list[list[InlineKeyboardButton]] = []
+    if len(presets) < 3:
+        buttons.append([InlineKeyboardButton(text="➕ Добавить территорию (макс. 3)", callback_data="tw:preset_add")])
+
+    for p in presets[:3]:
         pid = int(p["id"])
         st = "🟢" if int(p["enabled"]) == 1 else "🔴"
         buttons.append([
@@ -404,14 +384,13 @@ async def cb_tw_presets(call: CallbackQuery, db: Database, settings: Settings, s
     buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="tw:menu")])
 
     await call.message.edit_text(
-        "📍 <b>Локации для Битвы за территорию:</b>\n"
-        "• Нажмите на название, чтобы включить/выключить зону для автозапуска (🟢/🔴).\n"
-        "• Нажмите 🗑, чтобы удалить локацию.",
+        f"📍 <b>Территории для захвата ({len(presets)}/3):</b>\n"
+        "• Нажмите на название, чтобы включить/выключить точку в ротации (🟢/🔴).\n"
+        "• Нажмите 🗑, чтобы удалить территорию (после этого можно добавить новую).",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         parse_mode="HTML",
     )
     await call.answer()
-
 
 @router.callback_query(F.data.startswith("tw:preset_toggle:"))
 async def cb_tw_preset_toggle(call: CallbackQuery, db: Database, settings: Settings, state: FSMContext) -> None:
@@ -435,10 +414,15 @@ async def cb_tw_preset_del(call: CallbackQuery, db: Database, settings: Settings
 async def cb_tw_preset_add(call: CallbackQuery, db: Database, settings: Settings, state: FSMContext) -> None:
     if not await _check_admin(db, settings, call.from_user.id):
         return
+    presets = await db.get_territory_presets(only_enabled=False)
+    if len(presets) >= 3:
+        await call.answer("Уже добавлено максимум 3 территории!", show_alert=True)
+        return
+
     await state.set_state(TerritoryAdminStates.waiting_new_preset)
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="tw:presets")]])
     await call.message.edit_text(
-        "➕ <b>Добавление новой локации захвата</b>\n\n"
+        "➕ <b>Добавление территории захвата (макс. 3 на сервере)</b>\n\n"
         "Отправьте одним сообщением в формате:\n"
         "<code>Название X Z Радиус</code>\n\n"
         "Пример:\n"
@@ -477,12 +461,22 @@ async def msg_tw_preset_add(message: Message, db: Database, settings: Settings, 
         await message.answer("⚠️ Укажите название локации перед координатами.", parse_mode="HTML")
         return
 
-    await db.add_territory_preset(name=name, x=x, z=z, radius=radius)
+    ok, err_msg = await db.add_territory_preset(name=name, x=x, z=z, radius=radius)
     await state.clear()
+    if not ok:
+        await message.answer(
+            f"⚠️ {html.escape(err_msg)}",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="📍 К списку территорий", callback_data="tw:presets")]]
+            ),
+            parse_mode="HTML",
+        )
+        return
+
     await message.answer(
-        f"✅ Локация <b>«{html.escape(name)}»</b> (<code>X={int(x)}, Z={int(z)}, R={int(radius)}</code>) добавлена!",
+        f"✅ Территория <b>«{html.escape(name)}»</b> (<code>X={int(x)}, Z={int(z)}, R={int(radius)}</code>) добавлена!",
         reply_markup=InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text="📍 К списку локаций", callback_data="tw:presets")]]
+            inline_keyboard=[[InlineKeyboardButton(text="📍 К списку территорий", callback_data="tw:presets")]]
         ),
         parse_mode="HTML",
     )
@@ -491,17 +485,12 @@ async def msg_tw_preset_add(message: Message, db: Database, settings: Settings, 
 # ==================== РЕДАКТИРОВАНИЕ ПАРАМЕТРОВ ====================
 
 SETTING_PROMPTS: dict[str, str] = {
-    "tw_hours": "Введите часы запуска по МСК через запятую (0–23), например: <code>19,21</code>",
-    "tw_hold_min": "Введите время непрерывного удержания флага для победы (в минутах), например: <code>15</code>",
-    "tw_duration_min": "Введите общую длительность битвы (в минутах), например: <code>60</code>",
-    "tw_announce_min": "За сколько минут до старта публиковать анонс и спавнить арену (0 — сразу), например: <code>15</code>",
-    "tw_reward_coins": "Введите призовой фонд в монетах (делится поровну между участниками клана), например: <code>10000</code>",
-    "tw_crate_items": (
-        "Введите состав ящика через запятую (<code>Класснейм:Кол-во</code>), например:\n"
-        "<code>SeaChest:1,NailBox:2,Plastic_Explosive:2,M4A1:1</code>"
-    ),
-    "tw_bonus_salary_pct": "Введите бонус к зарплате за онлайн для клана-владельца (в %), например: <code>20</code>",
-    "tw_min_online": "Введите минимальный онлайн сервера для автозапуска (0 — без ограничений), например: <code>5</code>",
+    "tw_prep_min": "За сколько минут до рестарта записывать флагшток в JSON и анонсировать битву (по умолчанию <code>20</code>):",
+    "tw_log_grace_min": "Сколько минут после рестарта ждать дочитки финальных ADM-логов перед объявлением победителя (по умолчанию <code>20</code>):",
+    "tw_hold_salary_mult": "Множитель зарплаты для клана, пока его флаг висит на активной территории (по умолчанию <code>3</code>, то есть x3):",
+    "tw_reward_coins": "Итоговая премия в монетах клану, который удержит флаг до рестарта (делится поровну между бойцами), например: <code>10000</code>",
+    "tw_bonus_salary_pct": "Постоянный бонус к зарплате за владение каждой из 3 территорий (в %), например: <code>10</code>",
+    "tw_min_online": "Минимальный онлайн сервера для автоматической подготовки битвы (0 — без ограничений), например: <code>5</code>",
 }
 
 
@@ -540,24 +529,15 @@ async def msg_tw_set_param(
         await state.clear()
         return
 
-    if key == "tw_hours":
-        hours = sorted({
-            int(p.strip())
-            for p in raw.split(",")
-            if p.strip().isdigit() and 0 <= int(p.strip()) <= 23
-        })
-        if not hours:
-            await message.answer("⚠️ Укажите корректные часы от 0 до 23 через запятую.")
-            return
-        await db.set_setting(key, ",".join(str(h) for h in hours))
-    elif key == "tw_crate_items":
-        await db.set_setting(key, raw)
-    else:
-        if not raw.isdigit():
-            await message.answer("⚠️ Введите целое положительное число.")
-            return
-        await db.set_setting(key, str(int(raw)))
+    if not raw.isdigit():
+        await message.answer("⚠️ Введите целое положительное число.")
+        return
 
+    val = int(raw)
+    if key == "tw_hold_salary_mult" and val < 1:
+        val = 1
+
+    await db.set_setting(key, str(val))
     await state.clear()
     text, kb = await _render_main_menu(db, territory_service)
     await message.answer(f"✅ Настройка сохранена!\n\n{text}", reply_markup=kb, parse_mode="HTML")
