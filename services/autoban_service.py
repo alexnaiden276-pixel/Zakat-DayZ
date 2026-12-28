@@ -21,7 +21,6 @@ logger = logging.getLogger(__name__)
 
 LOGOUT_RETURN_MINUTES = 15
 
-
 def _format_ban_hours(hours: int) -> str:
     """Форматирует срок бана в часах в читаемый вид."""
     h = int(hours or 0)
@@ -36,18 +35,15 @@ def _format_ban_hours(hours: int) -> str:
         return f"{days} дней ({h} ч.)"
     return f"{h} ч."
 
-
 def _in_zone(px: float, pz: float, zone) -> bool:
     zx = float(zone["x"])
     zz = float(zone["z"])
     radius = float(zone["radius"])
     return math.hypot(px - zx, pz - zz) <= radius
 
-
 def _extract_zone_reason(zone, fallback: str) -> str:
     raw = str(zone["reason"] or "").strip() if "reason" in zone.keys() else ""
     return raw or fallback
-
 
 async def _is_exempt_admin(db: Database, settings: Settings, nick: str) -> bool:
     """Проверяет, является ли игрок администратором (таких игроков гео-автобан не банит)."""
@@ -55,7 +51,6 @@ async def _is_exempt_admin(db: Database, settings: Settings, nick: str) -> bool:
     if not user:
         return False
     return is_user_admin(user, settings, int(user["telegram_id"]))
-
 
 def _build_unban_markup(nick: str) -> InlineKeyboardMarkup | None:
     cb_data = f"ban:unban_direct:{nick}"
@@ -511,7 +506,6 @@ async def start_autoban_service(
                             ),
                             markup=markup,
                         )
-
                 elif ev["type"] == "flag_raise":
                     nick = str(ev["nick"]).strip()
                     if ev.get("x") is None or ev.get("z") is None:
@@ -520,7 +514,7 @@ async def start_autoban_service(
                     if nick:
                         event_coords[nick] = (px, pz)
 
-                    # Приоритет: если поднятие флага произошло рядом с флагштоком активной Битвы за территорию
+                    # Приоритет: если поднятие флага произошло рядом с флагштоком Битвы за территорию
                     if territory_service:
                         tw_chat = (
                             getattr(settings, "hotzone_chat_id", None)
@@ -531,6 +525,8 @@ async def start_autoban_service(
                             if getattr(settings, "hotzone_chat_id", None)
                             else getattr(settings, "raid_thread_id", None)
                         )
+                        raw_time = str(ev.get("time") or ev.get("timestamp") or "").strip() or None
+                        ev_file = str(ev.get("file") or new_file or last_file or "").strip() or None
                         if await territory_service.handle_flag_raise(
                             bot=bot,
                             nick=nick,
@@ -538,6 +534,8 @@ async def start_autoban_service(
                             z=pz,
                             chat_id=tw_chat,
                             thread_id=tw_thread,
+                            event_time_str=raw_time,
+                            log_filename=ev_file,
                         ):
                             continue
 
@@ -741,7 +739,7 @@ async def start_autoban_service(
                         continue
                     px, pz = float(ev["x"]), float(ev["z"])
 
-                    # На время активной Битвы за территорию не наказываем за выход/релог на арене
+                    # На время Битвы за территорию не наказываем за выход/релог на арене
                     if territory_service and territory_service.is_inside_arena(px, pz):
                         continue
 
