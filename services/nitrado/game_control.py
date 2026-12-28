@@ -339,14 +339,14 @@ class NitradoControlMixin(NitradoFTPMixin):
                     "ypr": [0.0, 0.0, 0.0],
                     "scale": 1.0,
                     "enableCEPersistency": 0,
-                    "customString": "territory_war_flag",
+                    "customString": "built=base,support,pole",
                 },
             ]
 
             payload = json.dumps({"Objects": objects}, ensure_ascii=False, indent=4).encode("utf-8")
             NitradoFTPMixin._atomic_ftp_write(ftp, "territory_event.json", payload)
             logger.info(
-                "[TERRITORY] Флагшток записан в %s/territory_event.json (X=%.1f, Z=%.1f)",
+                "[TERRITORY] Собранный флагшток записан в %s/territory_event.json (X=%.1f, Z=%.1f)",
                 custom_dir,
                 cx,
                 cz,
@@ -362,7 +362,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         y_fallback: float = 100.0,
         terrain_map: Any = None,
     ) -> bool:
-        """Записывает единственный флагшток TerritoryFlag в custom/territory_event.json перед рестартом."""
+        """Записывает собранный флагшток TerritoryFlag в custom/territory_event.json перед рестартом."""
         creds = await self._get_ftp_credentials()
         if not creds:
             return False
@@ -472,7 +472,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при обновлении cfggameplay.json: %s", e)
             return False
-
     # ==================== УПРАВЛЕНИЕ ВАЙПАМИ (КОНСОЛЬНЫЙ DAYZ PS4/PS5) ====================
 
     def _get_economy_backup_path(self) -> Path:
@@ -610,7 +609,6 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при восстановлении бэкапа economy.xml при старте: %s", e)
         return False
-
     async def _wipe_cars_console_economy_xml(self) -> tuple[bool, str]:
         """
         Консольный вайп автомобилей (DayZ PS4/PS5):
