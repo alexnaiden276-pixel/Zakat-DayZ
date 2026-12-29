@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 
 
 class NitradoControlMixin(NitradoFTPMixin):
-    """Управление сервером: бан-лист, JSON-спавны магазина, ограждения/калибровка территорий, рейд-тайм, вайпы и погода."""
+    """Управление сервером: бан-лист, JSON-спавны магазина, каменный блок/калибровка территорий, рейд-тайм, вайпы и погода."""
 
     SHOP_JSON_FILENAME = "custom/shop_spawns.json"
     TERRITORY_JSON_FILENAME = "custom/territory_event.json"
@@ -53,7 +53,6 @@ class NitradoControlMixin(NitradoFTPMixin):
     async def get_banned_players(self) -> list[str]:
         """Алиас для совместимости с handlers/ban_admin.py."""
         return await self.get_ban_list()
-
     async def ban_player(self, identifier: str) -> bool:
         """Добавляет 44-символьный Bohemia/PSN ID (или ник) игрока в бан-лист Nitrado (general.bans)."""
         clean_id = identifier.strip()
@@ -120,6 +119,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             if ok:
                 await asyncio.sleep(0.5)
             return ok
+
     # ==================== УПРАВЛЕНИЕ JSON-СПАВНАМИ МАГАЗИНА ====================
 
     @staticmethod
@@ -262,6 +262,8 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при очистке %s: %s", self.SHOP_JSON_FILENAME, e)
             return False
+
+
     # ==================== ОГРАЖДЕНИЯ И КАЛИБРОВКА ТЕРРИТОРИЙ (JSON) ====================
 
     @staticmethod
@@ -315,8 +317,17 @@ class NitradoControlMixin(NitradoFTPMixin):
                 enclosures_enabled and any(int(p["id"]) not in open_preset_ids for p in presets)
             )
             if mission_dir and has_any_objects:
+                rel_dir = custom_dir.strip("/")
+                mission_prefix = mission_dir.strip("/") + "/"
+                if rel_dir.startswith(mission_prefix):
+                    rel_dir = rel_dir[len(mission_prefix):]
+                spawner_rel_path = (
+                    f"{rel_dir}/territory_event.json"
+                    if rel_dir
+                    else NitradoControlMixin.TERRITORY_JSON_FILENAME
+                )
                 NitradoControlMixin._ensure_spawner_in_cfggameplay(
-                    ftp, mission_dir, NitradoControlMixin.TERRITORY_JSON_FILENAME
+                    ftp, mission_dir, spawner_rel_path
                 )
 
             ftp.cwd("/")
@@ -374,7 +385,7 @@ class NitradoControlMixin(NitradoFTPMixin):
                         })
                         idx += 1
 
-            # 2. Бетонные саркофаги вокруг всех закрытых флагштоков (4 стены + бетонная крыша сверху)
+            # 2. Каменный блок StaticObj_Platform3_Block_TK, закрывающий основание флагштока, пока событие не активно
             if enclosures_enabled:
                 for p in presets:
                     pid = int(p["id"])
@@ -385,31 +396,13 @@ class NitradoControlMixin(NitradoFTPMixin):
                     cz = round(float(p["z"]), 3)
                     base_y = _get_y(cx, cz, 0.0)
 
-                    wall_offsets = (
-                        (0.0, 2.1, 0.0),
-                        (0.0, -2.1, 180.0),
-                        (2.1, 0.0, 90.0),
-                        (-2.1, 0.0, -90.0),
-                    )
-                    for dx, dz, yaw in wall_offsets:
-                        wx = round(cx + dx, 3)
-                        wz = round(cz + dz, 3)
-                        objects.append({
-                            "name": "Land_Mil_ConcreteWall",
-                            "pos": [wx, base_y, wz],
-                            "ypr": [yaw, 0.0, 0.0],
-                            "scale": 1.0,
-                            "enableCEPersistency": 0,
-                            "customString": "territory_enclosure",
-                        })
-
                     objects.append({
-                        "name": "Land_Mil_ConcreteWall",
-                        "pos": [cx, round(base_y + 3.4, 3), cz],
-                        "ypr": [0.0, 90.0, 0.0],
-                        "scale": 1.0,
+                        "name": "StaticObj_Platform3_Block_TK",
+                        "pos": [cx, base_y, cz],
+                        "ypr": [9.0, 0.0, 0.0],
+                        "scale": 0.4,
                         "enableCEPersistency": 0,
-                        "customString": "territory_enclosure_roof",
+                        "customString": "territory_enclosure_block",
                     })
 
             payload = json.dumps({"Objects": objects}, ensure_ascii=False, indent=4).encode("utf-8")
@@ -425,6 +418,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             return True
         finally:
             NitradoFTPMixin._close_ftp(ftp)
+
     async def sync_territory_enclosures(
         self,
         presets: list[dict[str, Any]],
@@ -434,7 +428,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         y_fallback: float = 100.0,
         terrain_map: Any = None,
     ) -> bool:
-        """Синхронизирует бетонные ограждения флагштоков и тест-разметку в custom/territory_event.json."""
+        """Синхронизирует каменные блоки на флагштоках и тест-разметку в custom/territory_event.json."""
         creds = await self._get_ftp_credentials()
         if not creds:
             return False
@@ -456,6 +450,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as err:
             logger.error("[TERRITORY] Ошибка синхронизации ограждений/разметки: %s", err)
             return False
+
 
     # ==================== УПРАВЛЕНИЕ РЕЙД-ТАЙМОМ (cfggameplay.json) ====================
 
@@ -522,6 +517,7 @@ class NitradoControlMixin(NitradoFTPMixin):
         except Exception as e:
             logger.error("Ошибка при обновлении cfggameplay.json: %s", e)
             return False
+
     # ==================== УПРАВЛЕНИЕ ВАЙПАМИ (КОНСОЛЬНЫЙ DAYZ PS4/PS5) ====================
 
     def _get_economy_backup_path(self) -> Path:
@@ -572,7 +568,6 @@ class NitradoControlMixin(NitradoFTPMixin):
     @staticmethod
     def _resolve_events_xml_path(ftp: FTP, mission_dir: str) -> str:
         return NitradoControlMixin._resolve_db_xml_path(ftp, mission_dir, "events.xml")
-
     @staticmethod
     def _set_economy_vehicles_sync(
         host: str,
@@ -841,6 +836,7 @@ class NitradoControlMixin(NitradoFTPMixin):
             f'    <storm density="{storm_density}" threshold="0.88" timeout="60"/>\n'
             "</weather>\n"
         )
+
     @staticmethod
     def _update_gameplay_cfg_in_ftp(ftp: FTP, temp_c: int, night_darkness: int) -> bool:
         """Обновляет температуру (все 12 месяцев) и lightingConfig в cfggameplay.json (DayZ 1.30)."""
