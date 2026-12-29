@@ -1,10 +1,19 @@
+import subprocess
+import sys
+
+try:
+    import PIL  # noqa: F401
+except ImportError:
+    subprocess.check_call(
+        [sys.executable, "-m", "pip", "install", "--no-cache-dir", "Pillow>=10.4.0"]
+    )
+
 import asyncio
 import html
 import importlib
 import inspect
 import logging
 import socket
-import sys
 import traceback
 from typing import Any, Awaitable, Callable
 
@@ -66,7 +75,6 @@ BACKGROUND_SERVICE_MODULES: tuple[str, ...] = (
     "leaderboard",
     "support_cleanup",
 )
-
 def _register_routers(dp: Dispatcher) -> int:
     """Импортирует и регистрирует все роутеры из handlers/."""
     loaded = 0
@@ -85,6 +93,7 @@ def _register_routers(dp: Dispatcher) -> int:
     logger.info("[BOOT] Подключено роутеров: %d/%d", loaded, len(HANDLER_MODULES))
     return loaded
 
+
 def _find_service_entrypoint(module: Any) -> Callable[..., Awaitable[Any]] | None:
     """Находит главную корутину запуска цикла внутри модуля сервиса."""
     preferred_prefixes = ("start_", "run_", "monitor_", "watch_", "loop_", "process_")
@@ -99,6 +108,7 @@ def _find_service_entrypoint(module: Any) -> Callable[..., Awaitable[Any]] | Non
                 return fn
     return candidates[0] if candidates else None
 
+
 def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[str, Any]:
     """Сопоставляет сигнатуру функции с доступными зависимостями из context_pool."""
     sig = inspect.signature(fn)
@@ -111,6 +121,7 @@ def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[st
         elif param.default is inspect.Parameter.empty:
             raise TypeError(f"Неизвестный обязательный параметр '{param_name}' у {fn.__name__}")
     return kwargs
+
 
 async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
     """Безопасно отправляет служебное уведомление в админ-чат с повтором при сетевом сбое."""
@@ -132,7 +143,6 @@ async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
         except Exception as err:
             logger.warning("[BOOT] Не удалось отправить уведомление в admin_chat_id=%s: %s", admin_chat_id, err)
             return
-
 async def _supervised_worker(
     service_name: str,
     coro_factory: Callable[[], Awaitable[Any]],
@@ -183,6 +193,7 @@ async def _supervised_worker(
             )
             await asyncio.sleep(restart_delay)
 
+
 def _spawn_supervised_task(
     tasks: set[asyncio.Task],
     name: str,
@@ -197,6 +208,8 @@ def _spawn_supervised_task(
     )
     tasks.add(task)
     task.add_done_callback(tasks.discard)
+
+
 def _spawn_background_services(
     tasks: set[asyncio.Task],
     context_pool: dict[str, Any],
@@ -249,14 +262,12 @@ def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> Non
     async def on_dispatcher_error(event: ErrorEvent) -> bool:
         exc = event.exception
 
-        # Игнорируем протухшие нажатия кнопок и повторное редактирование тем же текстом
         if isinstance(exc, TelegramBadRequest):
             err_msg = str(exc).lower()
             if "query is too old" in err_msg or "message is not modified" in err_msg:
                 logger.warning("Пропущена штатная ошибка Telegram API: %s", exc)
                 return True
 
-        # Игнорируем кратковременные обрывы связи с серверами Telegram
         if isinstance(exc, TelegramNetworkError):
             logger.warning("Временный сетевой сбой Telegram API: %s", exc)
             return True
@@ -271,7 +282,6 @@ def _register_error_handler(dp: Dispatcher, bot: Bot, settings: Settings) -> Non
             elif upd.message:
                 trigger = f"message: {(upd.message.text or '<медиа>')[:60]!r}"
 
-            # Убираем системные кадры site-packages, оставляя файлы вашего проекта и текст ошибки
             tb_lines = traceback.format_exception(type(exc), exc, exc.__traceback__)
             project_tb = [line for line in tb_lines if "site-packages" not in line]
             short_tb = "".join(project_tb)[-3200:]
@@ -301,7 +311,6 @@ async def main() -> None:
         server_id=settings.nitrado_server_id,
     )
 
-    # Принудительный IPv4 и явный таймаут снижают риск Connection reset by peer до api.telegram.org
     session = AiohttpSession(timeout=30.0)
     session._connector_init["family"] = socket.AF_INET
 
@@ -312,7 +321,6 @@ async def main() -> None:
     )
     dp = Dispatcher(storage=MemoryStorage())
     bg_tasks: set[asyncio.Task] = set()
-
     try:
         # Загружаем карту высот Черноруси в отдельном потоке, чтобы не блокировать event loop
         terrain_map = TerrainHeightMap()
@@ -405,6 +413,7 @@ async def main() -> None:
                 chat_id=settings.kill_chat_id,
                 thread_id=settings.kill_thread_id,
                 hotzone_service=hotzone_service,
+                territory_service=territory_service,
             ),
             bot=bot,
             admin_chat_id=settings.admin_chat_id,
