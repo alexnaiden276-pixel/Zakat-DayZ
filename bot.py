@@ -4,6 +4,7 @@ import importlib
 import inspect
 import logging
 import socket
+import sys
 import traceback
 from typing import Any, Awaitable, Callable
 
@@ -83,7 +84,6 @@ def _register_routers(dp: Dispatcher) -> int:
     logger.info("[BOOT] Подключено роутеров: %d/%d", loaded, len(HANDLER_MODULES))
     return loaded
 
-
 def _find_service_entrypoint(module: Any) -> Callable[..., Awaitable[Any]] | None:
     """Находит главную корутину запуска цикла внутри модуля сервиса."""
     preferred_prefixes = ("start_", "run_", "monitor_", "watch_", "loop_", "process_")
@@ -98,7 +98,6 @@ def _find_service_entrypoint(module: Any) -> Callable[..., Awaitable[Any]] | Non
                 return fn
     return candidates[0] if candidates else None
 
-
 def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[str, Any]:
     """Сопоставляет сигнатуру функции с доступными зависимостями из context_pool."""
     sig = inspect.signature(fn)
@@ -111,7 +110,6 @@ def _build_kwargs_for_callable(fn: Any, context_pool: dict[str, Any]) -> dict[st
         elif param.default is inspect.Parameter.empty:
             raise TypeError(f"Неизвестный обязательный параметр '{param_name}' у {fn.__name__}")
     return kwargs
-
 
 async def _notify_admin(bot: Bot, admin_chat_id: int | None, text: str) -> None:
     """Безопасно отправляет служебное уведомление в админ-чат с повтором при сетевом сбое."""
@@ -403,7 +401,6 @@ async def main() -> None:
                 chat_id=settings.kill_chat_id,
                 thread_id=settings.kill_thread_id,
                 hotzone_service=hotzone_service,
-                territory_service=territory_service,
             ),
             bot=bot,
             admin_chat_id=settings.admin_chat_id,
