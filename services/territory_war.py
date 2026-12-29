@@ -46,6 +46,8 @@ def _parse_adm_event_dt_msk(time_str: str | None, file_name: str | None) -> date
         return server_dt.astimezone(MSK_TZ)
     except Exception:
         return now_msk
+
+
 async def _send_tw_msg(
     bot: Bot,
     chat_id: int | None,
@@ -74,7 +76,7 @@ async def _send_tw_msg(
 
 
 class TerritoryWarService:
-    """Управляет Битвой за территорию, бетонными ограждениями 3 флагштоков и калибровкой разметкой."""
+    """Управляет Битвой за территорию, каменными блоками на 3 флагштоках, расписанием и калибровкой разметкой."""
 
     def __init__(self, db: Database, nitrado: NitradoAPI, terrain_map: Any = None):
         self.db = db
@@ -82,6 +84,7 @@ class TerritoryWarService:
         self.terrain_map = terrain_map
         self.current_event: dict[str, Any] | None = None
         self._sealed_event_id: int | None = None
+        self._enclosures_synced: bool = False
         self._lock = asyncio.Lock()
 
     def is_inside_arena(self, x: float, z: float, extra_margin: float = 50.0) -> bool:
@@ -105,10 +108,11 @@ class TerritoryWarService:
         ex = float(self.current_event["x"])
         ez = float(self.current_event["z"])
         return math.hypot(x - ex, z - ez) <= pole_radius
+
     async def is_protected_flagpole_structure(self, x: float, z: float, pole_radius: float = 12.0) -> bool:
         """
         Возвращает True, если координаты попадают в радиус любого из 3 установленных флагштоков
-        (и при этом не отключена бетонная защита в админке и не идёт калибровка этой точки).
+        (и при этом не отключена защита в админке и не идёт калибровка этой точки).
         Используется для мгновенного автобана при попытке разобрать мачту.
         """
         enclosures_on = (await self.db.get_setting("tw_enclosures_enabled") or "1") == "1"
@@ -137,7 +141,7 @@ class TerritoryWarService:
         return int(gid), 3.0
 
     async def apply_enclosures_state(self, open_preset_id: int | None = None) -> bool:
-        """Синхронизирует JSON-файл ограждений/калибровки с текущими настройками в БД."""
+        """Синхронизирует JSON-файл каменных блоков/калибровки с текущими настройками в БД."""
         presets_rows = await self.db.get_territory_presets(only_enabled=False)
         presets = [dict(p) for p in presets_rows]
 
@@ -150,14 +154,15 @@ class TerritoryWarService:
         if open_preset_id is not None:
             open_ids.add(int(open_preset_id))
 
-        return await self.nitrado.sync_territory_enclosures(
+        ok = await self.nitrado.sync_territory_enclosures(
             presets=presets,
             open_preset_ids=open_ids,
             calibration_preset=cal_preset,
             enclosures_enabled=enclosures_on,
             terrain_map=self.terrain_map,
         )
-
+        self._enclosures_synced = bool(ok)
+        return ok
     async def sync_from_db(self) -> None:
         row = await self.db.get_current_territory_event()
         self.current_event = dict(row) if row else None
@@ -192,7 +197,7 @@ class TerritoryWarService:
     ) -> dict[str, Any] | None:
         """
         Вызывается за ~20 минут до планового рестарта сервера:
-        убирает бетонное ограждение вокруг выбранного флагштока в JSON и анонсирует старт после рестарта.
+        убирает каменный блок с основания выбранного флагштока в JSON и анонсирует старт после рестарта.
         """
         async with self._lock:
             existing = await self.db.get_current_territory_event()
@@ -231,10 +236,10 @@ class TerritoryWarService:
             chosen_id = int(chosen["id"])
             px, pz = float(chosen["x"]), float(chosen["z"])
 
-            # Снимаем бетонный саркофаг только с выбранной территории (остальные 2 остаются закрытыми)
+            # Снимаем каменный блок только с выбранной территории (остальные 2 остаются закрытыми)
             ok_sync = await self.apply_enclosures_state(open_preset_id=chosen_id)
             if not ok_sync:
-                logger.error("[TERRITORY] Не удалось открыть ограждение территории в JSON перед рестартом!")
+                logger.error("[TERRITORY] Не удалось снять каменный блок с территории в JSON перед рестартом!")
                 return None
 
             reward_coins = max(0, int(cfg.get("tw_reward_coins", 10000)))
@@ -266,12 +271,13 @@ class TerritoryWarService:
                         f"📣 <b>РАЗВЕДСВОДКА: ПОДГОТОВКА К БИТВЕ ЗА ТЕРРИТОРИЮ!</b>\n\n"
                         f"📍 <b>Локация:</b> {html.escape(str(chosen['name']))}\n"
                         f"🧭 <b>Координаты флагштока:</b> <code>X={int(px)}, Z={int(pz)}</code>\n"
-                        f"🔄 <b>Старт сражения:</b> сразу после ближайшего рестарта (в <b>{next_restart_msk.strftime('%H:%M')} МСК</b> — бетонное ограждение будет снято)\n"
+                        f"🔄 <b>Старт сражения:</b> сразу после рестарта (в <b>{next_restart_msk.strftime('%H:%M')} МСК</b> — каменный блок с флагштока будет снят)\n"
                         f"💰 <b>Бонус за удержание:</b> <b>x{hold_mult} зарплата</b> клану, пока висит его флаг!\n"
                         f"🏆 <b>Итог:</b> территория и <b>{reward_coins} 🪙</b> достанутся клану, чей флаг останется последним до следующего рестарта."
                     ),
                 )
             return self.current_event
+
     async def activate_after_restart(
         self,
         bot: Bot,
@@ -312,7 +318,7 @@ class TerritoryWarService:
                 text=(
                     f"🔥 <b>РАЗВЕДСВОДКА: ЗАХВАТ ТЕРРИТОРИИ ЗАПУЩЕН!</b>\n\n"
                     f"📍 <b>Территория:</b> {html.escape(str(ev['name']))}\n"
-                    f"🚩 <b>Флагшток открыт:</b> <code>X={int(ev['x'])}, Z={int(ev['z'])}</code> (ограждение снято)\n"
+                    f"🚩 <b>Флагшток открыт:</b> <code>X={int(ev['x'])}, Z={int(ev['z'])}</code> (каменный блок снят)\n"
                     f"💵 <b>Бонус удержания:</b> пока над точкой висит флаг вашего клана — всем бойцам идёт <b>x{hold_mult} зарплата</b>!\n"
                     f"⏳ <b>Длительность битвы:</b> до следующего рестарта сервера (<b>~{ends_at.strftime('%H:%M')} МСК</b>).\n\n"
                     f"<i>Побеждает клан, чей флаг останется на флагштоке последним перед рестартом!</i>"
@@ -323,8 +329,8 @@ class TerritoryWarService:
     async def seal_before_restart(self) -> bool:
         """
         Вызывается мониторингом за ~10 минут до рестарта сервера, если идёт активная битва:
-        заранее возвращает бетонный саркофаг в JSON, чтобы сразу после перезагрузки точка
-        оказалась запечатанной (до рестарта бетон на карте не появляется, битва идёт до последней секунды).
+        заранее возвращает каменный блок на флагшток в JSON, чтобы сразу после перезагрузки точка
+        оказалась закрытой (до рестарта блок на карте не появляется, битва идёт до последней секунды).
         """
         async with self._lock:
             row = await self.db.get_current_territory_event()
@@ -339,14 +345,14 @@ class TerritoryWarService:
             if ok:
                 self._sealed_event_id = ev_id
                 logger.info(
-                    "[TERRITORY] За 10 мин до рестарта бетонное ограждение возвращено в JSON (вступит в силу после рестарта)."
+                    "[TERRITORY] За 10 мин до рестарта каменный блок возвращён в JSON (вступит в силу после рестарта)."
                 )
             return ok
 
     async def on_next_restart(self) -> bool:
         """
         Вызывается мониторингом при следующем рестарте сервера, если шла активная битва:
-        гарантирует возврат бетонного ограждения в JSON и переводит битву в режим
+        гарантирует возврат каменного блока в JSON и переводит битву в режим
         ожидания дочитки финальных ADM-логов ('closing').
         """
         async with self._lock:
@@ -374,7 +380,7 @@ class TerritoryWarService:
             ev["ends_at"] = grace_until.isoformat()
             self.current_event = ev
             logger.info(
-                "[TERRITORY] Рестарт зафиксирован: ограждение возвращено, ждём дочитку ADM-логов %d мин. (до %s МСК).",
+                "[TERRITORY] Рестарт зафиксирован: каменный блок возвращён, ждём дочитку ADM-логов %d мин. (до %s МСК).",
                 grace_min,
                 grace_until.strftime("%H:%M:%S"),
             )
@@ -502,6 +508,7 @@ class TerritoryWarService:
                     ),
                 )
             return True
+
     async def finalize_after_log_grace(
         self,
         bot: Bot,
@@ -580,13 +587,54 @@ class TerritoryWarService:
                     + "\n".join(reward_lines)
                 ),
             )
-
     async def stop_event(self) -> None:
         async with self._lock:
             await self.db.finish_all_territory_events()
             self.current_event = None
             self._sealed_event_id = None
             await self.apply_enclosures_state(open_preset_id=None)
+
+    async def get_scheduled_launch(self) -> dict[str, Any] | None:
+        """Возвращает данные запланированного разового запуска (preset_id, launch_at, preset_name) или None."""
+        raw_dt = await self.db.get_setting("tw_scheduled_at")
+        raw_pid = await self.db.get_setting("tw_scheduled_preset_id")
+        if not raw_dt or not raw_pid:
+            return None
+        try:
+            launch_dt = datetime.fromisoformat(str(raw_dt))
+            if launch_dt.tzinfo is None:
+                launch_dt = launch_dt.replace(tzinfo=MSK_TZ)
+            pid = int(raw_pid)
+        except Exception:
+            return None
+
+        preset_name = "Случайная (по ротации)"
+        if pid > 0:
+            row = await self.db.get_territory_preset(pid)
+            if row:
+                preset_name = str(row["name"])
+            else:
+                await self.clear_scheduled_launch()
+                return None
+
+        return {
+            "preset_id": pid,
+            "launch_at": launch_dt,
+            "preset_name": preset_name,
+        }
+
+    async def set_scheduled_launch(self, preset_id: int, launch_at_msk: datetime) -> None:
+        """Сохраняет дату и время запуска события (МСК)."""
+        if launch_at_msk.tzinfo is None:
+            launch_at_msk = launch_at_msk.replace(tzinfo=MSK_TZ)
+        await self.db.set_setting("tw_scheduled_preset_id", str(int(preset_id)))
+        await self.db.set_setting("tw_scheduled_at", launch_at_msk.isoformat())
+
+    async def clear_scheduled_launch(self) -> None:
+        """Очищает отложенный запуск."""
+        await self.db.set_setting("tw_scheduled_preset_id", "")
+        await self.db.set_setting("tw_scheduled_at", "")
+
 
 async def start_territory_war_scheduler(
     bot: Bot,
@@ -596,7 +644,7 @@ async def start_territory_war_scheduler(
     chat_id: int | None = None,
     thread_id: int | None = None,
 ) -> None:
-    """Фоновый контроль завершения буфера дочитки логов после рестарта и синхронизации ограждений."""
+    """Фоновый контроль отложенного запуска по дате/времени, буфера логов и синхронизации каменных блоков."""
     logger.info("[TERRITORY] Контроллер Битвы за территорию запущен.")
     await territory_service.sync_from_db()
 
@@ -607,6 +655,7 @@ async def start_territory_war_scheduler(
             current = dict(row) if row else None
             territory_service.current_event = current
 
+            # 1. Завершение буфера дочитки логов после рестарта и возврат каменного блока
             if current and current["status"] == "closing":
                 grace_until = datetime.fromisoformat(str(current["ends_at"]))
                 if now >= grace_until:
@@ -616,6 +665,46 @@ async def start_territory_war_scheduler(
                         chat_id=chat_id,
                         thread_id=thread_id,
                     )
+
+            # 2. Гарантированная синхронизация каменного блока в JSON, если на старте был сбой FTP
+            if not current and not territory_service._enclosures_synced:
+                await territory_service.apply_enclosures_state(open_preset_id=None)
+
+            # 3. Проверка отложенного запуска по выбранным в админке дате и времени
+            if not current:
+                sched = await territory_service.get_scheduled_launch()
+                if sched:
+                    launch_at: datetime = sched["launch_at"]
+                    cfg = await db.get_territory_config()
+                    prep_min = max(5, int(cfg.get("tw_prep_min", 20)))
+                    prep_time = launch_at - timedelta(minutes=prep_min)
+
+                    # Если запланированное время уже сильно в прошлом (> 2 часов) — сбрасываем
+                    if now > launch_at + timedelta(hours=2):
+                        await territory_service.clear_scheduled_launch()
+                    elif now >= prep_time:
+                        raw_pid = int(sched["preset_id"])
+                        chosen_pid: int | None = None
+                        if raw_pid > 0:
+                            chosen_pid = raw_pid
+                        else:
+                            picked = await territory_service._pick_next_preset()
+                            chosen_pid = int(picked["id"]) if picked else None
+
+                        if chosen_pid:
+                            ev = await territory_service.prepare_before_restart(
+                                bot=bot,
+                                next_restart_msk=launch_at,
+                                chat_id=chat_id,
+                                thread_id=thread_id,
+                                preset_id=chosen_pid,
+                            )
+                            if ev:
+                                await territory_service.clear_scheduled_launch()
+                                logger.info(
+                                    "[TERRITORY] Запланированное событие подготовлено (каменный блок снят в JSON) к %s МСК.",
+                                    launch_at.strftime("%d.%m.%Y %H:%M"),
+                                )
 
         except asyncio.CancelledError:
             logger.info("[TERRITORY] Контроллер остановлен.")
