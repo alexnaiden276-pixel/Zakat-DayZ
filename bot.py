@@ -1,13 +1,3 @@
-import subprocess
-import sys
-
-try:
-    import PIL  # noqa: F401
-except ImportError:
-    subprocess.check_call(
-        [sys.executable, "-m", "pip", "install", "--no-cache-dir", "Pillow>=10.4.0"]
-    )
-
 import asyncio
 import html
 import importlib
