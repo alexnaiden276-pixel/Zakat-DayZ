@@ -37,6 +37,7 @@ STATUS_MAP = {
     "suspended": "⛔ Приостановлен",
 }
 
+
 def parse_adm_naive_dt(adm_filename: str | None, first_lines: str | None = None) -> datetime | None:
     """
     Извлекает наивное локальное время старта лога:
@@ -61,17 +62,25 @@ def parse_adm_naive_dt(adm_filename: str | None, first_lines: str | None = None)
                 pass
 
     return None
-
 def resolve_adm_started_ts(
     adm_naive_dt: datetime,
     now_utc: datetime,
     saved_offset_sec: int | None = None,
     calibrate_now: bool = False,
+    expected_cycle_minutes: int = DEFAULT_UPTIME_RESTART_MINUTES,
 ) -> tuple[float, int]:
     """
     Переводит наивное время старта из .ADM в Unix timestamp (UTC).
-    При живом перехвате рестарта (calibrate_now=True) автоматически калибрует часовой пояс сервера.
+    При живом перехвате рестарта (calibrate_now=True) точно калибрует часовой пояс сервера,
+    а при холодном старте проверяет сохранённый пояс на попадание в допустимое окно аптайма.
     """
+    now_ts = now_utc.timestamp()
+    max_uptime_sec = max(3600, (expected_cycle_minutes + 30) * 60)
+
+    def _is_plausible(ts: float) -> bool:
+        age = now_ts - ts
+        return -180 <= age <= max_uptime_sec
+
     if calibrate_now:
         raw_diff = (adm_naive_dt.replace(tzinfo=timezone.utc) - now_utc).total_seconds()
         offset_sec = int(round(raw_diff / 1800) * 1800)
@@ -81,11 +90,29 @@ def resolve_adm_started_ts(
 
     if saved_offset_sec is not None:
         tz = timezone(timedelta(seconds=saved_offset_sec))
-        return adm_naive_dt.replace(tzinfo=tz).timestamp(), saved_offset_sec
+        candidate_ts = adm_naive_dt.replace(tzinfo=tz).timestamp()
+        if _is_plausible(candidate_ts):
+            return candidate_ts, saved_offset_sec
 
-    berlin_dt = adm_naive_dt.replace(tzinfo=BERLIN_TZ)
-    offset_sec = int(berlin_dt.utcoffset().total_seconds())
-    return berlin_dt.timestamp(), offset_sec
+    # Проверяем типичные часовые пояса серверов Nitrado (Берлин, UTC, Москва)
+    berlin_offset = int(adm_naive_dt.replace(tzinfo=BERLIN_TZ).utcoffset().total_seconds())
+    for candidate_offset in dict.fromkeys((berlin_offset, 0, 10800)):
+        tz = timezone(timedelta(seconds=candidate_offset))
+        candidate_ts = adm_naive_dt.replace(tzinfo=tz).timestamp()
+        if _is_plausible(candidate_ts):
+            return candidate_ts, candidate_offset
+
+    # Резерв: подбираем ближайший 30-минутный пояс так, чтобы старт был в прошлом
+    raw_diff = (adm_naive_dt.replace(tzinfo=timezone.utc) - now_utc).total_seconds()
+    offset_sec = int(round(raw_diff / 1800) * 1800)
+    tz = timezone(timedelta(seconds=offset_sec))
+    candidate_ts = adm_naive_dt.replace(tzinfo=tz).timestamp()
+    if candidate_ts > now_ts + 120:
+        offset_sec += 3600
+        tz = timezone(timedelta(seconds=offset_sec))
+        candidate_ts = adm_naive_dt.replace(tzinfo=tz).timestamp()
+    return candidate_ts, offset_sec
+
 
 def calculate_next_restart_msk(
     started_ts: float | None,
@@ -93,19 +120,14 @@ def calculate_next_restart_msk(
     now_msk: datetime | None = None,
 ) -> datetime | None:
     """
-    Берёт зафиксированный момент старта миссии и прибавляет длительность цикла из messages.xml.
+    Берёт зафиксированный момент старта миссии и прибавляет длительность цикла.
     """
     if not started_ts or started_ts <= 0:
         return None
 
-    current = now_msk or datetime.now(MSK)
     started_dt = datetime.fromtimestamp(started_ts, tz=MSK)
-    restart_msk_dt = started_dt + timedelta(minutes=deadline_minutes)
+    return started_dt + timedelta(minutes=deadline_minutes)
 
-    if restart_msk_dt <= current:
-        return current + timedelta(minutes=1)
-
-    return restart_msk_dt
 
 def format_restart_line(status_raw: str, next_restart_msk: datetime | None) -> str:
     """Формирует строку с обратным отсчётом и точным временем рестарта по МСК."""
@@ -119,11 +141,14 @@ def format_restart_line(status_raw: str, next_restart_msk: datetime | None) -> s
     now_msk = datetime.now(MSK)
     delta = next_restart_msk - now_msk
     total_seconds = int(round(delta.total_seconds()))
-    total_minutes = max(0, total_seconds // 60)
 
     rounded_restart_dt = next_restart_msk + timedelta(seconds=30)
     exact_time_str = rounded_restart_dt.strftime("%H:%M МСК")
 
+    if total_seconds <= 0:
+        return f"⏳ <b>До рестарта:</b> <code>ожидается со секунды на секунду...</code> (план: <code>{exact_time_str}</code>)\n"
+
+    total_minutes = total_seconds // 60
     if total_minutes <= 0:
         return f"⏳ <b>До рестарта:</b> <code>менее 1 мин.</code> (в <code>{exact_time_str}</code>)\n"
 
@@ -136,6 +161,7 @@ def format_restart_line(status_raw: str, next_restart_msk: datetime | None) -> s
         countdown_str = f"{minutes} мин."
 
     return f"⏳ <b>До рестарта:</b> <code>{countdown_str}</code> (в <code>{exact_time_str}</code>)\n"
+
 def format_raid_block(raid_cfg: dict | None, now_msk: datetime | None = None) -> str:
     """Формирует блок со статусом и расписанием рейд-тайма по МСК."""
     cfg = raid_cfg or {}
@@ -168,6 +194,7 @@ def format_raid_block(raid_cfg: dict | None, now_msk: datetime | None = None) ->
 
     return f"{status_line}\n{schedule_line}\n"
 
+
 def format_wipe_block(wipe_cfg: dict | None) -> str:
     """Формирует блок со временем следующего вайпа сервера и транспорта."""
     cfg = wipe_cfg or {}
@@ -180,6 +207,7 @@ def format_wipe_block(wipe_cfg: dict | None) -> str:
         lines.append(f"🚗 <b>Следующий вайп авто:</b> <code>{format_ts_msk(int(cfg['car_next_ts']))}</code>")
 
     return ("\n".join(lines) + "\n") if lines else ""
+
 
 def format_season_block(season_cfg: dict | None, now_msk: datetime | None = None) -> str:
     """Формирует блок с текущим сезоном, временем до смены и названием следующего сезона."""
@@ -223,12 +251,14 @@ def format_season_block(season_cfg: dict | None, now_msk: datetime | None = None
 
     return "\n".join(lines) + "\n"
 
+
 def format_territory_block(
     territory_presets: list[dict[str, Any]],
     territory_owners: list[dict[str, Any]],
     territory_event: dict[str, Any] | None,
+    scheduled_launch: dict[str, Any] | None = None,
 ) -> str:
-    """Формирует блок со статусом 3 территорий, их владельцами и активным захватом."""
+    """Формирует блок со статусом 3 территорий, их владельцами и активным/запланированным захватом."""
     owners_by_pid = {
         int(o["preset_id"]): o
         for o in (territory_owners or [])
@@ -271,6 +301,12 @@ def format_territory_block(
             )
         elif st == "closing":
             lines.append(f"⏳ <b>Подсчёт итогов:</b> {ev_name} (дочитка логов штабом...)")
+    elif scheduled_launch:
+        sched_name = html.escape(str(scheduled_launch.get("preset_name") or "Локация"))
+        launch_dt: datetime = scheduled_launch["launch_at"]
+        lines.append(
+            f"🗓 <b>Запланирован захват:</b> {sched_name} — <code>{launch_dt.strftime('%d.%m.%Y в %H:%M МСК')}</code>"
+        )
 
     return ("\n".join(lines) + "\n") if lines else ""
 def format_server_info(
@@ -282,6 +318,7 @@ def format_server_info(
     territory_presets: list[dict[str, Any]] | None = None,
     territory_owners: list[dict[str, Any]] | None = None,
     territory_event: dict[str, Any] | None = None,
+    scheduled_launch: dict[str, Any] | None = None,
 ) -> str:
     now_msk = datetime.now(MSK)
     now_str = now_msk.strftime("%H:%M:%S МСК")
@@ -318,6 +355,7 @@ def format_server_info(
         territory_presets or [],
         territory_owners or [],
         territory_event,
+        scheduled_launch=scheduled_launch,
     ).strip()
 
     sections: list[str] = [
@@ -340,6 +378,7 @@ def format_server_info(
     sections.append(f"🔄 <i>Обновлено: {now_str} (каждые {interval_min} мин.)</i>")
 
     return "\n\n".join(sections)
+
 
 async def _process_post_restart_orders(
     bot: Bot,
@@ -394,6 +433,7 @@ async def _process_post_restart_orders(
         raise
     except Exception as e:
         logger.error("[MONITOR] Ошибка при обработке заказов после рестарта: %s", e, exc_info=True)
+
 async def start_server_monitoring(
     bot: Bot,
     db: Database,
@@ -440,6 +480,11 @@ async def start_server_monitoring(
         int(raw_deadline) if raw_deadline and str(raw_deadline).isdigit() else DEFAULT_UPTIME_RESTART_MINUTES
     )
 
+    raw_measured_cycle = await db.get_setting("monitor_measured_cycle_minutes")
+    measured_cycle_minutes: int | None = (
+        int(raw_measured_cycle) if raw_measured_cycle and str(raw_measured_cycle).isdigit() else None
+    )
+
     post_restart_tasks: set[asyncio.Task] = set()
 
     def _schedule_xml_cleanup(tag: str, delay: int = POST_RESTART_CLEANUP_DELAY_SECONDS) -> None:
@@ -475,6 +520,12 @@ async def start_server_monitoring(
                 if xml_deadline and xml_deadline != deadline_minutes:
                     deadline_minutes = xml_deadline
                     await db.set_setting("monitor_deadline_minutes", str(deadline_minutes))
+                    # Если в messages.xml изменилось значение, сбрасываем старый замер цикла
+                    if measured_cycle_minutes and abs(measured_cycle_minutes - deadline_minutes) > 15:
+                        measured_cycle_minutes = None
+                        await db.set_setting("monitor_measured_cycle_minutes", "")
+
+                effective_cycle_minutes = measured_cycle_minutes or deadline_minutes
 
                 if server_data:
                     current_status = str(server_data.get("status", "")).lower()
@@ -499,6 +550,7 @@ async def start_server_monitoring(
 
                             if session_key != last_adm_file:
                                 is_live_restart = last_adm_file is not None
+                                prev_started_ts = server_started_ts
                                 raw_offset = await db.get_setting("monitor_adm_tz_offset_sec")
                                 saved_offset = (
                                     int(raw_offset)
@@ -512,6 +564,7 @@ async def start_server_monitoring(
                                         now_utc=now_utc,
                                         saved_offset_sec=saved_offset,
                                         calibrate_now=is_live_restart,
+                                        expected_cycle_minutes=effective_cycle_minutes,
                                     )
                                     if calibrated_offset != saved_offset:
                                         await db.set_setting("monitor_adm_tz_offset_sec", str(calibrated_offset))
@@ -520,6 +573,21 @@ async def start_server_monitoring(
 
                                 await db.set_setting("monitor_server_started_ts", str(server_started_ts))
 
+                                # Если это живой рестарт и известно прошлое время старта — замеряем реальный цикл
+                                if is_live_restart and prev_started_ts and server_started_ts > prev_started_ts:
+                                    actual_min = int(round((server_started_ts - prev_started_ts) / 60.0))
+                                    if (deadline_minutes - 5) <= actual_min <= (deadline_minutes + 15):
+                                        measured_cycle_minutes = actual_min
+                                        effective_cycle_minutes = measured_cycle_minutes
+                                        await db.set_setting(
+                                            "monitor_measured_cycle_minutes",
+                                            str(measured_cycle_minutes),
+                                        )
+                                        logger.info(
+                                            "[MONITOR] Откалиброван фактический цикл рестарта: %d мин. (XML: %d мин.)",
+                                            measured_cycle_minutes,
+                                            deadline_minutes,
+                                        )
                                 if is_live_restart:
                                     logger.info(
                                         "[MONITOR] Зафиксирован новый лог/заголовок (%s) — старт сервера: %s МСК. "
@@ -534,7 +602,7 @@ async def start_server_monitoring(
                                     if territory_service:
                                         est_next = calculate_next_restart_msk(
                                             started_ts=server_started_ts,
-                                            deadline_minutes=deadline_minutes,
+                                            deadline_minutes=effective_cycle_minutes,
                                             now_msk=now_msk,
                                         )
                                         closed = await territory_service.on_next_restart()
@@ -561,12 +629,12 @@ async def start_server_monitoring(
 
                 next_restart_msk = calculate_next_restart_msk(
                     started_ts=server_started_ts,
-                    deadline_minutes=deadline_minutes,
+                    deadline_minutes=effective_cycle_minutes,
                     now_msk=now_msk,
                 )
 
                 # Автоматизация цикла Битвы за территорию перед плановым рестартом:
-                # 1) Если идёт активная битва — за 10 мин до рестарта возвращаем бетонную защиту в JSON
+                # 1) Если идёт активная битва — за 10 мин до рестарта возвращаем каменный блок в JSON
                 # 2) Если битва не запущена — за 20 мин до рестарта открываем выбранную территорию и анонсируем
                 if (
                     territory_service
@@ -597,7 +665,11 @@ async def start_server_monitoring(
                 territory_owners = [dict(r) for r in owners_rows]
                 event_row = await db.get_current_territory_event()
                 territory_event = dict(event_row) if event_row else None
-
+                scheduled_launch = (
+                    await territory_service.get_scheduled_launch()
+                    if territory_service
+                    else None
+                )
                 text = format_server_info(
                     server_data=server_data,
                     next_restart_msk=next_restart_msk,
@@ -607,6 +679,7 @@ async def start_server_monitoring(
                     territory_presets=territory_presets,
                     territory_owners=territory_owners,
                     territory_event=territory_event,
+                    scheduled_launch=scheduled_launch,
                 )
 
                 if message_id:
@@ -634,8 +707,11 @@ async def start_server_monitoring(
                             "message to edit not found" in err_text
                             or "message_id_invalid" in err_text
                             or "message can't be edited" in err_text
+                            or "there is no text in the message" in err_text
                         ):
-                            logger.warning("[MONITOR] Старое сообщение удалено или недоступно, создаем новое...")
+                            logger.warning("[MONITOR] Старое сообщение удалено или является фото, создаём текстовое...")
+                            with contextlib.suppress(TelegramAPIError):
+                                await bot.delete_message(chat_id=chat_id, message_id=message_id)
                             message_id = None
                         else:
                             logger.error("[MONITOR] Ошибка Telegram API при редактировании: %s", e)
