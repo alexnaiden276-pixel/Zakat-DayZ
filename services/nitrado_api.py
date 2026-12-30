@@ -143,7 +143,6 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
         query_count = int((status_data or {}).get("query", {}).get("player_current") or 0)
         count = max(query_count, len(nicks))
         return count, nicks
-
     async def restart_server(self, message: str | None = None) -> bool:
         ok, _ = await self._request(
             "POST",
@@ -172,6 +171,7 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
         if gs and str(gs.get("status", "")).lower() == "stopped":
             return await self.restart_server()
         return True
+
     async def get_settings(self) -> dict[str, Any] | None:
         """Возвращает словарь настроек Nitrado (category -> key -> value)."""
         gs = await self.get_server_status()
@@ -191,36 +191,54 @@ class NitradoAPI(NitradoLogsMixin, NitradoControlMixin):
 
     @staticmethod
     def _parse_shutdown_delay_minutes(xml_text: str) -> int | None:
-        """Извлекает <delay> (в минутах) у сообщения с флагом shutdown из messages.xml."""
+        """Извлекает время до рестарта (<deadline> или <delay> в минутах) у сообщения с shutdown из messages.xml."""
+        def _is_shutdown_msg(msg: ET.Element) -> bool:
+            for flag in msg.findall("flags"):
+                if (flag.attrib.get("name") or "").lower() == "shutdown":
+                    val = (flag.text or "").strip().lower()
+                    if val in ("1", "true", ""):
+                        return True
+            sh_el = msg.find("shutdown")
+            if sh_el is not None and (sh_el.text or "").strip().lower() in ("1", "true"):
+                return True
+            return False
+
         try:
             root = ET.fromstring(xml_text)
             for msg in root.findall(".//message"):
-                has_shutdown = any(
-                    (flag.attrib.get("name") or "").lower() == "shutdown"
-                    and (flag.text or "").strip().lower() in ("1", "true", "")
-                    for flag in msg.findall("flags")
-                )
-                if not has_shutdown:
+                if not _is_shutdown_msg(msg):
                     continue
-                delay_el = msg.find("delay")
-                if delay_el is not None and delay_el.text:
-                    val = int(delay_el.text.strip())
-                    if val > 0:
-                        return val
+                candidates: list[int] = []
+                for tag in ("deadline", "delay"):
+                    el = msg.find(tag)
+                    if el is not None and el.text and el.text.strip().isdigit():
+                        val = int(el.text.strip())
+                        if val > 0:
+                            candidates.append(val)
+                if candidates:
+                    return max(candidates)
         except ET.ParseError:
             clean_xml = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
             messages = re.findall(r"<message>(.*?)</message>", clean_xml, flags=re.DOTALL | re.IGNORECASE)
             for msg_block in messages:
-                if not re.search(r"<flags[^>]*shutdown", msg_block, flags=re.IGNORECASE):
+                has_shutdown = bool(
+                    re.search(r"<flags[^>]*shutdown", msg_block, flags=re.IGNORECASE)
+                    or re.search(r"<shutdown>\s*(?:1|true)\s*</shutdown>", msg_block, flags=re.IGNORECASE)
+                )
+                if not has_shutdown:
                     continue
-                match = re.search(r"<delay>\s*(\d+)\s*</delay>", msg_block, flags=re.IGNORECASE)
-                if match and int(match.group(1)) > 0:
-                    return int(match.group(1))
+                candidates = []
+                for tag in ("deadline", "delay"):
+                    m = re.search(rf"<{tag}>\s*(\d+)\s*</{tag}>", msg_block, flags=re.IGNORECASE)
+                    if m and int(m.group(1)) > 0:
+                        candidates.append(int(m.group(1)))
+                if candidates:
+                    return max(candidates)
         return None
 
     async def get_restart_deadline_minutes(self, cache_ttl: int = 1800) -> int | None:
         """
-        Читает <delay> у сообщения с <shutdown> из messages.xml на сервере Nitrado (в минутах) через FTP.
+        Читает <deadline>/<delay> у сообщения с shutdown из messages.xml на сервере Nitrado (в минутах) через FTP.
         Кеширует результат на cache_ttl секунд (по умолчанию 30 минут).
         """
         now = time.monotonic()
