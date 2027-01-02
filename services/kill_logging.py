@@ -94,8 +94,6 @@ async def _send_telegram_safe(
             logger.error("[KILL_LOG] Непредвиденная ошибка при отправке килл-лога: %s", err)
             return False
     return False
-
-
 def _calculate_kill_reward(
     victim_rank: int | None,
     victim_streak: int,
@@ -189,6 +187,8 @@ async def _record_battle_stats(
         except Exception:
             await conn.rollback()
             raise
+
+
 async def _process_pending_registrations(
     bot: Bot,
     db: Database,
@@ -258,8 +258,6 @@ async def _process_pending_registrations(
                 reply_markup=main_menu(role == "admin"),
                 parse_mode="HTML",
             )
-
-
 async def start_kill_logging(
     bot: Bot,
     db: Database,
@@ -291,6 +289,10 @@ async def start_kill_logging(
     last_file_name = (await db.get_setting("last_kill_log_file")) or None
     last_line_hash = (await db.get_setting("last_kill_log_hash")) or None
 
+    # Защита от двойного списания штрафа за одну смерть на стыке циклов или ротации .ADM
+    recent_death_penalties: dict[str, float] = {}
+    DEATH_PENALTY_COOLDOWN = 15.0
+
     cached_server_name = "Zakat Dayz"
     last_name_fetch = 0.0
 
@@ -318,6 +320,13 @@ async def start_kill_logging(
                         cached_server_name = html.escape(str(raw_name))
                         last_name_fetch = now_mono
 
+                # Периодически чистим устаревшие записи защиты от дублей
+                if len(recent_death_penalties) > 200:
+                    cutoff = now_mono - DEATH_PENALTY_COOLDOWN
+                    recent_death_penalties = {
+                        k: ts for k, ts in recent_death_penalties.items() if ts > cutoff
+                    }
+
                 eco = await db.get_economy_config()
                 for kill in new_kills:
                     event_type = kill.get("type") or kill.get("event_type") or "pvp_kill"
@@ -335,6 +344,18 @@ async def start_kill_logging(
                         or not killer_raw
                         or killer_raw.lower() == victim_raw.lower()
                     ):
+                        check_ts = time.monotonic()
+                        victim_key = victim_raw.lower()
+                        last_penalty_ts = recent_death_penalties.get(victim_key, 0.0)
+                        if check_ts - last_penalty_ts < DEATH_PENALTY_COOLDOWN:
+                            logger.info(
+                                "[KILL_LOG] Пропущен дубль смерти/суицида для %s (прошло %.1f сек).",
+                                victim_raw,
+                                check_ts - last_penalty_ts,
+                            )
+                            continue
+                        recent_death_penalties[victim_key] = check_ts
+
                         try:
                             victim_before = await db.get_user_by_nick(victim_raw)
                             bal_before = int(victim_before["balance"] or 0) if victim_before else 0
@@ -379,6 +400,9 @@ async def start_kill_logging(
                     bounty_announcement = None
 
                     try:
+                        victim_key = victim_raw.lower()
+                        recent_death_penalties[victim_key] = time.monotonic()
+
                         victim_before = await db.get_user_by_nick(victim_raw)
                         victim_bal_before = int(victim_before["balance"] or 0) if victim_before else 0
 
@@ -487,7 +511,6 @@ async def start_kill_logging(
                                             ),
                                             parse_mode="HTML",
                                         )
-
                         # 4. Проверяем достижения убийцы (без учёта фарма)
                         if killer_after and not is_farm_abuse:
                             killer_uid = int(killer_after["id"])
@@ -509,6 +532,7 @@ async def start_kill_logging(
                                 await track_achievement_metric(
                                     bot, db, settings, killer_uid, "bounties_completed", closed_cnt, mode="add"
                                 )
+
                         # 5. Авто-розыск от Синдиката за высокую серию убийств
                         auto_streak = int(eco.get("eco_bounty_auto_streak", 0))
                         auto_reward = int(eco.get("eco_bounty_auto_reward", 0))
