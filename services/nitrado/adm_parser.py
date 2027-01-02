@@ -85,6 +85,8 @@ FLAG_ACTION_PATTERN = re.compile(
     r'(?:.*?\bat\s*<(?P<fx>-?\d+(?:\.\d+)?)\s*,\s*(?P<fy>-?\d+(?:\.\d+)?)\s*,\s*(?P<fz>-?\d+(?:\.\d+)?)>)?.*$',
     re.IGNORECASE,
 )
+
+
 def line_hash(line: str) -> str:
     return hashlib.sha1(line.strip().encode("utf-8", errors="ignore")).hexdigest()
 
@@ -153,8 +155,6 @@ def extract_new_lines(lines: list[str], stop_at_hash: str | None) -> list[str]:
         if line_hash(lines[idx]) == stop_at_hash:
             return lines[idx + 1:]
     return lines
-
-
 def parse_adm_kills_and_deaths(
     file_name: str,
     content: str,
@@ -173,7 +173,7 @@ def parse_adm_kills_and_deaths(
 
     events: list[dict[str, Any]] = []
     last_headshots: dict[tuple[str, str], str] = {}
-    recent_pvp_deaths: dict[str, str] = {}
+    recent_deaths: dict[str, str] = {}
 
     for line in new_lines:
         hit_match = HIT_PATTERN.match(line)
@@ -190,6 +190,15 @@ def parse_adm_kills_and_deaths(
         match = KILL_PATTERN.match(line)
         if match:
             data = match.groupdict()
+            victim_key = data["victim"].strip().lower()
+            kill_time = data["time"]
+
+            # Отсекаем дубль, если смерть этого игрока уже зафиксирована в пределах 5 сек
+            prev_death_time = recent_deaths.get(victim_key)
+            if prev_death_time and is_within_seconds(prev_death_time, kill_time, max_diff=5):
+                continue
+            recent_deaths[victim_key] = kill_time
+
             weapon_raw = (data.get("weapon") or "").strip()
             weapon_clean = re.sub(r'\s*\([^)]*\)\s*$', '', weapon_raw).strip()
             if not weapon_clean:
@@ -201,15 +210,14 @@ def parse_adm_kills_and_deaths(
                     data.get("kx"), data.get("kz"), data.get("vx"), data.get("vz")
                 )
 
-            pair_key = (data["killer"].strip().lower(), data["victim"].strip().lower())
+            pair_key = (data["killer"].strip().lower(), victim_key)
             hs_time = last_headshots.pop(pair_key, None)
-            is_headshot = bool(hs_time and is_within_seconds(hs_time, data["time"], max_diff=3))
-            recent_pvp_deaths[data["victim"].strip().lower()] = data["time"]
+            is_headshot = bool(hs_time and is_within_seconds(hs_time, kill_time, max_diff=3))
 
             events.append({
                 "type": "pvp_kill",
                 "file": file_name,
-                "time": data["time"],
+                "time": kill_time,
                 "killer": data["killer"],
                 "killer_id": data.get("killer_id"),
                 "victim": data["victim"],
@@ -229,17 +237,24 @@ def parse_adm_kills_and_deaths(
         death_match = ANY_DEATH_PATTERN.match(line)
         if death_match:
             victim_nick = death_match.group("victim")
-            prev_pvp_time = recent_pvp_deaths.get(victim_nick.strip().lower())
-            if prev_pvp_time and is_within_seconds(prev_pvp_time, death_match.group("time"), max_diff=3):
+            victim_key = victim_nick.strip().lower()
+            death_time = death_match.group("time")
+
+            # Отсекаем вторую строку (DEAD) после PvP-убийства, суицида или смерти от окружения
+            prev_death_time = recent_deaths.get(victim_key)
+            if prev_death_time and is_within_seconds(prev_death_time, death_time, max_diff=5):
                 continue
+            recent_deaths[victim_key] = death_time
+
             events.append({
                 "type": "pve_death",
                 "file": file_name,
-                "time": death_match.group("time"),
+                "time": death_time,
                 "victim": victim_nick,
             })
 
     return events, newest_hash
+
 def parse_adm_autoban_events(
     file_name: str,
     content: str,
